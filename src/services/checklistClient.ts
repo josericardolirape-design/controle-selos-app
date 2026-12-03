@@ -9,13 +9,13 @@ import type {
   ServicoSeloItem,
 } from "../types/checklist";
 
-const STORAGE_GAS_URL_KEY = "checklist_obras_gas_url_v1";
+const STORAGE_GAS_URL_KEY = "checklist_obras_gas_url_v2";
 const STORAGE_CACHE_KEY = "checklist_obras_cache_v2";
 const STORAGE_QUEUE_KEY = "checklist_obras_queue_v2";
 const STORAGE_RESPONSAVEL_KEY = "checklist_obras_responsavel_log_v1";
 
 export const DEFAULT_GAS_URL =
-  "https://script.google.com/macros/s/AKfycbxVBJwaEhI1QfRSUDHSHK7bIevJR8DjL_uOxcMUDKKKHerbVtZq1F9C_hxiXo6WAWtN/exec";
+  "https://script.google.com/macros/s/AKfycbzP09rKfrg8CaM8YMuPwGR_KQgQnVPtdmXUeDJPsSwg47_MlF61sDv-PpEtqJOLuR0c/exec";
 
 export function normalizeArea(value: string): string {
   return String(value || "")
@@ -86,8 +86,10 @@ export function isValidGasUrl(url: string): boolean {
 export function getStoredGasUrl(): string {
   try {
     const stored = localStorage.getItem(STORAGE_GAS_URL_KEY);
-    if (stored === null) return DEFAULT_GAS_URL;
-    return stored;
+    if (!stored || !stored.trim() || !isValidGasUrl(stored)) {
+      return DEFAULT_GAS_URL;
+    }
+    return stored.trim();
   } catch {
     return DEFAULT_GAS_URL;
   }
@@ -192,21 +194,78 @@ export class GasApiError extends Error {
   }
 }
 
-function buildHeaders(gasUrl?: string): HeadersInit {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  const effectiveUrl = (gasUrl ?? getStoredGasUrl()).trim();
-  if (effectiveUrl) {
-    headers["x-gas-url"] = effectiveUrl;
+const GAS_TIMEOUT_MS = 55_000;
+
+function parseJsonSafe(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
   }
-  return headers;
 }
 
-export async function checkServerConfig(): Promise<{ hasServerUrl: boolean }> {
-  const res = await fetch("/api/config/status");
-  if (!res.ok) return { hasServerUrl: false };
-  return res.json();
+function throwGasPayloadError(
+  data: Record<string, unknown> | null,
+  fallbackMessage: string,
+  rawText?: string,
+): never {
+  if (data) {
+    const errObj =
+      data.error && typeof data.error === "object"
+        ? (data.error as Record<string, unknown>)
+        : null;
+    throw new GasApiError(
+      (typeof errObj?.message === "string" && errObj.message) || fallbackMessage,
+      (typeof errObj?.code === "string" && errObj.code) || "storage_error",
+      errObj?.details ?? null,
+    );
+  }
+  const text = rawText || "";
+  const isHtmlAuth =
+    text.includes("accounts.google.com") ||
+    text.includes("<!DOCTYPE html") ||
+    text.includes("<html");
+  throw new GasApiError(
+    isHtmlAuth
+      ? "O Google Apps Script pediu login ou não está publicado com acesso 'Qualquer pessoa' (Anyone)."
+      : fallbackMessage,
+    isHtmlAuth ? "gas_auth_required" : "gas_invalid_response",
+  );
+}
+
+async function fetchDirectGas(
+  url: string,
+  init: RequestInit,
+  fallbackMessage: string,
+): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), GAS_TIMEOUT_MS);
+
+  try {
+    const res = await fetch(url, {
+      ...init,
+      redirect: "follow",
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    const data = parseJsonSafe(text);
+    if (!data || !data.ok) {
+      throwGasPayloadError(data, fallbackMessage, text);
+    }
+    return data;
+  } catch (err) {
+    if (err instanceof GasApiError) throw err;
+    const isTimeout = err instanceof Error && err.name === "AbortError";
+    throw new GasApiError(
+      isTimeout
+        ? "O Google Apps Script demorou demais para responder. Os dados permanecem salvos na fila local para reenvio."
+        : "Não foi possível conectar ao Google Apps Script. Verifique sua conexão e se a implantação está publicada para 'Qualquer pessoa'.",
+      isTimeout ? "gas_timeout" : "gas_network_error",
+    );
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
 }
 
 export async function gasGet<T>(
@@ -214,19 +273,18 @@ export async function gasGet<T>(
   params: Record<string, string> = {},
   gasUrl?: string,
 ): Promise<T> {
-  const qs = new URLSearchParams({ route, ...params });
-  const res = await fetch(`/api/gas?${qs.toString()}`, {
-    method: "GET",
-    headers: buildHeaders(gasUrl),
-  });
-  const data = await res.json();
-  if (!data.ok) {
-    throw new GasApiError(
-      data.error?.message || "Erro ao consultar a planilha.",
-      data.error?.code || "storage_error",
-      data.error?.details ?? null,
-    );
+  const effectiveUrl = (gasUrl ?? getStoredGasUrl()).trim() || DEFAULT_GAS_URL;
+  const targetUrl = new URL(effectiveUrl);
+  targetUrl.searchParams.set("route", route);
+  for (const [key, value] of Object.entries(params)) {
+    targetUrl.searchParams.set(key, value);
   }
+
+  const data = await fetchDirectGas(
+    targetUrl.toString(),
+    { method: "GET" },
+    "Erro ao consultar a planilha.",
+  );
   return data as T;
 }
 
@@ -236,19 +294,18 @@ export async function gasPost<T>(
   payload: Record<string, unknown>,
   gasUrl?: string,
 ): Promise<T> {
-  const res = await fetch("/api/gas", {
-    method: "POST",
-    headers: buildHeaders(gasUrl),
-    body: JSON.stringify({ route, method, payload }),
-  });
-  const data = await res.json();
-  if (!data.ok) {
-    throw new GasApiError(
-      data.error?.message || "Erro ao gravar na planilha.",
-      data.error?.code || "storage_error",
-      data.error?.details ?? null,
-    );
-  }
+  const effectiveUrl = (gasUrl ?? getStoredGasUrl()).trim() || DEFAULT_GAS_URL;
+  const serialized = JSON.stringify({ route, method, payload });
+
+  const data = await fetchDirectGas(
+    effectiveUrl,
+    {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: serialized,
+    },
+    "Erro ao gravar na planilha.",
+  );
   return data as T;
 }
 

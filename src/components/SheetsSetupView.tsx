@@ -13,7 +13,6 @@ import { isValidGasUrl, testGasConnection } from "../services/checklistClient";
 
 interface SheetsSetupViewProps {
   gasUrl: string;
-  hasServerUrl: boolean;
   supportsBatch: boolean | null;
   lastSyncedAt: string | null;
   onSaveGasUrl: (url: string) => Promise<void>;
@@ -23,7 +22,6 @@ interface SheetsSetupViewProps {
 
 export const SheetsSetupView: React.FC<SheetsSetupViewProps> = ({
   gasUrl,
-  hasServerUrl,
   supportsBatch,
   lastSyncedAt,
   onSaveGasUrl,
@@ -41,7 +39,7 @@ export const SheetsSetupView: React.FC<SheetsSetupViewProps> = ({
     e.preventDefault();
     setStatusMsg(null);
     const trimmed = urlInput.trim();
-    if (!trimmed && !hasServerUrl) {
+    if (!trimmed) {
       await onSaveGasUrl("");
       setStatusMsg({
         type: "ok",
@@ -147,12 +145,6 @@ export const SheetsSetupView: React.FC<SheetsSetupViewProps> = ({
             />
           </div>
 
-          {hasServerUrl && !urlInput.trim() && (
-            <p className="text-xs text-emerald-700 font-medium">
-              O servidor já possui uma URL padrão configurada no ambiente.
-            </p>
-          )}
-
           {statusMsg && (
             <div
               className={`rounded-xl px-3.5 py-2.5 text-xs font-medium flex items-center gap-2 ${
@@ -174,7 +166,7 @@ export const SheetsSetupView: React.FC<SheetsSetupViewProps> = ({
             >
               {testing ? "Testando conexão..." : "Testar e salvar conexão"}
             </button>
-            {(gasUrl || hasServerUrl) && (
+            {gasUrl && (
               <button
                 type="button"
                 onClick={() => void onFullSync()}

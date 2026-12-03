@@ -11,7 +11,6 @@ import { ResumoView } from "./components/ResumoView";
 import { ServicosSelosView } from "./components/ServicosSelosView";
 import {
   GasApiError,
-  checkServerConfig,
   fetchBootstrapOrLegacy,
   fetchPoligonais,
   fetchSelos,
@@ -37,7 +36,6 @@ type ActiveTab = "checklist" | "resumo" | "servicos_selos";
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
   const [gasUrl] = useState<string>(() => getStoredGasUrl());
-  const [hasServerUrl, setHasServerUrl] = useState(false);
   const [cache, setCache] = useState<LocalCacheState>(() => loadCache());
   const [queue, setQueue] = useState<QueuedOperation[]>(() => loadQueue());
   const [isSyncing, setIsSyncing] = useState(false);
@@ -48,7 +46,7 @@ export default function App() {
 
   const syncingRef = useRef(false);
   const blurTimerRef = useRef<number | null>(null);
-  const isConnected = Boolean(gasUrl.trim()) || hasServerUrl;
+  const isConnected = Boolean(gasUrl.trim());
   const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
 
   // Retract mobile bottom nav when typing or when virtual keyboard opens
@@ -115,16 +113,9 @@ export default function App() {
     saveQueue(queue);
   }, [queue]);
 
-  // Check if server has APPS_SCRIPT_URL configured in env
-  useEffect(() => {
-    void checkServerConfig().then((res) => {
-      setHasServerUrl(res.hasServerUrl);
-    });
-  }, []);
-
   const refreshAllFromSheet = useCallback(
     async (overrideUrl?: string) => {
-      const effectiveConnected = Boolean((overrideUrl ?? gasUrl).trim()) || hasServerUrl;
+      const effectiveConnected = Boolean((overrideUrl ?? gasUrl).trim());
       if (!effectiveConnected) return;
       setIsSyncing(true);
       try {
@@ -137,7 +128,7 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [gasUrl, hasServerUrl, cache],
+    [gasUrl, cache],
   );
 
   // Initial load on mount when connected
