@@ -1,0 +1,2080 @@
+// Código otimizado do Google Apps Script (v2) — compatível 100% com a planilha atual
+// e com o link antigo, mas sem o delay no celular e com correções de fuso/proteção.
+
+export const OPTIMIZED_APPS_SCRIPT_CODE = `const SELOS_HEADERS = [
+  "id",
+  "numero_selo",
+  "localizacao",
+  "poligonal",
+  "data_inicio",
+  "data_fim",
+  "status",
+  "pendencia",
+  "criado_em",
+  "atualizado_em",
+];
+
+const LEGACY_SELOS_HEADERS = [
+  "id",
+  "numero_selo",
+  "localizacao",
+  "poligonal",
+  "data_inicio",
+  "data_fim",
+  "status",
+  "criado_em",
+  "atualizado_em",
+];
+
+const VISITORIAS_HEADERS = [
+  "id",
+  "localizacao",
+  "poligonal",
+  "efetivo",
+  "data_visitoria",
+  "criado_em",
+  "atualizado_em",
+];
+
+const POLIGONAIS_HEADERS = [
+  "id",
+  "localizacao",
+  "poligonal",
+  "criado_em",
+  "atualizado_em",
+];
+
+const LEGACY_VISITORIAS_HEADERS = [
+  "id",
+  "localizacao",
+  "poligonal",
+  "selo",
+  "efetivo",
+  "data_visitoria",
+  "criado_em",
+  "atualizado_em",
+];
+
+const LEGACY_AREAS_HEADERS = [
+  "id",
+  "nome",
+  "nome_normalizado",
+  "criado_em",
+  "atualizado_em",
+];
+
+const AREAS_HEADERS = [
+  "id",
+  "nome",
+  "construtora",
+  "nome_normalizado",
+  "criado_em",
+  "atualizado_em",
+];
+
+const SERVICOS_SELOS_SHEET_NAME = "serviços selos";
+const SERVICOS_SELOS_DEFAULT_HEADERS = [
+  "", "", "", "", "", "", "", "",
+  "Chave I", "Chave J", "", "",
+  "Coluna M", "", "Coluna O", "Coluna P", "Coluna Q",
+  "Supressão", "Adição", "Data registro", "Log alteração",
+];
+
+const DEFAULT_COMPANY = "Sem construtora";
+const LOCATION_SHEET_PREFIX = "Local - ";
+const COMPANY_SHEET_PREFIX = "Construtora - ";
+const PROTECTION_DESCRIPTION = "Checklist de Obras - edição controlada pelo aplicativo";
+
+const LOCATION_VIEW_HEADERS = [
+  "Mês",
+  "Data",
+  "Selo",
+  "Poligonal",
+  "Status",
+  "Data de início",
+  "Data de fim",
+];
+
+const COMPANY_VIEW_TITLE = "Desempenho da construtora";
+const COMPANY_SUMMARY_HEADERS = ["Indicador", "Resultado"];
+const COMPANY_LOCATION_HEADERS = [
+  "Localização",
+  "Poligonais",
+  "Selos",
+  "Finalizados",
+  "Em andamento",
+  "Com pendência",
+  "Visitorias",
+  "Soma de efetivo",
+  "Média de efetivo",
+  "Produtividade",
+];
+const COMPANY_SEAL_HEADERS = [
+  "Mês",
+  "Construtora",
+  "Localização",
+  "Poligonal",
+  "Selo",
+  "Status",
+  "Data de início",
+  "Data de fim",
+  "Pendência",
+];
+const LEGACY_LOCATION_VIEW_HEADERS = [
+  "Mês",
+  "Data",
+  "Tipo",
+  "Selo",
+  "Poligonal",
+  "Status",
+  "Efetivo",
+  "Data de início",
+  "Data de fim",
+];
+
+function setupChecklist() {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    if (!spreadsheet) throw apiError_("Abra este código a partir da planilha do checklist.", "invalid_setup");
+    const tz = spreadsheet.getSpreadsheetTimeZone();
+    ensureSheets_(spreadsheet, tz);
+    const data = loadAllData_(spreadsheet, tz);
+    ensureAreasFromRecords_(spreadsheet, data);
+    ensurePolygonsFromRecords_(spreadsheet, data);
+    sortVisitorias_(data.visitorias);
+    configureSheetProtections_(spreadsheet, data);
+    const visitoriasSheet = spreadsheet.getSheetByName("Visitorias");
+    writeRows_(visitoriasSheet, VISITORIAS_HEADERS, data.visitorias);
+    formatVisitoriasSheet_(visitoriasSheet, data.visitorias.length);
+    syncLocationSheets_(spreadsheet, data);
+    syncCompanySheets_(spreadsheet, data);
+    return { ok: true, message: "Abas centrais, visitorias, localizações e construtoras prontas." };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu("Checklist de Obras")
+    .addItem("Atualizar abas por localização e construtora", "atualizarAbasLocalizacoes")
+    .addToUi();
+}
+
+function atualizarAbasLocalizacoes() {
+  const result = setupChecklist();
+  SpreadsheetApp.getUi().alert(result.message);
+}
+
+function doGet(event) {
+  const params = (event && event.parameter) || {};
+  return handleRequest_(params.route || "/api/health", "GET", params, {});
+}
+
+function doPost(event) {
+  let body;
+  try {
+    body = JSON.parse(event && event.postData ? event.postData.contents : "");
+  } catch {
+    return jsonResponse_({ ok: false, error: { message: "Dados inválidos.", code: "invalid_input" } });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse_({ ok: false, error: { message: "Dados inválidos.", code: "invalid_input" } });
+  }
+  const payload = body.payload && typeof body.payload === "object" ? body.payload : {};
+  return handleRequest_(body.route, body.method || "POST", {}, payload);
+}
+
+function handleRequest_(route, method, params, payload) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch {
+    return jsonResponse_({
+      ok: false,
+      error: { message: "A planilha está ocupada. Tente novamente em instantes.", code: "storage_busy" },
+    });
+  }
+
+  try {
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    if (!spreadsheet) throw apiError_("A planilha do checklist não está vinculada ao aplicativo.", "invalid_setup");
+    const tz = spreadsheet.getSpreadsheetTimeZone();
+    ensureSheets_(spreadsheet, tz);
+    const data = loadAllData_(spreadsheet, tz);
+    ensureAreasFromRecords_(spreadsheet, data);
+    ensurePolygonsFromRecords_(spreadsheet, data);
+
+    if (route === "/api/batch" && method === "POST") {
+      return jsonResponse_(executeBatch_(payload, spreadsheet, data));
+    }
+
+    if (route === "/api/sync" && method === "POST") {
+      sortVisitorias_(data.visitorias);
+      configureSheetProtections_(spreadsheet, data);
+      syncLocationSheets_(spreadsheet, data);
+      syncCompanySheets_(spreadsheet, data);
+      return jsonResponse_({ ok: true, message: "Abas espelho sincronizadas." });
+    }
+
+    const result = executeRoute_(route, method, params, payload, spreadsheet, data, { deferMirrorSync: false });
+    return jsonResponse_(result);
+  } catch (error) {
+    console.error(error);
+    return jsonResponse_({
+      ok: false,
+      error: {
+        message: error.message || "Não foi possível concluir a operação na planilha.",
+        code: error.code || "storage_error",
+        details: error.details || null,
+      },
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function loadAllData_(spreadsheet, tz) {
+  return {
+    selos: readRows_(spreadsheet.getSheetByName("Selos"), SELOS_HEADERS, tz),
+    visitorias: readRows_(spreadsheet.getSheetByName("Visitorias"), VISITORIAS_HEADERS, tz),
+    areas: readRows_(spreadsheet.getSheetByName("Áreas"), AREAS_HEADERS, tz),
+    poligonais: readRows_(spreadsheet.getSheetByName("Poligonais"), POLIGONAIS_HEADERS, tz),
+  };
+}
+
+function executeBatch_(payload, spreadsheet, data) {
+  const ops = Array.isArray(payload.operacoes) ? payload.operacoes : [];
+  if (!ops.length) throw apiError_("Nenhuma operação informada no lote.", "invalid_input");
+
+  const dirty = {
+    selos: false,
+    visitorias: false,
+    areas: false,
+    poligonais: false,
+    locations: new Set(),
+    companies: new Set(),
+    fullMirror: false,
+  };
+
+  const results = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i] || {};
+    const opRoute = op.route;
+    const opMethod = op.method || "POST";
+    const opPayload = op.payload || {};
+    try {
+      const res = executeRoute_(opRoute, opMethod, {}, opPayload, spreadsheet, data, {
+        deferWrite: true,
+        dirty,
+      });
+      results.push({ index: i, ok: true, result: res });
+    } catch (err) {
+      results.push({
+        index: i,
+        ok: false,
+        error: {
+          message: err.message || "Falha na operação.",
+          code: err.code || "storage_error",
+          details: err.details || null,
+        },
+      });
+    }
+  }
+
+  flushChanges_(spreadsheet, data, dirty);
+  return { ok: true, results };
+}
+
+function executeRoute_(route, method, params, payload, spreadsheet, data, opts) {
+  const deferWrite = Boolean(opts && opts.deferWrite);
+  const dirty = (opts && opts.dirty) || {
+    selos: false,
+    visitorias: false,
+    areas: false,
+    poligonais: false,
+    locations: new Set(),
+    companies: new Set(),
+    fullMirror: false,
+  };
+
+  if (route === "/api/health" && method === "GET") {
+    return { ok: true, mode: "google-sheets", version: "2.2-servicos-selos" };
+  }
+
+  if (route === "/api/bootstrap" && method === "GET") {
+    const areas = data.areas
+      .slice()
+      .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }))
+      .map(areaView_);
+    const construtoras = Array.from(new Set(data.areas.map(companyForArea_)))
+      .sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+    const poligonaisPorArea = {};
+    for (const row of data.poligonais) {
+      const areaKey = normalizeArea_(row.localizacao);
+      if (!areaKey) continue;
+      if (!poligonaisPorArea[areaKey]) poligonaisPorArea[areaKey] = [];
+      const poly = String(row.poligonal || "").replace(/\\s+/g, " ").trim();
+      if (poly && !poligonaisPorArea[areaKey].some((p) => normalizeText_(p) === normalizeText_(poly))) {
+        poligonaisPorArea[areaKey].push(poly);
+      }
+    }
+    Object.keys(poligonaisPorArea).forEach((k) => {
+      poligonaisPorArea[k].sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }));
+    });
+    const openSelos = data.selos
+      .filter((row) => row.status === "em_andamento")
+      .sort((a, b) => a.data_inicio.localeCompare(b.data_inicio)
+        || a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }))
+      .map(sealView_);
+    return {
+      ok: true,
+      areas,
+      construtoras,
+      poligonaisPorArea,
+      pares: recentPairs_(data),
+      selosEmAndamento: openSelos,
+      supportsServicosSelos: true,
+    };
+  }
+
+  if (route === "/api/areas" && method === "GET") {
+    const query = normalizeArea_(params.q);
+    const areas = data.areas
+      .filter((area) => !query || normalizeArea_(area.nome).includes(query))
+      .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }));
+    return { ok: true, areas: areas.map(areaView_) };
+  }
+
+  if (route === "/api/construtoras" && method === "GET") {
+    const construtoras = Array.from(new Set(data.areas.map(companyForArea_)))
+      .sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+    return { ok: true, construtoras };
+  }
+
+  if (route === "/api/areas" && method === "POST") {
+    const nome = cleanText_(payload.nome, "o nome da área", 120);
+    const construtora = payload.construtora === undefined || payload.construtora === null || payload.construtora === ""
+      ? DEFAULT_COMPANY
+      : cleanText_(payload.construtora, "a construtora", 120);
+    const areaKey = normalizeArea_(nome);
+    if (!areaKey) throw apiError_("Informe o nome da área corretamente.", "invalid_input");
+    const existing = data.areas.find((area) => normalizeArea_(area.nome) === areaKey);
+    if (existing) {
+      throw apiError_(
+        \`A área \${existing.nome} já está cadastrada.\`,
+        "area_duplicada",
+        { existente: areaView_(existing) },
+      );
+    }
+    const semelhantes = findSimilarAreas_(data.areas, areaKey);
+    if (semelhantes.length) {
+      throw apiError_(
+        \`Existe uma área com nome muito parecido: \${semelhantes[0].nome}. Confira antes de cadastrar outra.\`,
+        "area_semelhante",
+        { semelhantes: semelhantes.map(areaView_) },
+      );
+    }
+    const now = new Date().toISOString();
+    const area = {
+      id: Utilities.getUuid(),
+      nome,
+      construtora,
+      nome_normalizado: areaKey,
+      criado_em: now,
+      atualizado_em: now,
+    };
+    data.areas.push(area);
+    dirty.areas = true;
+    dirty.locations.add(areaKey);
+    dirty.companies.add(companyForArea_(area));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, area: areaView_(area) };
+  }
+
+  if (route === "/api/poligonais" && method === "GET") {
+    const localizacao = cleanText_(params.localizacao, "a localização", 120);
+    const areaKey = normalizeArea_(localizacao);
+    const seen = new Set();
+    const poligonais = [];
+    for (const row of data.poligonais) {
+      if (normalizeArea_(row.localizacao) !== areaKey) continue;
+      const poligonal = String(row.poligonal || "").replace(/\\s+/g, " ").trim();
+      const key = normalizeText_(poligonal);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      poligonais.push(poligonal);
+    }
+    poligonais.sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }));
+    return { ok: true, poligonais };
+  }
+
+  if (route === "/api/cadastros" && method === "POST") {
+    const localizacaoInformada = cleanText_(payload.localizacao, "a localização", 120);
+    const poligonal = cleanText_(payload.poligonal, "a poligonal", 60);
+    const construtora = cleanText_(payload.construtora, "a construtora", 120);
+    const areaKey = normalizeArea_(localizacaoInformada);
+    if (!areaKey) throw apiError_("Informe o nome da localização corretamente.", "invalid_input");
+    let area = data.areas.find((item) => normalizeArea_(item.nome) === areaKey);
+    let construtoraAtualizada = false;
+    if (!area) {
+      const semelhantes = findSimilarAreas_(data.areas, areaKey);
+      if (semelhantes.length) {
+        throw apiError_(
+          \`Existe uma localização com nome muito parecido: \${semelhantes[0].nome}. Confira antes de cadastrar outra.\`,
+          "area_semelhante",
+          { semelhantes: semelhantes.map(areaView_) },
+        );
+      }
+      const now = new Date().toISOString();
+      area = {
+        id: Utilities.getUuid(),
+        nome: localizacaoInformada,
+        construtora,
+        nome_normalizado: areaKey,
+        criado_em: now,
+        atualizado_em: now,
+      };
+      data.areas.push(area);
+      dirty.areas = true;
+    } else {
+      const construtoraAtual = String(area.construtora || "").trim() || DEFAULT_COMPANY;
+      if (construtoraAtual === DEFAULT_COMPANY) {
+        area.construtora = construtora;
+        area.atualizado_em = new Date().toISOString();
+        construtoraAtualizada = true;
+        dirty.areas = true;
+        dirty.companies.add(DEFAULT_COMPANY);
+      } else if (normalizeText_(construtoraAtual) !== normalizeText_(construtora)) {
+        throw apiError_(
+          \`A localização \${area.nome} já está vinculada à construtora \${construtoraAtual}.\`,
+          "area_construtora_divergente",
+          { existente: areaView_(area) },
+        );
+      }
+    }
+    const polygonKey = normalizeText_(poligonal);
+    const existing = data.poligonais.find((item) => normalizeArea_(item.localizacao) === areaKey
+      && normalizeText_(item.poligonal) === polygonKey);
+    if (existing) {
+      if (construtoraAtualizada) {
+        dirty.locations.add(areaKey);
+        dirty.companies.add(companyForArea_(area));
+        if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+      }
+      return { ok: true, area: areaView_(area), poligonal, criado: false };
+    }
+    const now = new Date().toISOString();
+    data.poligonais.push({
+      id: Utilities.getUuid(),
+      localizacao: area.nome,
+      poligonal,
+      criado_em: now,
+      atualizado_em: now,
+    });
+    dirty.poligonais = true;
+    dirty.locations.add(areaKey);
+    dirty.companies.add(companyForArea_(area));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, area: areaView_(area), poligonal, criado: true };
+  }
+
+  if (route === "/api/cadastros" && method === "PATCH") {
+    const areaId = cleanText_(payload.area_id, "o identificador da localização", 120);
+    const localizacaoOriginal = cleanText_(payload.localizacao_original, "a localização original", 120);
+    const poligonalOriginal = cleanText_(payload.poligonal_original, "a poligonal original", 60);
+    const localizacao = cleanText_(payload.localizacao, "a localização", 120);
+    const poligonal = cleanText_(payload.poligonal, "a poligonal", 60);
+    const construtora = cleanText_(payload.construtora, "a construtora", 120);
+    const originalAreaKey = normalizeArea_(localizacaoOriginal);
+    const areaKey = normalizeArea_(localizacao);
+    const originalPolygonKey = normalizeText_(poligonalOriginal);
+    const polygonKey = normalizeText_(poligonal);
+    const area = data.areas.find((item) => item.id === areaId)
+      || data.areas.find((item) => normalizeArea_(item.nome) === originalAreaKey);
+    if (!area || normalizeArea_(area.nome) !== originalAreaKey) {
+      throw apiError_("O cadastro selecionado não foi encontrado. Atualize a pesquisa e tente novamente.", "cadastro_nao_encontrado");
+    }
+    const poligonalSelecionada = data.poligonais.find((item) => normalizeArea_(item.localizacao) === originalAreaKey
+      && normalizeText_(item.poligonal) === originalPolygonKey);
+    if (!poligonalSelecionada) {
+      throw apiError_("A poligonal selecionada não foi encontrada. Atualize a pesquisa e tente novamente.", "cadastro_nao_encontrado");
+    }
+    const areaExistente = data.areas.find((item) => item.id !== area.id && normalizeArea_(item.nome) === areaKey);
+    if (areaExistente) {
+      throw apiError_(
+        \`A localização \${areaExistente.nome} já está cadastrada. Escolha outro nome.\`,
+        "area_ja_existente",
+        { existente: areaView_(areaExistente) },
+      );
+    }
+    const semelhantes = findSimilarAreas_(data.areas, areaKey).filter((item) => item.id !== area.id);
+    if (areaKey !== originalAreaKey && semelhantes.length) {
+      throw apiError_(
+        \`Existe uma localização com nome muito parecido: \${semelhantes[0].nome}. Confira antes de renomear.\`,
+        "area_semelhante",
+        { semelhantes: semelhantes.map(areaView_) },
+      );
+    }
+    const poligonalExistente = data.poligonais.find((item) => item.id !== poligonalSelecionada.id
+      && normalizeArea_(item.localizacao) === areaKey && normalizeText_(item.poligonal) === polygonKey);
+    if (poligonalExistente) {
+      throw apiError_(
+        \`A poligonal \${poligonalExistente.poligonal} já está cadastrada nesta localização.\`,
+        "poligonal_ja_existente",
+      );
+    }
+
+    const now = new Date().toISOString();
+    if (area.nome !== localizacao) {
+      area.nome = localizacao;
+      area.nome_normalizado = areaKey;
+      for (const item of data.poligonais) {
+        if (normalizeArea_(item.localizacao) !== originalAreaKey) continue;
+        item.localizacao = localizacao;
+        item.atualizado_em = now;
+      }
+      for (const item of data.selos) {
+        if (normalizeArea_(item.localizacao) !== originalAreaKey) continue;
+        item.localizacao = localizacao;
+        item.atualizado_em = now;
+        dirty.selos = true;
+      }
+      for (const item of data.visitorias) {
+        if (normalizeArea_(item.localizacao) !== originalAreaKey) continue;
+        item.localizacao = localizacao;
+        item.atualizado_em = now;
+        dirty.visitorias = true;
+      }
+    }
+    area.construtora = construtora;
+    area.atualizado_em = now;
+    poligonalSelecionada.localizacao = localizacao;
+    poligonalSelecionada.poligonal = poligonal;
+    poligonalSelecionada.atualizado_em = now;
+    if (poligonalOriginal !== poligonal) {
+      for (const item of data.selos) {
+        if (normalizeArea_(item.localizacao) !== areaKey || normalizeText_(item.poligonal) !== originalPolygonKey) continue;
+        item.poligonal = poligonal;
+        item.atualizado_em = now;
+        dirty.selos = true;
+      }
+      for (const item of data.visitorias) {
+        if (normalizeArea_(item.localizacao) !== areaKey || normalizeText_(item.poligonal) !== originalPolygonKey) continue;
+        item.poligonal = poligonal;
+        item.atualizado_em = now;
+        dirty.visitorias = true;
+      }
+    }
+    dirty.areas = true;
+    dirty.poligonais = true;
+    dirty.fullMirror = true;
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, area: areaView_(area), poligonal, criado: false, atualizado: true };
+  }
+
+  if (route === "/api/pares" && method === "GET") {
+    return { ok: true, pares: recentPairs_(data) };
+  }
+
+  if (route === "/api/selos" && method === "GET") {
+    const localizacao = cleanText_(params.localizacao, "a localização", 120);
+    const poligonal = cleanText_(params.poligonal, "a poligonal", 60);
+    const seloParam = String(params.selo || "").trim();
+    const selo = seloParam ? cleanText_(seloParam, "o selo", 40) : "";
+    const selos = data.selos
+      .filter((row) => row.status === "em_andamento"
+        && normalizeArea_(row.localizacao) === normalizeArea_(localizacao)
+        && normalizeText_(row.poligonal) === normalizeText_(poligonal)
+        && (!selo || normalizeSeal_(row.numero_selo) === normalizeSeal_(selo)))
+      .sort((a, b) => a.data_inicio.localeCompare(b.data_inicio)
+        || a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }));
+    return { ok: true, selos: selos.map(sealView_) };
+  }
+
+  if (route === "/api/selos" && method === "POST") {
+    const numero = cleanText_(payload.numero_selo, "o número do selo", 40);
+    const localizacaoInformada = cleanText_(payload.localizacao, "a localização", 120);
+    const area = requireArea_(data.areas, localizacaoInformada);
+    const localizacao = area.nome;
+    const poligonal = cleanText_(payload.poligonal, "a poligonal", 60);
+    const inicio = cleanDate_(payload.data_inicio, "a data de início");
+    const sealKey = normalizeSeal_(numero);
+    if (!sealKey) throw apiError_("Informe o número do selo corretamente.", "invalid_input");
+    const poligonalKey = normalizeText_(poligonal);
+    const areaKey = normalizeArea_(localizacao);
+    const existing = data.selos.find((row) => normalizeArea_(row.localizacao) === areaKey
+      && normalizeSeal_(row.numero_selo) === sealKey
+      && normalizeText_(row.poligonal) === poligonalKey);
+    if (existing) {
+      throw apiError_(
+        \`O selo \${existing.numero_selo} já está cadastrado na poligonal \${existing.poligonal}, em \${existing.localizacao}.\`,
+        "selo_duplicado",
+        { existente: sealView_(existing) },
+      );
+    }
+    const now = new Date().toISOString();
+    const selo = {
+      id: Utilities.getUuid(),
+      numero_selo: numero,
+      localizacao,
+      poligonal,
+      data_inicio: inicio,
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "",
+      criado_em: now,
+      atualizado_em: now,
+    };
+    data.selos.push(selo);
+    dirty.selos = true;
+    if (ensureSinglePolygon_(data, localizacao, poligonal, now)) dirty.poligonais = true;
+    dirty.locations.add(areaKey);
+    dirty.companies.add(companyForArea_(area));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, selo: sealView_(selo) };
+  }
+
+  const sealMatch = String(route || "").match(/^\\/api\\/selos\\/(.+)$/);
+  if (sealMatch && method === "PATCH") {
+    const id = decodeURIComponent(sealMatch[1]);
+    const selo = data.selos.find((row) => row.id === id);
+    if (!selo) throw apiError_("Selo não encontrado.", "not_found");
+    const inicio = cleanDate_(payload.data_inicio, "a data de início");
+    const fim = payload.data_fim === null || payload.data_fim === ""
+      ? null : cleanDate_(payload.data_fim, "a data de fim");
+    const pendencia = payload.pendencia === undefined
+      ? String(selo.pendencia || "").replace(/\\s+/g, " ").trim()
+      : cleanPendencia_(payload.pendencia);
+    if (fim && fim < inicio) throw apiError_("A data de fim não pode ser anterior à data de início.", "invalid_date_range");
+    selo.data_inicio = inicio;
+    selo.data_fim = fim;
+    selo.status = fim ? "finalizado" : "em_andamento";
+    selo.pendencia = pendencia;
+    selo.atualizado_em = new Date().toISOString();
+    dirty.selos = true;
+    dirty.locations.add(normalizeArea_(selo.localizacao));
+    dirty.companies.add(companyForLocation_(data.areas, selo.localizacao));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, selo: sealView_(selo) };
+  }
+
+  if (sealMatch && method === "DELETE") {
+    const id = decodeURIComponent(sealMatch[1]);
+    const index = data.selos.findIndex((row) => row.id === id);
+    if (index < 0) throw apiError_("Selo não encontrado.", "not_found");
+    const [removed] = data.selos.splice(index, 1);
+    dirty.selos = true;
+    dirty.locations.add(normalizeArea_(removed.localizacao));
+    dirty.companies.add(companyForLocation_(data.areas, removed.localizacao));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true };
+  }
+
+  if (route === "/api/visitorias" && method === "POST") {
+    const localizacaoInformada = cleanText_(payload.localizacao, "a localização", 120);
+    const area = requireArea_(data.areas, localizacaoInformada);
+    const localizacao = area.nome;
+    const poligonal = cleanText_(payload.poligonal, "a poligonal", 60);
+    const dataVisita = cleanDate_(payload.data_visitoria, "a data da visitoria");
+    const efetivo = Number(payload.efetivo);
+    if (!Number.isInteger(efetivo) || efetivo < 1 || efetivo > 999) {
+      throw apiError_("Informe o efetivo corretamente.", "invalid_input");
+    }
+    const existing = data.visitorias.find((row) => row.data_visitoria === dataVisita
+      && normalizeArea_(row.localizacao) === normalizeArea_(localizacao)
+      && normalizeText_(row.poligonal) === normalizeText_(poligonal));
+    const now = new Date().toISOString();
+    const visitoria = existing || { id: Utilities.getUuid(), criado_em: now };
+    visitoria.localizacao = localizacao;
+    visitoria.poligonal = poligonal;
+    visitoria.efetivo = efetivo;
+    visitoria.data_visitoria = dataVisita;
+    visitoria.atualizado_em = now;
+    if (!existing) data.visitorias.push(visitoria);
+    dirty.visitorias = true;
+    if (ensureSinglePolygon_(data, localizacao, poligonal, now)) dirty.poligonais = true;
+    dirty.companies.add(companyForArea_(area));
+    if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
+    return { ok: true, visitoria: visitoriaView_(visitoria) };
+  }
+
+  if (route === "/api/resumo" && method === "GET") {
+    const { start, end } = dateRange_(params.inicio, params.fim);
+    const finalizados = data.selos
+      .filter((row) => row.status === "finalizado" && row.data_fim >= start && row.data_fim <= end)
+      .sort((a, b) => b.data_fim.localeCompare(a.data_fim)
+        || a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }));
+    const visitorias = data.visitorias.filter((row) => row.data_visitoria >= start && row.data_visitoria <= end);
+    const construtoraSelecionada = String(params.construtora || "").trim();
+    const finalizadosDetalhados = construtoraSelecionada
+      ? finalizados.filter((row) => normalizeText_(companyForLocation_(data.areas, row.localizacao)) === normalizeText_(construtoraSelecionada))
+      : finalizados;
+    const localizacoes = new Set(finalizados.map((row) => normalizeArea_(row.localizacao)).filter(Boolean));
+    const resumoGeral = summaryMetrics_(finalizados.length, visitorias);
+    return {
+      ok: true,
+      resumo: {
+        inicio: start,
+        fim: end,
+        ...resumoGeral,
+        total_localizacoes: localizacoes.size,
+      },
+      resumo_construtoras: companySummaries_(data.areas, finalizados, visitorias),
+      finalizados: finalizadosDetalhados.map((row) => ({
+        numero_selo: row.numero_selo,
+        construtora: companyForLocation_(data.areas, row.localizacao),
+        localizacao: row.localizacao,
+        poligonal: row.poligonal,
+        data_inicio: row.data_inicio,
+        data_fim: row.data_fim,
+        duracao_dias: daysBetween_(row.data_inicio, row.data_fim),
+      })),
+    };
+  }
+
+  if (route === "/api/servicos-selos/buscar" && method === "GET") {
+    return searchServicosSelos_(spreadsheet, params.localizacao, params.poligonal, params.selo);
+  }
+
+  const servicoSeloMatch = String(route || "").match(/^\\/api\\/servicos-selos\\/(\\d+)$/);
+  if (servicoSeloMatch && method === "PATCH") {
+    const rowNumber = Number(servicoSeloMatch[1]);
+    return updateServicoSeloRow_(spreadsheet, rowNumber, payload);
+  }
+
+  throw apiError_("Operação não disponível.", "not_found");
+}
+
+function flushChanges_(spreadsheet, data, dirty) {
+  if (dirty.selos) {
+    const sheet = spreadsheet.getSheetByName("Selos");
+    writeRows_(sheet, SELOS_HEADERS, data.selos);
+    updateControlledProtectionRange_(sheet, data.selos.length, [2, 5, 6, 8]);
+  }
+  if (dirty.visitorias) {
+    sortVisitorias_(data.visitorias);
+    const sheet = spreadsheet.getSheetByName("Visitorias");
+    writeRows_(sheet, VISITORIAS_HEADERS, data.visitorias);
+    formatVisitoriasSheet_(sheet, data.visitorias.length);
+    updateControlledProtectionRange_(sheet, data.visitorias.length, [4, 5]);
+  }
+  if (dirty.areas) {
+    const sheet = spreadsheet.getSheetByName("Áreas");
+    writeRows_(sheet, AREAS_HEADERS, data.areas);
+    updateControlledProtectionRange_(sheet, data.areas.length, [3]);
+  }
+  if (dirty.poligonais) {
+    const sheet = spreadsheet.getSheetByName("Poligonais");
+    writeRows_(sheet, POLIGONAIS_HEADERS, data.poligonais);
+    updateControlledProtectionRange_(sheet, data.poligonais.length, []);
+  }
+
+  if (dirty.fullMirror) {
+    syncLocationSheets_(spreadsheet, data);
+    syncCompanySheets_(spreadsheet, data);
+    return;
+  }
+
+  if (dirty.locations.size > 0) {
+    const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+    const assigned = new Set();
+    for (const areaKey of dirty.locations) {
+      const area = data.areas.find((item) => normalizeArea_(item.nome) === areaKey);
+      if (!area) continue;
+      const sheet = locationViewSheet_(spreadsheet, area.nome, existing, assigned);
+      writeLocationView_(sheet, locationViewRows_(areaKey, data));
+    }
+  }
+
+  if (dirty.companies.size > 0) {
+    const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+    const assigned = new Set();
+    for (const company of dirty.companies) {
+      if (!company) continue;
+      const sheet = companyViewSheet_(spreadsheet, company, existing, assigned);
+      writeCompanyView_(sheet, companyViewRows_(company, data));
+    }
+  }
+}
+
+function updateControlledProtectionRange_(sheet, rowCount, editableColumns) {
+  if (!sheet) return;
+  const protection = ensureSheetProtection_(sheet);
+  protection.setWarningOnly(false);
+  const ranges = rowCount > 0
+    ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1))
+    : [];
+  protection.setUnprotectedRanges(ranges);
+}
+
+function ensureSinglePolygon_(data, localizacao, poligonal, now) {
+  const key = polygonKey_(localizacao, poligonal);
+  if (!key) return false;
+  const exists = data.poligonais.some((row) => polygonKey_(row.localizacao, row.poligonal) === key);
+  if (exists) return false;
+  data.poligonais.push({
+    id: Utilities.getUuid(),
+    localizacao,
+    poligonal,
+    criado_em: now,
+    atualizado_em: now,
+  });
+  return true;
+}
+
+function recentPairs_(data) {
+  const merged = [
+    ...data.selos.map((row) => ({ ...row, recent: row.atualizado_em || row.criado_em || "" })),
+    ...data.visitorias.map((row) => ({ ...row, recent: row.atualizado_em || row.criado_em || row.data_visitoria })),
+  ].sort((a, b) => String(b.recent).localeCompare(String(a.recent)));
+  const seen = new Set();
+  const pairs = [];
+  for (const row of merged) {
+    const key = \`\${normalizeArea_(row.localizacao)}\\u0000\${normalizeText_(row.poligonal)}\`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ localizacao: row.localizacao, poligonal: row.poligonal });
+    if (pairs.length === 12) break;
+  }
+  return pairs;
+}
+
+function sortVisitorias_(list) {
+  list.sort((a, b) => String(b.data_visitoria).localeCompare(String(a.data_visitoria))
+    || String(a.localizacao).localeCompare(String(b.localizacao), "pt-BR", { sensitivity: "base" }));
+}
+
+function ensureSheets_(spreadsheet, tz) {
+  ensureSealsSheet_(spreadsheet, tz);
+  ensureVisitoriasSheet_(spreadsheet, tz);
+  ensureAreasSheet_(spreadsheet);
+  ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
+  ensureServicosSelosSheet_(spreadsheet);
+}
+
+function findServicosSelosSheet_(spreadsheet) {
+  const sheets = spreadsheet.getSheets();
+  for (const sheet of sheets) {
+    if (normalizeArea_(sheet.getName()) === "servicos selos") {
+      return sheet;
+    }
+  }
+  return null;
+}
+
+function ensureServicosSelosSheet_(spreadsheet) {
+  let sheet = findServicosSelosSheet_(spreadsheet);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(SERVICOS_SELOS_SHEET_NAME);
+    sheet.getRange(1, 1, 1, SERVICOS_SELOS_DEFAULT_HEADERS.length).setValues([SERVICOS_SELOS_DEFAULT_HEADERS]);
+    sheet.setFrozenRows(1);
+    sheet.setTabColor("#0f766e");
+    return sheet;
+  }
+  if (sheet.getFrozenRows() < 1) {
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+function ensureSealsSheet_(spreadsheet, tz) {
+  let sheet = spreadsheet.getSheetByName("Selos");
+  if (!sheet) return ensureSheet_(spreadsheet, "Selos", SELOS_HEADERS);
+
+  const width = Math.max(SELOS_HEADERS.length, LEGACY_SELOS_HEADERS.length);
+  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
+  const expectedPrefix = SELOS_HEADERS.every((header, index) => current[index] === header)
+    && current.slice(SELOS_HEADERS.length).every((v) => !v);
+  if (expectedPrefix) {
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  const isLegacy = LEGACY_SELOS_HEADERS.every((header, index) => current[index] === header)
+    && current.slice(LEGACY_SELOS_HEADERS.length).every((v) => !v);
+  if (isLegacy) {
+    const selos = readRows_(sheet, LEGACY_SELOS_HEADERS, tz);
+    for (const selo of selos) selo.pendencia = "";
+    writeRows_(sheet, SELOS_HEADERS, selos);
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  return ensureSheet_(spreadsheet, "Selos", SELOS_HEADERS);
+}
+
+function ensureAreasSheet_(spreadsheet) {
+  let sheet = spreadsheet.getSheetByName("Áreas");
+  if (!sheet) return ensureSheet_(spreadsheet, "Áreas", AREAS_HEADERS);
+
+  const width = Math.max(AREAS_HEADERS.length, LEGACY_AREAS_HEADERS.length, sheet.getLastColumn());
+  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
+  if (current.every((v) => v === "")) return ensureSheet_(spreadsheet, "Áreas", AREAS_HEADERS);
+
+  const expectedPrefix = AREAS_HEADERS.every((header, index) => current[index] === header);
+  if (expectedPrefix && current.slice(AREAS_HEADERS.length).every((v) => !v)) {
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  const headerIndex = new Map();
+  current.forEach((header, index) => {
+    if (header && !headerIndex.has(header)) headerIndex.set(header, index);
+  });
+  const knownHeaders = new Set([...AREAS_HEADERS, ...LEGACY_AREAS_HEADERS]);
+  const unknownHeaders = current.filter((header) => header && !knownHeaders.has(header));
+  if (unknownHeaders.length) {
+    throw apiError_(\`A aba Áreas possui colunas desconhecidas: \${unknownHeaders.join(", ")}.\`, "invalid_setup", { colunas_desconhecidas: unknownHeaders });
+  }
+  if (!headerIndex.has("id") || !headerIndex.has("nome")) {
+    return ensureSheet_(spreadsheet, "Áreas", AREAS_HEADERS);
+  }
+
+  const lastRow = sheet.getLastRow();
+  const values = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
+  const now = new Date().toISOString();
+  const areas = [];
+  for (const cells of values) {
+    if (cells.every((v) => v === "")) continue;
+    const valueFor = (header) => {
+      const index = headerIndex.get(header);
+      return index === undefined ? "" : cells[index];
+    };
+    const id = String(valueFor("id")).trim();
+    const nome = String(valueFor("nome")).replace(/\\s+/g, " ").trim();
+    if (!id || !nome) continue;
+    areas.push({
+      id,
+      nome,
+      construtora: String(valueFor("construtora")).trim() || DEFAULT_COMPANY,
+      nome_normalizado: String(valueFor("nome_normalizado")).trim() || normalizeArea_(nome),
+      criado_em: valueFor("criado_em") || now,
+      atualizado_em: valueFor("atualizado_em") || valueFor("criado_em") || now,
+    });
+  }
+  writeRows_(sheet, AREAS_HEADERS, areas);
+  sheet.setFrozenRows(1);
+  return sheet;
+}
+
+function ensureVisitoriasSheet_(spreadsheet, tz) {
+  let sheet = spreadsheet.getSheetByName("Visitorias");
+  if (!sheet) {
+    sheet = ensureSheet_(spreadsheet, "Visitorias", VISITORIAS_HEADERS);
+    return formatVisitoriasSheet_(sheet, 0);
+  }
+  const width = Math.max(VISITORIAS_HEADERS.length, LEGACY_VISITORIAS_HEADERS.length);
+  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
+  const isLegacy = LEGACY_VISITORIAS_HEADERS.every((header, index) => current[index] === header)
+    && current.slice(LEGACY_VISITORIAS_HEADERS.length).every((v) => !v);
+  if (isLegacy) {
+    const visitorias = readRows_(sheet, LEGACY_VISITORIAS_HEADERS, tz).map((row) => {
+      const { selo, ...visitoria } = row;
+      return visitoria;
+    });
+    writeRows_(sheet, VISITORIAS_HEADERS, visitorias);
+    return formatVisitoriasSheet_(sheet, visitorias.length);
+  }
+  return ensureSheet_(spreadsheet, "Visitorias", VISITORIAS_HEADERS);
+}
+
+function formatVisitoriasSheet_(sheet, rowCount) {
+  sheet.setFrozenRows(1);
+  sheet.setTabColor("#b45309");
+  if (rowCount > 0) sheet.getRange(2, 5, rowCount, 1).setNumberFormat("dd/mm/yyyy");
+  const filter = sheet.getFilter();
+  if (filter) filter.remove();
+  sheet.getRange(1, 1, rowCount + 1, VISITORIAS_HEADERS.length).createFilter();
+  return sheet;
+}
+
+function ensureSheet_(spreadsheet, name, headers) {
+  let sheet = spreadsheet.getSheetByName(name);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(name);
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  } else {
+    const current = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+    if (current.every((v) => v === "")) {
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    } else if (headers.some((header, index) => String(current[index]).trim() !== header)) {
+      throw apiError_(\`A aba \${name} tem cabeçalhos incompatíveis.\`, "invalid_setup");
+    }
+  }
+  sheet.setFrozenRows(1);
+  return sheet;
+}
+
+function readRows_(sheet, headers, tz) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  const values = sheet.getRange(2, 1, lastRow - 1, headers.length).getValues();
+  const rows = [];
+  for (const cells of values) {
+    if (cells.every((v) => v === "")) continue;
+    const row = {};
+    headers.forEach((header, index) => {
+      row[header] = cells[index];
+    });
+    if (!row.id) continue;
+    if ("data_inicio" in row) row.data_inicio = isoDate_(row.data_inicio, tz);
+    if ("data_fim" in row) row.data_fim = isoDate_(row.data_fim, tz) || null;
+    if ("data_visitoria" in row) row.data_visitoria = isoDate_(row.data_visitoria, tz);
+    if ("status" in row && "data_fim" in row) {
+      row.status = row.data_fim ? "finalizado" : "em_andamento";
+    }
+    if ("efetivo" in row) {
+      const n = Number(row.efetivo);
+      row.efetivo = Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    }
+    if ("pendencia" in row) row.pendencia = String(row.pendencia || "").replace(/\\s+/g, " ").trim();
+    if ("preco_unitario" in row) {
+      const p = Number(String(row.preco_unitario || 0).replace(",", "."));
+      row.preco_unitario = Number.isFinite(p) && p >= 0 ? Math.round(p * 100) / 100 : 0;
+    }
+    if ("ocorrencias" in row) {
+      const o = Number(row.ocorrencias);
+      row.ocorrencias = Number.isFinite(o) && o >= 0 ? Math.round(o) : 0;
+    }
+    if ("laudos_total" in row) {
+      const l = Number(row.laudos_total);
+      row.laudos_total = Number.isFinite(l) && l >= 0 ? Math.round(l) : 0;
+    }
+    if ("divergencia_preco" in row) {
+      const dv = String(row.divergencia_preco || "").trim().toLowerCase();
+      row.divergencia_preco = row.divergencia_preco === true || dv === "sim" || dv === "true" ? "Sim" : "Não";
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+function writeRows_(sheet, headers, rows) {
+  sheet.clearContents();
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  if (!rows.length) return;
+  const values = rows.map((row) => headers.map((header) => {
+    const value = row[header];
+    return value === null || value === undefined ? "" : value;
+  }));
+  sheet.getRange(2, 1, values.length, headers.length).setValues(values);
+}
+
+function configureSheetProtections_(spreadsheet, data) {
+  configureControlledSheet_(spreadsheet.getSheetByName("Selos"), SELOS_HEADERS.length, data.selos.length, [2, 5, 6, 8], "B, E, F e H");
+  configureControlledSheet_(spreadsheet.getSheetByName("Visitorias"), VISITORIAS_HEADERS.length, data.visitorias.length, [4, 5], "D e E");
+  configureControlledSheet_(spreadsheet.getSheetByName("Áreas"), AREAS_HEADERS.length, data.areas.length, [3], "C");
+  configureControlledSheet_(spreadsheet.getSheetByName("Poligonais"), POLIGONAIS_HEADERS.length, data.poligonais.length, [], "nenhuma");
+
+  for (const sheet of spreadsheet.getSheets()) {
+    if (sheet.getName().startsWith(COMPANY_SHEET_PREFIX) && isCompanyViewSheet_(sheet)) {
+      protectCompanySheet_(sheet);
+    } else if (sheet.getName().startsWith(LOCATION_SHEET_PREFIX)) {
+      protectReadOnlySheet_(sheet);
+    }
+  }
+}
+
+function configureControlledSheet_(sheet, headerCount, rowCount, editableColumns, editableLabel) {
+  if (!sheet) return;
+  const protection = ensureSheetProtection_(sheet);
+  const ranges = rowCount > 0 ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1)) : [];
+  protection.setWarningOnly(false);
+  protection.setUnprotectedRanges(ranges);
+
+  const editable = new Set(editableColumns);
+  for (let column = 1; column <= headerCount; column += 1) {
+    const cell = sheet.getRange(1, column);
+    const allowed = editable.has(column);
+    cell.setBackground(allowed ? "#dcfce7" : "#e5e7eb");
+    cell.setFontColor(allowed ? "#166534" : "#374151");
+    cell.setFontWeight("bold");
+    cell.setNote(allowed
+      ? \`Edição manual permitida somente nas linhas já cadastradas. Colunas liberadas nesta aba: \${editableLabel}.\`
+      : "Célula bloqueada pelo Checklist de Obras. Use o aplicativo para alterar este campo.");
+  }
+}
+
+function protectReadOnlySheet_(sheet) {
+  const protection = ensureSheetProtection_(sheet);
+  protection.setWarningOnly(false);
+  protection.setUnprotectedRanges([]);
+  sheet.getRange(1, 1, 1, LOCATION_VIEW_HEADERS.length)
+    .setBackground("#e5e7eb")
+    .setFontColor("#374151")
+    .setFontWeight("bold");
+}
+
+function protectCompanySheet_(sheet) {
+  const protection = ensureSheetProtection_(sheet);
+  protection.setWarningOnly(false);
+  protection.setUnprotectedRanges([]);
+}
+
+function ensureSheetProtection_(sheet) {
+  const protections = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET);
+  const existing = protections.find((p) => p.getDescription() === PROTECTION_DESCRIPTION);
+  if (existing) {
+    existing.removeEditors(existing.getEditors());
+    if (existing.canDomainEdit()) existing.setDomainEdit(false);
+    return existing;
+  }
+  if (protections.length) {
+    throw apiError_(\`A aba \${sheet.getName()} já possui uma proteção criada fora do Checklist de Obras.\`, "invalid_setup");
+  }
+  const created = sheet.protect().setDescription(PROTECTION_DESCRIPTION);
+  created.removeEditors(created.getEditors());
+  if (created.canDomainEdit()) created.setDomainEdit(false);
+  return created;
+}
+
+function syncLocationSheets_(spreadsheet, data) {
+  const areas = data.areas.slice().sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }));
+  const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+  const assigned = new Set();
+  for (const area of areas) {
+    const areaKey = normalizeArea_(area.nome);
+    if (!areaKey) continue;
+    const sheet = locationViewSheet_(spreadsheet, area.nome, existing, assigned);
+    writeLocationView_(sheet, locationViewRows_(areaKey, data));
+  }
+  for (const sheet of spreadsheet.getSheets()) {
+    if (!sheet.getName().startsWith(LOCATION_SHEET_PREFIX) || assigned.has(sheet.getName())) continue;
+    if (isLocationViewSheet_(sheet)) spreadsheet.deleteSheet(sheet);
+  }
+}
+
+function locationViewSheet_(spreadsheet, areaName, existing, assigned) {
+  const base = locationSheetBase_(areaName);
+  let name = base;
+  let sheet = existing.get(name);
+  if (sheet && (assigned.has(name) || !isLocationViewSheet_(sheet))) {
+    let index = 2;
+    do {
+      const suffix = \` (\${index})\`;
+      name = \`\${base.slice(0, 100 - suffix.length)}\${suffix}\`;
+      sheet = existing.get(name);
+      index += 1;
+    } while (sheet && (assigned.has(name) || !isLocationViewSheet_(sheet)));
+  }
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(name);
+    existing.set(name, sheet);
+  }
+  assigned.add(name);
+  return sheet;
+}
+
+function locationSheetBase_(areaName) {
+  const clean = String(areaName || "").replace(/[\\\\/?*\\[\\]:]/g, " ").replace(/\\s+/g, " ").trim();
+  return \`\${LOCATION_SHEET_PREFIX}\${clean || "Sem localização"}\`.slice(0, 100);
+}
+
+function isLocationViewSheet_(sheet) {
+  const width = Math.max(LOCATION_VIEW_HEADERS.length, LEGACY_LOCATION_VIEW_HEADERS.length);
+  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map(String);
+  return current.every((v) => v === "")
+    || [LOCATION_VIEW_HEADERS, LEGACY_LOCATION_VIEW_HEADERS].some((headers) => headers.every((header, index) => current[index] === header)
+      && current.slice(headers.length).every((v) => !v));
+}
+
+function locationViewRows_(areaKey, data) {
+  const rows = [];
+  for (const row of data.selos) {
+    if (normalizeArea_(row.localizacao) !== areaKey) continue;
+    const reference = row.data_fim || row.data_inicio;
+    rows.push({
+      month: reference,
+      date: reference,
+      seal: row.numero_selo,
+      polygon: String(row.poligonal || ""),
+      status: row.status === "finalizado" ? "Finalizado" : "Em andamento",
+      start: row.data_inicio,
+      end: row.data_fim || "",
+    });
+  }
+  return rows.sort((a, b) => String(b.month).localeCompare(String(a.month))
+    || String(b.date).localeCompare(String(a.date))
+    || String(a.seal).localeCompare(String(b.seal), "pt-BR", { numeric: true }));
+}
+
+function writeLocationView_(sheet, rows) {
+  const filter = sheet.getFilter();
+  if (filter) filter.remove();
+  sheet.clear();
+  protectReadOnlySheet_(sheet);
+  const values = rows.map((row) => [
+    locationMonth_(row.month),
+    locationDate_(row.date),
+    row.seal,
+    row.polygon,
+    row.status,
+    locationDate_(row.start),
+    locationDate_(row.end),
+  ]);
+  sheet.getRange(1, 1, 1, LOCATION_VIEW_HEADERS.length).setValues([LOCATION_VIEW_HEADERS]);
+  if (values.length) {
+    sheet.getRange(2, 1, values.length, LOCATION_VIEW_HEADERS.length).setValues(values);
+    sheet.getRange(2, 1, values.length, 1).setNumberFormat("mmm/yyyy");
+    sheet.getRange(2, 2, values.length, 1).setNumberFormat("dd/mm/yyyy");
+    sheet.getRange(2, 6, values.length, 2).setNumberFormat("dd/mm/yyyy");
+  }
+  sheet.setFrozenRows(1);
+  sheet.setTabColor("#176b4d");
+  sheet.getRange(1, 1).setNote("Espelho automático somente de selos. Visitorias ficam na aba Visitorias.");
+  sheet.getRange(1, 1, values.length + 1, LOCATION_VIEW_HEADERS.length).createFilter();
+}
+
+function syncCompanySheets_(spreadsheet, data) {
+  const companies = Array.from(new Set(data.areas.map(companyForArea_)))
+    .sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+  const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+  const assigned = new Set();
+  for (const company of companies) {
+    const sheet = companyViewSheet_(spreadsheet, company, existing, assigned);
+    writeCompanyView_(sheet, companyViewRows_(company, data));
+  }
+  for (const sheet of spreadsheet.getSheets()) {
+    if (!sheet.getName().startsWith(COMPANY_SHEET_PREFIX) || assigned.has(sheet.getName())) continue;
+    if (isCompanyViewSheet_(sheet)) spreadsheet.deleteSheet(sheet);
+  }
+}
+
+function companyViewSheet_(spreadsheet, company, existing, assigned) {
+  const base = companySheetBase_(company);
+  let name = base;
+  let sheet = existing.get(name);
+  if (sheet && (assigned.has(name) || !isCompanyViewSheet_(sheet))) {
+    let index = 2;
+    do {
+      const suffix = \` (\${index})\`;
+      name = \`\${base.slice(0, 100 - suffix.length)}\${suffix}\`;
+      sheet = existing.get(name);
+      index += 1;
+    } while (sheet && (assigned.has(name) || !isCompanyViewSheet_(sheet)));
+  }
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(name);
+    existing.set(name, sheet);
+  }
+  assigned.add(name);
+  return sheet;
+}
+
+function companySheetBase_(company) {
+  const clean = String(company || "").replace(/[\\\\/?*\\[\\]:]/g, " ").replace(/\\s+/g, " ").trim();
+  return \`\${COMPANY_SHEET_PREFIX}\${clean || DEFAULT_COMPANY}\`.slice(0, 100);
+}
+
+function isCompanyViewSheet_(sheet) {
+  const current = sheet.getRange(1, 1, 1, 2).getValues()[0].map(String);
+  return current[0] === COMPANY_VIEW_TITLE && Boolean(current[1].trim());
+}
+
+function companyViewRows_(company, data) {
+  const companyKey = normalizeText_(company);
+  const areas = data.areas
+    .filter((area) => normalizeText_(companyForArea_(area)) === companyKey)
+    .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }));
+  const seals = data.selos.filter((row) => normalizeText_(companyForLocation_(data.areas, row.localizacao)) === companyKey);
+  const visitorias = data.visitorias.filter((row) => normalizeText_(companyForLocation_(data.areas, row.localizacao)) === companyKey);
+  const metrics = summaryMetrics_(seals.filter((row) => row.status === "finalizado").length, visitorias);
+
+  const summary = [
+    ["Localizações cadastradas", areas.length],
+    ["Selos cadastrados", seals.length],
+    ["Selos finalizados", metrics.finalizados],
+    ["Selos em andamento", seals.length - metrics.finalizados],
+    ["Selos com pendência", seals.filter((row) => String(row.pendencia || "").trim()).length],
+    ["Visitorias", metrics.visitorias],
+    ["Soma de efetivo", metrics.soma_efetivo],
+    ["Média de efetivo", metrics.media_efetivo ?? ""],
+    ["Produtividade (finalizados ÷ soma de efetivo)", metrics.produtividade ?? ""],
+  ];
+
+  const locations = areas.map((area) => {
+    const areaKey = normalizeArea_(area.nome);
+    const areaSeals = seals.filter((row) => normalizeArea_(row.localizacao) === areaKey);
+    const areaVisitorias = visitorias.filter((row) => normalizeArea_(row.localizacao) === areaKey);
+    const areaMetrics = summaryMetrics_(areaSeals.filter((row) => row.status === "finalizado").length, areaVisitorias);
+    const polygons = new Set(data.poligonais
+      .filter((row) => normalizeArea_(row.localizacao) === areaKey)
+      .map((row) => normalizeText_(row.poligonal))
+      .filter(Boolean));
+    return [
+      area.nome,
+      polygons.size,
+      areaSeals.length,
+      areaMetrics.finalizados,
+      areaSeals.length - areaMetrics.finalizados,
+      areaSeals.filter((row) => String(row.pendencia || "").trim()).length,
+      areaMetrics.visitorias,
+      areaMetrics.soma_efetivo,
+      areaMetrics.media_efetivo ?? "",
+      areaMetrics.produtividade ?? "",
+    ];
+  });
+
+  const sealRows = seals.map((row) => {
+    const reference = row.data_fim || row.data_inicio;
+    return [
+      reference,
+      company,
+      row.localizacao,
+      String(row.poligonal || ""),
+      row.numero_selo,
+      row.status === "finalizado" ? "Finalizado" : "Em andamento",
+      row.data_inicio,
+      row.data_fim || "",
+      String(row.pendencia || ""),
+    ];
+  }).sort((a, b) => String(b[0]).localeCompare(String(a[0]))
+    || String(a[4]).localeCompare(String(b[4]), "pt-BR", { numeric: true }));
+
+  return { company, summary, locations, seals: sealRows };
+}
+
+function writeCompanyView_(sheet, model) {
+  const filter = sheet.getFilter();
+  if (filter) filter.remove();
+  sheet.clear();
+  protectCompanySheet_(sheet);
+
+  const summaryHeaderRow = 4;
+  const summaryStartRow = 5;
+  const locationTitleRow = summaryStartRow + model.summary.length + 1;
+  const locationHeaderRow = locationTitleRow + 1;
+  const locationStartRow = locationHeaderRow + 1;
+  const sealTitleRow = locationStartRow + model.locations.length + 1;
+  const sealHeaderRow = sealTitleRow + 1;
+  const sealStartRow = sealHeaderRow + 1;
+  const lastRow = sealHeaderRow + model.seals.length;
+  const width = Math.max(COMPANY_LOCATION_HEADERS.length, COMPANY_SEAL_HEADERS.length, 2);
+  const values = Array.from({ length: lastRow }, () => Array(width).fill(""));
+
+  values[0][0] = COMPANY_VIEW_TITLE;
+  values[0][1] = model.company;
+  values[2][0] = "Resumo geral - todo o histórico";
+  values[summaryHeaderRow - 1].splice(0, COMPANY_SUMMARY_HEADERS.length, ...COMPANY_SUMMARY_HEADERS);
+  model.summary.forEach((row, index) => {
+    values[summaryStartRow - 1 + index].splice(0, row.length, ...row);
+  });
+  values[locationTitleRow - 1][0] = "Desempenho por localização";
+  values[locationHeaderRow - 1].splice(0, COMPANY_LOCATION_HEADERS.length, ...COMPANY_LOCATION_HEADERS);
+  model.locations.forEach((row, index) => {
+    values[locationStartRow - 1 + index].splice(0, row.length, ...row);
+  });
+  values[sealTitleRow - 1][0] = "Base de selos";
+  values[sealHeaderRow - 1].splice(0, COMPANY_SEAL_HEADERS.length, ...COMPANY_SEAL_HEADERS);
+  model.seals.forEach((row, index) => {
+    values[sealStartRow - 1 + index].splice(0, COMPANY_SEAL_HEADERS.length, ...row.map((value, column) => {
+      if (column === 0 && value) return locationMonth_(value);
+      if ((column === 6 || column === 7) && value) return locationDate_(value);
+      return value;
+    }));
+  });
+
+  sheet.getRange(1, 1, lastRow, width).setValues(values);
+  sheet.getRange(1, 1, 1, width).setBackground("#1e3a8a").setFontColor("#ffffff").setFontWeight("bold");
+  sheet.getRange(3, 1).setFontColor("#1e3a8a").setFontWeight("bold");
+  sheet.getRange(summaryHeaderRow, 1, 1, COMPANY_SUMMARY_HEADERS.length).setBackground("#dbeafe").setFontColor("#1e3a8a").setFontWeight("bold");
+  sheet.getRange(locationTitleRow, 1).setFontColor("#1e3a8a").setFontWeight("bold");
+  sheet.getRange(locationHeaderRow, 1, 1, COMPANY_LOCATION_HEADERS.length).setBackground("#dbeafe").setFontColor("#1e3a8a").setFontWeight("bold");
+  sheet.getRange(sealTitleRow, 1).setFontColor("#1e3a8a").setFontWeight("bold");
+  sheet.getRange(sealHeaderRow, 1, 1, COMPANY_SEAL_HEADERS.length).setBackground("#dbeafe").setFontColor("#1e3a8a").setFontWeight("bold");
+
+  sheet.getRange(summaryStartRow, 2, 7, 1).setNumberFormat("#,##0");
+  sheet.getRange(summaryStartRow + 7, 2).setNumberFormat("0.00");
+  sheet.getRange(summaryStartRow + 8, 2).setNumberFormat("0.0000");
+  if (model.locations.length) {
+    sheet.getRange(locationStartRow, 2, model.locations.length, 6).setNumberFormat("#,##0");
+    sheet.getRange(locationStartRow, 8, model.locations.length, 1).setNumberFormat("#,##0");
+    sheet.getRange(locationStartRow, 9, model.locations.length, 1).setNumberFormat("0.00");
+    sheet.getRange(locationStartRow, 10, model.locations.length, 1).setNumberFormat("0.0000");
+  }
+  if (model.seals.length) {
+    sheet.getRange(sealStartRow, 1, model.seals.length, 1).setNumberFormat("mmm/yyyy");
+    sheet.getRange(sealStartRow, 7, model.seals.length, 2).setNumberFormat("dd/mm/yyyy");
+  }
+  sheet.setFrozenRows(1);
+  sheet.setTabColor("#1d4ed8");
+  sheet.getRange(1, 1).setNote("Aba automática e bloqueada. Visitorias permanecem na aba Visitorias.");
+  sheet.getRange(sealHeaderRow, 1, model.seals.length + 1, COMPANY_SEAL_HEADERS.length).createFilter();
+}
+
+function locationMonth_(value) {
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(value || "")) return "";
+  return new Date(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1, 1, 12);
+}
+
+function locationDate_(value) {
+  if (!/^\\d{4}-\\d{2}-\\d{2}$/.test(value || "")) return "";
+  return new Date(Number(value.slice(0, 4)), Number(value.slice(5, 7)) - 1, Number(value.slice(8, 10)), 12);
+}
+
+function normalizeText_(value) {
+  return String(value || "").replace(/\\s+/g, " ").trim().toLowerCase();
+}
+
+function normalizeArea_(value) {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\\u0300-\\u036f]/g, "")
+    .replace(/[^\\p{L}\\p{N}\\s]/gu, " ")
+    .replace(/\\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function areaView_(row) {
+  return { id: row.id, nome: row.nome, construtora: companyForArea_(row) };
+}
+
+function companyForArea_(area) {
+  return String((area && area.construtora) || "").trim() || DEFAULT_COMPANY;
+}
+
+function companyForLocation_(areas, localizacao) {
+  const areaKey = normalizeArea_(localizacao);
+  const area = areas.find((item) => normalizeArea_(item.nome) === areaKey);
+  return companyForArea_(area);
+}
+
+function summaryMetrics_(finalizados, visitorias) {
+  const somaEfetivo = visitorias.reduce((total, row) => total + Number(row.efetivo || 0), 0);
+  return {
+    finalizados,
+    visitorias: visitorias.length,
+    media_efetivo: visitorias.length ? somaEfetivo / visitorias.length : null,
+    soma_efetivo: somaEfetivo,
+    produtividade: somaEfetivo ? finalizados / somaEfetivo : null,
+  };
+}
+
+function companySummaries_(areas, finalizados, visitorias) {
+  const groups = new Map();
+  const groupFor = (construtora) => {
+    if (!groups.has(construtora)) {
+      groups.set(construtora, { construtora, seals: 0, visitorias: 0, somaEfetivo: 0, localizacoes: new Set() });
+    }
+    return groups.get(construtora);
+  };
+  for (const row of finalizados) {
+    const construtora = companyForLocation_(areas, row.localizacao);
+    const group = groupFor(construtora);
+    group.seals += 1;
+    group.localizacoes.add(normalizeArea_(row.localizacao));
+  }
+  for (const row of visitorias) {
+    const construtora = companyForLocation_(areas, row.localizacao);
+    const group = groupFor(construtora);
+    group.visitorias += 1;
+    group.somaEfetivo += Number(row.efetivo || 0);
+    group.localizacoes.add(normalizeArea_(row.localizacao));
+  }
+  return Array.from(groups.values())
+    .sort((a, b) => a.construtora.localeCompare(b.construtora, "pt-BR", { sensitivity: "base" }))
+    .map((group) => ({
+      construtora: group.construtora,
+      finalizados: group.seals,
+      visitorias: group.visitorias,
+      media_efetivo: group.visitorias ? group.somaEfetivo / group.visitorias : null,
+      soma_efetivo: group.somaEfetivo,
+      produtividade: group.somaEfetivo ? group.seals / group.somaEfetivo : null,
+      total_localizacoes: group.localizacoes.size,
+    }));
+}
+
+function requireArea_(areas, value) {
+  const areaKey = normalizeArea_(value);
+  const area = areas.find((item) => normalizeArea_(item.nome) === areaKey);
+  if (area) return area;
+  throw apiError_("Selecione uma localização cadastrada na lista de áreas.", "area_nao_encontrada", {
+    semelhantes: findSimilarAreas_(areas, areaKey).map(areaView_),
+  });
+}
+
+function findSimilarAreas_(areas, areaKey) {
+  return areas
+    .filter((area) => isSimilarArea_(normalizeArea_(area.nome), areaKey))
+    .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }))
+    .slice(0, 5);
+}
+
+function isSimilarArea_(left, right) {
+  if (!left || !right || left === right) return false;
+  const leftTokens = left.split(" ");
+  const rightTokens = right.split(" ");
+  if (leftTokens.length !== rightTokens.length) return false;
+  let differences = 0;
+  for (let index = 0; index < leftTokens.length; index += 1) {
+    const a = leftTokens[index];
+    const b = rightTokens[index];
+    if (a === b) continue;
+    if (/^\\d+$/.test(a) || /^\\d+$/.test(b)) return false;
+    if (Math.max(a.length, b.length) < 5 || levenshtein_(a, b) > 1) return false;
+    differences += 1;
+  }
+  return differences > 0;
+}
+
+function levenshtein_(left, right) {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j += 1) {
+      current[j] = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + (left[i - 1] === right[i - 1] ? 0 : 1));
+    }
+    previous.splice(0, previous.length, ...current);
+  }
+  return previous[right.length];
+}
+
+function ensureAreasFromRecords_(spreadsheet, data) {
+  const seen = new Set(data.areas.map((area) => normalizeArea_(area.nome)));
+  const now = new Date().toISOString();
+  const missing = [];
+  let changed = false;
+  for (const area of data.areas) {
+    if (!String(area.construtora || "").trim()) {
+      area.construtora = DEFAULT_COMPANY;
+      area.atualizado_em = now;
+      changed = true;
+    }
+  }
+  for (const row of [...data.selos, ...data.visitorias, ...data.poligonais]) {
+    const nome = String(row.localizacao || "").replace(/\\s+/g, " ").trim();
+    const areaKey = normalizeArea_(nome);
+    if (!nome || !areaKey || seen.has(areaKey)) continue;
+    seen.add(areaKey);
+    missing.push({ id: Utilities.getUuid(), nome, construtora: DEFAULT_COMPANY, nome_normalizado: areaKey, criado_em: now, atualizado_em: now });
+  }
+  if (missing.length) {
+    data.areas.push(...missing);
+    changed = true;
+  }
+  if (changed) writeRows_(spreadsheet.getSheetByName("Áreas"), AREAS_HEADERS, data.areas);
+}
+
+function ensurePolygonsFromRecords_(spreadsheet, data) {
+  const seen = new Set(data.poligonais.map((row) => polygonKey_(row.localizacao, row.poligonal)));
+  const now = new Date().toISOString();
+  const missing = [];
+  for (const row of [...data.selos, ...data.visitorias]) {
+    const localizacao = String(row.localizacao || "").replace(/\\s+/g, " ").trim();
+    const poligonal = String(row.poligonal || "").replace(/\\s+/g, " ").trim();
+    const key = polygonKey_(localizacao, poligonal);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    missing.push({ id: Utilities.getUuid(), localizacao, poligonal, criado_em: row.criado_em || now, atualizado_em: row.atualizado_em || row.criado_em || now });
+  }
+  if (missing.length) {
+    data.poligonais.push(...missing);
+    writeRows_(spreadsheet.getSheetByName("Poligonais"), POLIGONAIS_HEADERS, data.poligonais);
+  }
+}
+
+function polygonKey_(localizacao, poligonal) {
+  const areaKey = normalizeArea_(localizacao);
+  const polygon = normalizeText_(poligonal);
+  return areaKey && polygon ? \`\${areaKey}\\u0000\${polygon}\` : "";
+}
+
+function normalizeSeal_(value) {
+  return String(value || "").toLowerCase()
+    .replace(/[^\\p{L}\\p{N}]/gu, "")
+    .replace(/\\d+/g, (digits) => digits.replace(/^0+(?=\\d)/, ""));
+}
+
+function cleanText_(value, label, limit) {
+  if (typeof value !== "string") throw apiError_(\`Informe \${label}.\`, "invalid_input");
+  const text = value.replace(/\\s+/g, " ").trim();
+  if (!text || text.length > limit) throw apiError_(\`Informe \${label} corretamente.\`, "invalid_input");
+  return text;
+}
+
+function cleanPendencia_(value) {
+  if (value !== null && value !== undefined && typeof value !== "string") {
+    throw apiError_("Informe a pendência corretamente.", "invalid_input");
+  }
+  const text = String(value || "").replace(/\\s+/g, " ").trim();
+  if (text.length > 500) throw apiError_("A pendência deve ter no máximo 500 caracteres.", "invalid_input");
+  return text;
+}
+
+function cleanDate_(value, label) {
+  if (typeof value !== "string" || !/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) {
+    throw apiError_(\`Informe \${label} válida.\`, "invalid_input");
+  }
+  const parsed = new Date(\`\${value}T00:00:00Z\`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value || value < "2016-01-01" || value > "2036-12-31") {
+    throw apiError_(\`\${label} fora do período permitido.\`, "invalid_input");
+  }
+  return value;
+}
+
+function dateRange_(startValue, endValue) {
+  const start = cleanDate_(startValue, "a data de início");
+  const end = cleanDate_(endValue, "a data de fim");
+  if (end < start) throw apiError_("A data de fim não pode ser anterior à data de início.", "invalid_date_range");
+  return { start, end };
+}
+
+function isoDate_(value, tz) {
+  if (value instanceof Date) {
+    return Utilities.formatDate(value, tz || Session.getScriptTimeZone(), "yyyy-MM-dd");
+  }
+  return String(value || "").trim();
+}
+
+function sealView_(row) {
+  return {
+    id: row.id,
+    numero_selo: row.numero_selo,
+    localizacao: row.localizacao,
+    poligonal: row.poligonal,
+    data_inicio: row.data_inicio,
+    data_fim: row.data_fim,
+    status: row.status,
+    pendencia: String(row.pendencia || "").replace(/\\s+/g, " ").trim(),
+  };
+}
+
+function visitoriaView_(row) {
+  return {
+    id: row.id,
+    localizacao: row.localizacao,
+    poligonal: row.poligonal,
+    efetivo: row.efetivo,
+    data_visitoria: row.data_visitoria,
+  };
+}
+
+function columnLetter_(colIndexZeroBased) {
+  let index = colIndexZeroBased + 1;
+  let letter = "";
+  while (index > 0) {
+    const rem = (index - 1) % 26;
+    letter = String.fromCharCode(65 + rem) + letter;
+    index = Math.floor((index - 1) / 26);
+  }
+  return letter;
+}
+
+function normalizeCompact_(value) {
+  return normalizeArea_(value).replace(/\\s+/g, "");
+}
+
+function hasTokenMatch_(haystackNorm, needleNorm) {
+  if (!needleNorm) return true;
+  if (!haystackNorm) return false;
+  const escaped = needleNorm.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+  const re = new RegExp(\`(?:^|\\\\s)\${escaped}(?:$|\\\\s)\`);
+  if (re.test(haystackNorm)) return true;
+  const tokens = needleNorm.split(" ").filter(Boolean);
+  if (tokens.length > 1 && tokens.every((t) => new RegExp(\`(?:^|\\\\s)\${t.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&")}(?:$|\\\\s)\`).test(haystackNorm))) {
+    return true;
+  }
+  return false;
+}
+
+function matchSealInIJ_(rawI, rawJ, selo, localizacao, poligonal) {
+  const sealClean = normalizeSeal_(selo);
+  if (!sealClean) return true;
+  if (normalizeSeal_(rawI) === sealClean || normalizeSeal_(rawJ) === sealClean) return true;
+
+  const splitTokens = (text) => String(text || "")
+    .normalize("NFD")
+    .replace(/[\\u0300-\\u036f]/g, "")
+    .split(/[^\\p{L}\\p{N}]+/gu)
+    .map((t) => normalizeSeal_(t))
+    .filter(Boolean);
+
+  const tokensIJ = [...splitTokens(rawI), ...splitTokens(rawJ)];
+  if (tokensIJ.includes(sealClean)) return true;
+
+  const cI = normalizeSeal_(rawI);
+  const cJ = normalizeSeal_(rawJ);
+  const cIJ = cI + cJ;
+  const cJI = cJ + cI;
+  const cLoc = normalizeSeal_(localizacao);
+  const cPoly = normalizeSeal_(poligonal);
+  const combos = [
+    cLoc + cPoly + sealClean,
+    cLoc + sealClean + cPoly,
+    sealClean + cLoc + cPoly,
+    cPoly + cLoc + sealClean,
+    cPoly + sealClean + cLoc,
+    sealClean + cPoly + cLoc,
+    cLoc + sealClean,
+    cPoly + sealClean,
+    sealClean + cPoly,
+  ].filter(Boolean);
+  if (combos.some((combo) => cIJ === combo || cJI === combo)) return true;
+  if (cLoc && cPoly && cIJ.endsWith(sealClean) && cIJ.includes(cLoc) && cIJ.includes(cPoly)) return true;
+  if (cLoc && cPoly && cJI.endsWith(sealClean) && cJI.includes(cLoc) && cJI.includes(cPoly)) return true;
+  return false;
+}
+
+function resolveServicosSelosColumns_(headers) {
+  const normHeaders = headers.map((h) => normalizeArea_(h));
+  const findCol = (predicates) => {
+    for (const pred of predicates) {
+      const idx = normHeaders.findIndex((h) => h && pred(h));
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+
+  const adicaoIdx = findCol([
+    (h) => h === "adicao" || h === "acrescimo",
+    (h) => h.includes("adicao") || h.includes("adicionar") || h.includes("acrescimo"),
+  ]);
+  const supressaoIdx = findCol([
+    (h) => h === "supressao" || h === "glosa" || h === "reducao",
+    (h) => h.includes("supressao") || h.includes("suprimir") || h.includes("glosa") || h.includes("reducao"),
+  ]);
+  const dataIdx = findCol([
+    (h) => h === "data registro" || h === "data alteracao" || h === "data lancamento" || h === "data",
+    (h) => h.includes("data") && !h.includes("inicio") && !h.includes("fim"),
+  ]);
+  const logIdx = findCol([
+    (h) => h === "log" || h === "log alteracao" || h === "log registro" || h === "responsavel",
+    (h) => h.includes("log") || h.includes("responsavel") || h.includes("usuario") || h.includes("alterado por") || h.includes("quem"),
+  ]);
+  const locIdx = findCol([(h) => h === "localizacao" || h.includes("localizacao") || h === "obra" || h === "area"]);
+  const polyIdx = findCol([(h) => h === "poligonal" || h.includes("poligonal")]);
+  const seloIdx = findCol([(h) => h === "selo" || h === "numero selo" || h.includes("numero selo")]);
+
+  return {
+    adicaoIdx,
+    supressaoIdx,
+    dataIdx,
+    logIdx,
+    locIdx,
+    polyIdx,
+    seloIdx,
+  };
+}
+
+function ensureServicosSelosWriteColumns_(sheet) {
+  const lastCol = Math.max(sheet.getLastColumn(), 21);
+  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map((v) => String(v || "").trim());
+  const cols = resolveServicosSelosColumns_(headers);
+
+  let nextCol = Math.max(sheet.getLastColumn(), 17); // Após coluna Q (17)
+  const allocCol = (label) => {
+    while (nextCol < headers.length && String(headers[nextCol] || "").trim() !== "") {
+      nextCol += 1;
+    }
+    const assigned = nextCol;
+    headers[assigned] = label;
+    sheet.getRange(1, assigned + 1).setValue(label).setFontWeight("bold");
+    nextCol += 1;
+    return assigned;
+  };
+
+  if (cols.supressaoIdx < 0) cols.supressaoIdx = allocCol("Supressão");
+  if (cols.adicaoIdx < 0) cols.adicaoIdx = allocCol("Adição");
+  if (cols.dataIdx < 0) cols.dataIdx = allocCol("Data registro");
+  if (cols.logIdx < 0) cols.logIdx = allocCol("Log alteração");
+
+  return { headers, cols };
+}
+
+function parseSheetNumber_(rawVal, displayVal) {
+  if (typeof rawVal === "number" && Number.isFinite(rawVal)) return rawVal;
+  const txt = String(displayVal ?? rawVal ?? "").replace(/R\\$/gi, "").replace(/\\s+/g, "").trim();
+  if (!txt) return null;
+  let cleaned = txt;
+  if (cleaned.includes(",") && cleaned.includes(".")) {
+    cleaned = cleaned.replace(/\\./g, "").replace(",", ".");
+  } else if (cleaned.includes(",")) {
+    cleaned = cleaned.replace(",", ".");
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols) {
+  const makeCampo = (idx) => {
+    const colLetter = columnLetter_(idx);
+    const title = String(headers[idx] || "").trim() || \`Coluna \${colLetter}\`;
+    const raw = valuesRow[idx];
+    const disp = displayRow[idx];
+    return {
+      coluna: colLetter,
+      titulo: title,
+      valor: raw === null || raw === undefined ? "" : (raw instanceof Date ? disp : raw),
+      valorFormatado: String(disp ?? raw ?? "").trim() || "—",
+    };
+  };
+
+  const rawI = String(displayRow[8] ?? valuesRow[8] ?? "").trim();
+  const rawJ = String(displayRow[9] ?? valuesRow[9] ?? "").trim();
+
+  const adicaoVal = cols.adicaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.adicaoIdx], displayRow[cols.adicaoIdx]) : null;
+  const supressaoVal = cols.supressaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.supressaoIdx], displayRow[cols.supressaoIdx]) : null;
+
+  return {
+    rowNumber,
+    colunaI: rawI,
+    colunaJ: rawJ,
+    chaveConcatenada: [rawI, rawJ].filter(Boolean).join(" · "),
+    colM: makeCampo(12),
+    colO: makeCampo(14),
+    colP: makeCampo(15),
+    colQ: makeCampo(16),
+    adicao: adicaoVal,
+    adicaoTitulo: cols.adicaoIdx >= 0 ? (String(headers[cols.adicaoIdx] || "").trim() || \`Coluna \${columnLetter_(cols.adicaoIdx)}\`) : "Adição",
+    supressao: supressaoVal,
+    supressaoTitulo: cols.supressaoIdx >= 0 ? (String(headers[cols.supressaoIdx] || "").trim() || \`Coluna \${columnLetter_(cols.supressaoIdx)}\`) : "Supressão",
+    dataRegistro: cols.dataIdx >= 0 ? String(displayRow[cols.dataIdx] ?? valuesRow[cols.dataIdx] ?? "").trim() : "",
+    logRegistro: cols.logIdx >= 0 ? String(displayRow[cols.logIdx] ?? valuesRow[cols.logIdx] ?? "").trim() : "",
+  };
+}
+
+function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, seloParam) {
+  const sheet = findServicosSelosSheet_(spreadsheet);
+  if (!sheet) {
+    throw apiError_("A aba 'serviços selos' não foi encontrada na planilha.", "not_found");
+  }
+
+  const localizacao = String(localizacaoParam || "").replace(/\\s+/g, " ").trim();
+  const poligonal = String(poligonalParam || "").replace(/\\s+/g, " ").trim();
+  const selo = String(seloParam || "").replace(/\\s+/g, " ").trim();
+  if (!localizacao && !selo) {
+    throw apiError_("Informe a localização ou o número do selo para pesquisar.", "invalid_input");
+  }
+
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), 17);
+  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map((v) => String(v || "").trim());
+  const cols = resolveServicosSelosColumns_(headers);
+
+  if (lastRow < 2) {
+    return {
+      ok: true,
+      aba: sheet.getName(),
+      itens: [],
+      colunasDetectadas: {
+        adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
+        supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
+        dataCol: cols.dataIdx >= 0 ? columnLetter_(cols.dataIdx) : "T",
+        logCol: cols.logIdx >= 0 ? columnLetter_(cols.logIdx) : "U",
+      },
+    };
+  }
+
+  const range = sheet.getRange(2, 1, lastRow - 1, lastCol);
+  const values = range.getValues();
+  const displayValues = range.getDisplayValues();
+
+  const locNorm = normalizeArea_(localizacao);
+  const locCompact = normalizeCompact_(localizacao);
+  const polyNorm = normalizeArea_(poligonal);
+  const polyCompact = normalizeCompact_(poligonal);
+  const polyNumOnly = polyNorm.replace(/^(poligonal|pol)\\s*/i, "").trim();
+
+  const matches = [];
+  for (let r = 0; r < values.length; r += 1) {
+    const valRow = values[r];
+    const dispRow = displayValues[r];
+    if (dispRow.every((cell) => String(cell || "").trim() === "")) continue;
+
+    const rawI = String(dispRow[8] ?? valRow[8] ?? "").trim();
+    const rawJ = String(dispRow[9] ?? valRow[9] ?? "").trim();
+    if (!rawI && !rawJ) continue;
+
+    const normI = normalizeArea_(rawI);
+    const normJ = normalizeArea_(rawJ);
+    const concatNorm = \`\${normI} \${normJ}\`.replace(/\\s+/g, " ").trim();
+    const concatCompact = normalizeCompact_(rawI) + normalizeCompact_(rawJ);
+
+    // Concatenated row text for auxiliary columns A..L if user keeps location/poligonal outside I,J
+    const auxNorm = normalizeArea_(dispRow.slice(0, 12).join(" "));
+    const locCellNorm = cols.locIdx >= 0 ? normalizeArea_(dispRow[cols.locIdx]) : "";
+    const polyCellNorm = cols.polyIdx >= 0 ? normalizeArea_(dispRow[cols.polyIdx]) : "";
+
+    let okLoc = true;
+    if (locNorm) {
+      okLoc = hasTokenMatch_(concatNorm, locNorm)
+        || concatCompact.includes(locCompact)
+        || (locCellNorm && locCellNorm === locNorm)
+        || hasTokenMatch_(auxNorm, locNorm);
+    }
+
+    let okPoly = true;
+    if (polyNorm) {
+      okPoly = hasTokenMatch_(concatNorm, polyNorm)
+        || concatCompact.includes(polyCompact)
+        || (polyNumOnly && (hasTokenMatch_(concatNorm, polyNumOnly) || hasTokenMatch_(concatNorm, \`pol \${polyNumOnly}\`) || hasTokenMatch_(concatNorm, \`poligonal \${polyNumOnly}\`)))
+        || (polyCellNorm && (polyCellNorm === polyNorm || (polyNumOnly && polyCellNorm.replace(/^(poligonal|pol)\\s*/i, "").trim() === polyNumOnly)))
+        || hasTokenMatch_(auxNorm, polyNorm);
+    }
+
+    const okSelo = matchSealInIJ_(rawI, rawJ, selo, localizacao, poligonal);
+    if (!okLoc || !okPoly || !okSelo) continue;
+
+    const inIJLoc = !locNorm || hasTokenMatch_(concatNorm, locNorm) || concatCompact.includes(locCompact);
+    const inIJPoly = !polyNorm || hasTokenMatch_(concatNorm, polyNorm) || concatCompact.includes(polyCompact);
+    const score = (inIJLoc ? 2 : 0) + (inIJPoly ? 2 : 0) + (selo ? 3 : 0);
+
+    matches.push({
+      score,
+      item: buildServicoSeloRow_(r + 2, valRow, dispRow, headers, cols),
+    });
+  }
+
+  matches.sort((a, b) => b.score - a.score || a.item.rowNumber - b.item.rowNumber);
+
+  return {
+    ok: true,
+    aba: sheet.getName(),
+    itens: matches.slice(0, 60).map((m) => m.item),
+    colunasDetectadas: {
+      adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
+      supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
+      dataCol: cols.dataIdx >= 0 ? columnLetter_(cols.dataIdx) : "T",
+      logCol: cols.logIdx >= 0 ? columnLetter_(cols.logIdx) : "U",
+    },
+  };
+}
+
+function updateServicoSeloRow_(spreadsheet, rowNumber, payload) {
+  const sheet = findServicosSelosSheet_(spreadsheet);
+  if (!sheet) {
+    throw apiError_("A aba 'serviços selos' não foi encontrada na planilha.", "not_found");
+  }
+  const lastRow = sheet.getLastRow();
+  if (!Number.isInteger(rowNumber) || rowNumber < 2 || rowNumber > lastRow) {
+    throw apiError_("Linha não encontrada na aba 'serviços selos'.", "not_found");
+  }
+
+  const responsavel = cleanText_(String(payload.responsavel || ""), "o nome do responsável pelo registro", 80);
+  const modo = payload.modo === "definir" ? "definir" : "somar";
+
+  const { headers, cols } = ensureServicosSelosWriteColumns_(sheet);
+  const width = Math.max(sheet.getLastColumn(), headers.length, 21);
+  const rowRange = sheet.getRange(rowNumber, 1, 1, width);
+  const curValues = rowRange.getValues()[0];
+  const curDisplay = rowRange.getDisplayValues()[0];
+
+  const adicaoCell = sheet.getRange(rowNumber, cols.adicaoIdx + 1);
+  const supressaoCell = sheet.getRange(rowNumber, cols.supressaoIdx + 1);
+  const dataCell = sheet.getRange(rowNumber, cols.dataIdx + 1);
+  const logCell = sheet.getRange(rowNumber, cols.logIdx + 1);
+
+  if (adicaoCell.getFormula()) {
+    throw apiError_(\`A célula de Adição (\${columnLetter_(cols.adicaoIdx)}\${rowNumber}) possui fórmula e não deve ser sobrescrita.\`, "formula_protected");
+  }
+  if (supressaoCell.getFormula()) {
+    throw apiError_(\`A célula de Supressão (\${columnLetter_(cols.supressaoIdx)}\${rowNumber}) possui fórmula e não deve ser sobrescrita.\`, "formula_protected");
+  }
+
+  const curAdicao = parseSheetNumber_(curValues[cols.adicaoIdx], curDisplay[cols.adicaoIdx]) || 0;
+  const curSupressao = parseSheetNumber_(curValues[cols.supressaoIdx], curDisplay[cols.supressaoIdx]) || 0;
+
+  const parseInputNum = (v) => {
+    if (v === null || v === undefined || v === "") return null;
+    const n = Number(String(v).replace(",", "."));
+    if (!Number.isFinite(n)) throw apiError_("Informe valores numéricos válidos para adição/supressão.", "invalid_input");
+    return Math.round(n * 100) / 100;
+  };
+
+  let nextAdicao = curAdicao;
+  let nextSupressao = curSupressao;
+  let changedAdicao = false;
+  let changedSupressao = false;
+  const parts = [];
+
+  if (modo === "somar") {
+    const addDelta = parseInputNum(payload.adicaoDelta) || 0;
+    const supDelta = parseInputNum(payload.supressaoDelta) || 0;
+    if (addDelta === 0 && supDelta === 0) {
+      throw apiError_("Informe um valor para adição ou supressão.", "invalid_input");
+    }
+    if (addDelta !== 0) {
+      nextAdicao = Math.round((curAdicao + addDelta) * 100) / 100;
+      adicaoCell.setValue(nextAdicao);
+      changedAdicao = true;
+      parts.push(\`Adição \${addDelta >= 0 ? "+" : ""}\${addDelta} (total \${nextAdicao})\`);
+    }
+    if (supDelta !== 0) {
+      nextSupressao = Math.round((curSupressao + supDelta) * 100) / 100;
+      supressaoCell.setValue(nextSupressao);
+      changedSupressao = true;
+      parts.push(\`Supressão \${supDelta >= 0 ? "+" : ""}\${supDelta} (total \${nextSupressao})\`);
+    }
+  } else {
+    const exactAdd = parseInputNum(payload.adicaoValor);
+    const exactSup = parseInputNum(payload.supressaoValor);
+    if (exactAdd === null && exactSup === null) {
+      throw apiError_("Informe um valor para adição ou supressão.", "invalid_input");
+    }
+    if (exactAdd !== null) {
+      nextAdicao = exactAdd;
+      adicaoCell.setValue(nextAdicao);
+      changedAdicao = true;
+      parts.push(\`Adição ajustada para \${nextAdicao}\`);
+    }
+    if (exactSup !== null) {
+      nextSupressao = exactSup;
+      supressaoCell.setValue(nextSupressao);
+      changedSupressao = true;
+      parts.push(\`Supressão ajustada para \${nextSupressao}\`);
+    }
+  }
+
+  const tz = spreadsheet.getSpreadsheetTimeZone() || Session.getScriptTimeZone();
+  const nowDate = new Date();
+  const timestampStr = Utilities.formatDate(nowDate, tz, "dd/MM/yyyy HH:mm");
+
+  if (changedAdicao || changedSupressao) {
+    if (!dataCell.getFormula()) {
+      dataCell.setValue(nowDate).setNumberFormat("dd/mm/yyyy hh:mm");
+    }
+    if (!logCell.getFormula()) {
+      const prevLog = String(curDisplay[cols.logIdx] ?? curValues[cols.logIdx] ?? "").trim();
+      const entry = \`[\${timestampStr}] \${responsavel}: \${parts.join(" · ")}\`;
+      const combinedLog = prevLog ? \`\${entry} | \${prevLog}\`.slice(0, 1200) : entry;
+      logCell.setValue(combinedLog);
+    }
+  }
+
+  SpreadsheetApp.flush();
+
+  const updatedRange = sheet.getRange(rowNumber, 1, 1, width);
+  const updatedValues = updatedRange.getValues()[0];
+  const updatedDisplay = updatedRange.getDisplayValues()[0];
+  const updatedHeaders = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map((v) => String(v || "").trim());
+  const updatedCols = resolveServicosSelosColumns_(updatedHeaders);
+
+  return {
+    ok: true,
+    item: buildServicoSeloRow_(rowNumber, updatedValues, updatedDisplay, updatedHeaders, updatedCols),
+  };
+}
+
+function daysBetween_(start, end) {
+  const startDate = new Date(\`\${start}T00:00:00Z\`).getTime();
+  const endDate = new Date(\`\${end}T00:00:00Z\`).getTime();
+  return Math.round((endDate - startDate) / 86400000);
+}
+
+function apiError_(message, code, details) {
+  const error = new Error(message);
+  error.code = code;
+  if (details) error.details = details;
+  return error;
+}
+
+function jsonResponse_(payload) {
+  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function myFunction() {
+  setupChecklist();
+}`;

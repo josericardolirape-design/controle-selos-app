@@ -1,0 +1,373 @@
+import type {
+  AreaItem,
+  LocalCacheState,
+  ParRecente,
+  QueuedOperation,
+  ResumoResponse,
+  SeloItem,
+  ServicoSeloBuscaResponse,
+  ServicoSeloItem,
+} from "../types/checklist";
+
+const STORAGE_GAS_URL_KEY = "checklist_obras_gas_url_v1";
+const STORAGE_CACHE_KEY = "checklist_obras_cache_v2";
+const STORAGE_QUEUE_KEY = "checklist_obras_queue_v2";
+const STORAGE_RESPONSAVEL_KEY = "checklist_obras_responsavel_log_v1";
+
+export const DEFAULT_GAS_URL =
+  "https://script.google.com/macros/s/AKfycbxVBJwaEhI1QfRSUDHSHK7bIevJR8DjL_uOxcMUDKKKHerbVtZq1F9C_hxiXo6WAWtN/exec";
+
+export function normalizeArea(value: string): string {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+export function normalizeText(value: string): string {
+  return String(value || "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function normalizeSeal(value: string): string {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "")
+    .replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, ""));
+}
+
+export function todayIsoDate(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function firstDayOfMonthIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}-01`;
+}
+
+export function formatDateBR(iso: string | null | undefined): string {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return "—";
+  return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
+}
+
+export function daysElapsedLabel(dataInicio: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dataInicio)) return "";
+  const today = todayIsoDate();
+  const startMs = new Date(`${dataInicio}T00:00:00Z`).getTime();
+  const endMs = new Date(`${today}T00:00:00Z`).getTime();
+  const days = Math.max(0, Math.round((endMs - startMs) / 86400000));
+  if (days === 0) return "Iniciado hoje";
+  if (days === 1) return "1 dia em andamento";
+  return `${days} dias em andamento`;
+}
+
+export function isValidGasUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.hostname !== "script.google.com") return false;
+    return (
+      /^\/macros\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/.test(parsed.pathname) ||
+      /^\/a\/macros\/[^/]+\/s\/[A-Za-z0-9_-]+\/(exec|dev)$/.test(parsed.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function getStoredGasUrl(): string {
+  try {
+    const stored = localStorage.getItem(STORAGE_GAS_URL_KEY);
+    if (stored === null) return DEFAULT_GAS_URL;
+    return stored;
+  } catch {
+    return DEFAULT_GAS_URL;
+  }
+}
+
+export function setStoredGasUrl(url: string): void {
+  try {
+    const trimmed = url.trim();
+    localStorage.setItem(STORAGE_GAS_URL_KEY, trimmed);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getStoredResponsavelLog(): string {
+  try {
+    return localStorage.getItem(STORAGE_RESPONSAVEL_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredResponsavelLog(name: string): void {
+  try {
+    localStorage.setItem(STORAGE_RESPONSAVEL_KEY, name.trim());
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const DEFAULT_CACHE: LocalCacheState = {
+  areas: [],
+  construtoras: [],
+  poligonaisPorArea: {},
+  pares: [],
+  selosEmAndamento: [],
+  supportsServicosSelos: null,
+  lastSyncedAt: null,
+  supportsBatch: null,
+};
+
+export function loadCache(): LocalCacheState {
+  try {
+    const raw = localStorage.getItem(STORAGE_CACHE_KEY);
+    if (!raw) return { ...DEFAULT_CACHE };
+    const parsed = JSON.parse(raw) as Partial<LocalCacheState>;
+    return {
+      areas: Array.isArray(parsed.areas) ? parsed.areas : [],
+      construtoras: Array.isArray(parsed.construtoras) ? parsed.construtoras : [],
+      poligonaisPorArea:
+        parsed.poligonaisPorArea && typeof parsed.poligonaisPorArea === "object"
+          ? parsed.poligonaisPorArea
+          : {},
+      pares: Array.isArray(parsed.pares) ? parsed.pares : [],
+      selosEmAndamento: Array.isArray(parsed.selosEmAndamento) ? parsed.selosEmAndamento : [],
+      supportsServicosSelos:
+        typeof parsed.supportsServicosSelos === "boolean"
+          ? parsed.supportsServicosSelos
+          : null,
+      lastSyncedAt: typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : null,
+      supportsBatch: typeof parsed.supportsBatch === "boolean" ? parsed.supportsBatch : null,
+    };
+  } catch {
+    return { ...DEFAULT_CACHE };
+  }
+}
+
+export function saveCache(cache: LocalCacheState): void {
+  try {
+    localStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function loadQueue(): QueuedOperation[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveQueue(queue: QueuedOperation[]): void {
+  try {
+    localStorage.setItem(STORAGE_QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export class GasApiError extends Error {
+  code: string;
+  details: unknown;
+  constructor(message: string, code = "storage_error", details: unknown = null) {
+    super(message);
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function buildHeaders(gasUrl?: string): HeadersInit {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  const effectiveUrl = (gasUrl ?? getStoredGasUrl()).trim();
+  if (effectiveUrl) {
+    headers["x-gas-url"] = effectiveUrl;
+  }
+  return headers;
+}
+
+export async function checkServerConfig(): Promise<{ hasServerUrl: boolean }> {
+  const res = await fetch("/api/config/status");
+  if (!res.ok) return { hasServerUrl: false };
+  return res.json();
+}
+
+export async function gasGet<T>(
+  route: string,
+  params: Record<string, string> = {},
+  gasUrl?: string,
+): Promise<T> {
+  const qs = new URLSearchParams({ route, ...params });
+  const res = await fetch(`/api/gas?${qs.toString()}`, {
+    method: "GET",
+    headers: buildHeaders(gasUrl),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw new GasApiError(
+      data.error?.message || "Erro ao consultar a planilha.",
+      data.error?.code || "storage_error",
+      data.error?.details ?? null,
+    );
+  }
+  return data as T;
+}
+
+export async function gasPost<T>(
+  route: string,
+  method: "POST" | "PATCH" | "DELETE",
+  payload: Record<string, unknown>,
+  gasUrl?: string,
+): Promise<T> {
+  const res = await fetch("/api/gas", {
+    method: "POST",
+    headers: buildHeaders(gasUrl),
+    body: JSON.stringify({ route, method, payload }),
+  });
+  const data = await res.json();
+  if (!data.ok) {
+    throw new GasApiError(
+      data.error?.message || "Erro ao gravar na planilha.",
+      data.error?.code || "storage_error",
+      data.error?.details ?? null,
+    );
+  }
+  return data as T;
+}
+
+export async function testGasConnection(gasUrl?: string): Promise<{ version: string }> {
+  const res = await gasGet<{ ok: true; mode: string; version?: string }>("/api/health", {}, gasUrl);
+  return { version: res.version || "1.0" };
+}
+
+export async function fetchBootstrapOrLegacy(
+  currentCache: LocalCacheState,
+  gasUrl?: string,
+): Promise<LocalCacheState> {
+  try {
+    const boot = await gasGet<{
+      ok: true;
+      areas: AreaItem[];
+      construtoras: string[];
+      poligonaisPorArea: Record<string, string[]>;
+      pares: ParRecente[];
+      selosEmAndamento: SeloItem[];
+      supportsServicosSelos?: boolean;
+    }>("/api/bootstrap", {}, gasUrl);
+
+    return {
+      areas: boot.areas,
+      construtoras: boot.construtoras,
+      poligonaisPorArea: boot.poligonaisPorArea,
+      pares: boot.pares,
+      selosEmAndamento: boot.selosEmAndamento,
+      supportsServicosSelos: Boolean(boot.supportsServicosSelos),
+      lastSyncedAt: new Date().toISOString(),
+      supportsBatch: true,
+    };
+  } catch (err) {
+    // Backend v1 (sem /api/bootstrap): busca nas rotas originais
+    if (err instanceof GasApiError && err.code === "not_found") {
+      const [areasRes, construtorasRes, paresRes] = await Promise.all([
+        gasGet<{ ok: true; areas: AreaItem[] }>("/api/areas", {}, gasUrl),
+        gasGet<{ ok: true; construtoras: string[] }>("/api/construtoras", {}, gasUrl),
+        gasGet<{ ok: true; pares: ParRecente[] }>("/api/pares", {}, gasUrl),
+      ]);
+      return {
+        ...currentCache,
+        areas: areasRes.areas,
+        construtoras: construtorasRes.construtoras,
+        pares: paresRes.pares,
+        supportsServicosSelos: false,
+        lastSyncedAt: new Date().toISOString(),
+        supportsBatch: false,
+      };
+    }
+    throw err;
+  }
+}
+
+export async function fetchPoligonais(localizacao: string, gasUrl?: string): Promise<string[]> {
+  const res = await gasGet<{ ok: true; poligonais: string[] }>(
+    "/api/poligonais",
+    { localizacao },
+    gasUrl,
+  );
+  return res.poligonais;
+}
+
+export async function fetchSelos(
+  localizacao: string,
+  poligonal: string,
+  selo?: string,
+  gasUrl?: string,
+): Promise<SeloItem[]> {
+  const params: Record<string, string> = { localizacao, poligonal };
+  if (selo) params.selo = selo;
+  const res = await gasGet<{ ok: true; selos: SeloItem[] }>("/api/selos", params, gasUrl);
+  return res.selos;
+}
+
+export async function fetchResumo(
+  inicio: string,
+  fim: string,
+  construtora?: string,
+  gasUrl?: string,
+): Promise<ResumoResponse> {
+  const params: Record<string, string> = { inicio, fim };
+  if (construtora) params.construtora = construtora;
+  return gasGet<ResumoResponse>("/api/resumo", params, gasUrl);
+}
+
+export async function searchServicosSelos(
+  params: { localizacao: string; poligonal: string; selo: string },
+  gasUrl?: string,
+): Promise<ServicoSeloBuscaResponse> {
+  return gasGet<ServicoSeloBuscaResponse>(
+    "/api/servicos-selos/buscar",
+    {
+      localizacao: params.localizacao.trim(),
+      poligonal: params.poligonal.trim(),
+      selo: params.selo.trim(),
+    },
+    gasUrl,
+  );
+}
+
+export async function updateServicoSeloRow(
+  rowNumber: number,
+  payload: {
+    modo: "somar" | "definir";
+    adicaoDelta?: number;
+    supressaoDelta?: number;
+    adicaoValor?: number | null;
+    supressaoValor?: number | null;
+    responsavel: string;
+  },
+  gasUrl?: string,
+): Promise<ServicoSeloItem> {
+  const res = await gasPost<{ ok: true; item: ServicoSeloItem }>(
+    `/api/servicos-selos/${rowNumber}`,
+    "PATCH",
+    payload,
+    gasUrl,
+  );
+  return res.item;
+}
