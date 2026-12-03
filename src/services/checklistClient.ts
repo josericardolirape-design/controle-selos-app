@@ -9,13 +9,13 @@ import type {
   ServicoSeloItem,
 } from "../types/checklist";
 
-const STORAGE_GAS_URL_KEY = "checklist_obras_gas_url_v2";
+const STORAGE_GAS_URL_KEY = "checklist_obras_gas_url_v3";
 const STORAGE_CACHE_KEY = "checklist_obras_cache_v2";
 const STORAGE_QUEUE_KEY = "checklist_obras_queue_v2";
 const STORAGE_RESPONSAVEL_KEY = "checklist_obras_responsavel_log_v1";
 
 export const DEFAULT_GAS_URL =
-  "https://script.google.com/macros/s/AKfycbzP09rKfrg8CaM8YMuPwGR_KQgQnVPtdmXUeDJPsSwg47_MlF61sDv-PpEtqJOLuR0c/exec";
+  "https://script.google.com/macros/s/AKfycbwQnVLo9kPxs1f_q2sSVx2jwFT0EdmjCobXFNOkDYAUuzgEQkcEgIWSCWnSuglXuPEB/exec";
 
 export function normalizeArea(value: string): string {
   return String(value || "")
