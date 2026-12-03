@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   Calculator,
   Check,
+  CheckCircle2,
   Clock,
   Copy,
   FileSpreadsheet,
+  GitCompareArrows,
   History,
   MapPin,
   PlusCircle,
@@ -31,9 +33,11 @@ interface ServicosSelosViewProps {
   areas: AreaItem[];
   poligonaisPorArea: Record<string, string[]>;
   selosEmAndamento: SeloItem[];
+  selosTodos?: SeloItem[];
   isConnected: boolean;
   supportsServicosSelos: boolean | null;
-  onMarkSupportsServicosSelos: (supported: boolean) => void;
+  servicosSelosParserVersion?: number | null;
+  onMarkSupportsServicosSelos: (supported: boolean, parserVersion?: number | null) => void;
   onSearchFocusChange?: (focused: boolean) => void;
 }
 
@@ -56,8 +60,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   areas,
   poligonaisPorArea,
   selosEmAndamento,
+  selosTodos = [],
   isConnected,
   supportsServicosSelos,
+  servicosSelosParserVersion,
   onMarkSupportsServicosSelos,
   onSearchFocusChange,
 }) => {
@@ -66,11 +72,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [showLocSuggestions, setShowLocSuggestions] = useState(false);
   const [poligonal, setPoligonal] = useState("");
   const [selo, setSelo] = useState("");
+  const [apenasCruzados, setApenasCruzados] = useState(false);
 
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
   const [results, setResults] = useState<ServicoSeloItem[]>([]);
+  const [totalEncontrados, setTotalEncontrados] = useState<number>(0);
+  const [selosCruzadosAba, setSelosCruzadosAba] = useState<SeloItem[]>([]);
   const [sheetNameFound, setSheetNameFound] = useState<string>("serviços selos");
   const [detectedCols, setDetectedCols] = useState<{
     adicaoCol: string;
@@ -79,7 +88,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     logCol: string;
   } | null>(null);
 
-  const [needsScriptUpdate, setNeedsScriptUpdate] = useState(supportsServicosSelos === false);
+  const scriptOutdated =
+    supportsServicosSelos === false ||
+    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 2);
+  const [needsScriptUpdate, setNeedsScriptUpdate] = useState(scriptOutdated);
   const [showScriptHelper, setShowScriptHelper] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
@@ -94,17 +106,18 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
   const locBoxRef = useRef<HTMLDivElement>(null);
 
+  const selosBase = useMemo(
+    () => (selosTodos.length > 0 ? selosTodos : selosEmAndamento),
+    [selosTodos, selosEmAndamento],
+  );
+
   useEffect(() => {
     setStoredResponsavelLog(responsavel);
   }, [responsavel]);
 
   useEffect(() => {
-    if (supportsServicosSelos === false) {
-      setNeedsScriptUpdate(true);
-    } else if (supportsServicosSelos === true) {
-      setNeedsScriptUpdate(false);
-    }
-  }, [supportsServicosSelos]);
+    setNeedsScriptUpdate(scriptOutdated);
+  }, [scriptOutdated]);
 
   useEffect(() => {
     onSearchFocusChange?.(showLocSuggestions);
@@ -122,16 +135,33 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [showLocSuggestions]);
 
-  // Progressive location autocomplete from cached areas
+  // Progressive location autocomplete from cached areas + seals
   const areaSuggestions = useMemo(() => {
+    const mergedMap = new Map<string, AreaItem>();
+    for (const a of areas) {
+      const k = normalizeArea(a.nome);
+      if (k && !mergedMap.has(k)) mergedMap.set(k, a);
+    }
+    for (const s of selosBase) {
+      const k = normalizeArea(s.localizacao);
+      if (k && !mergedMap.has(k)) {
+        mergedMap.set(k, {
+          id: `selo_loc_${k}`,
+          nome: s.localizacao,
+          construtora: "Aba Selos",
+        });
+      }
+    }
+    const allAreas = Array.from(mergedMap.values());
+
     const q = normalizeArea(localizacaoQuery);
     if (!q) {
-      return [...areas]
+      return allAreas
         .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }))
         .slice(0, 12);
     }
     const tokens = q.split(" ").filter(Boolean);
-    return areas
+    return allAreas
       .map((a) => {
         const nameKey = normalizeArea(a.nome);
         const words = nameKey.split(" ");
@@ -151,7 +181,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       )
       .slice(0, 12)
       .map((entry) => entry.area);
-  }, [areas, localizacaoQuery]);
+  }, [areas, selosBase, localizacaoQuery]);
 
   // Known polygons for typed/selected location
   const availablePoligonais = useMemo(() => {
@@ -163,7 +193,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       const pk = normalizeText(clean);
       if (clean && !seen.has(pk)) seen.set(pk, clean);
     }
-    for (const s of selosEmAndamento) {
+    for (const s of selosBase) {
       if (normalizeArea(s.localizacao) !== areaKey) continue;
       const clean = String(s.poligonal || "").trim();
       const pk = normalizeText(clean);
@@ -172,14 +202,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     return Array.from(seen.values()).sort((a, b) =>
       a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
     );
-  }, [localizacaoQuery, poligonaisPorArea, selosEmAndamento]);
+  }, [localizacaoQuery, poligonaisPorArea, selosBase]);
 
-  // Quick seal suggestions matching current location (+ optional poligonal)
+  // Quick seal suggestions from "Selos" sheet matching current location (+ optional poligonal)
   const quickSelos = useMemo(() => {
     const areaKey = normalizeArea(localizacaoQuery);
     const polyKey = normalizeText(poligonal);
     if (!areaKey) return [];
-    const matched = selosEmAndamento.filter((item) => {
+    const matched = selosBase.filter((item) => {
       if (normalizeArea(item.localizacao) !== areaKey) return false;
       if (polyKey && normalizeText(item.poligonal) !== polyKey) return false;
       return true;
@@ -199,8 +229,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           sensitivity: "base",
         }),
       )
-      .slice(0, 16);
-  }, [localizacaoQuery, poligonal, selosEmAndamento]);
+      .slice(0, 24);
+  }, [localizacaoQuery, poligonal, selosBase]);
 
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -217,8 +247,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     const polyTrim = poligonal.trim();
     const seloTrim = selo.trim();
 
-    if (!locTrim && !seloTrim) {
-      setSearchError("Informe a localização ou o número do selo para pesquisar.");
+    if (!locTrim && !seloTrim && !polyTrim) {
+      setSearchError("Informe a localização, a poligonal ou o número do selo para pesquisar.");
       return;
     }
 
@@ -228,13 +258,23 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         localizacao: locTrim,
         poligonal: polyTrim,
         selo: seloTrim,
+        apenasCruzados,
       });
       setResults(res.itens);
+      setTotalEncontrados(res.totalEncontrados ?? res.itens.length);
+      setSelosCruzadosAba(res.selosEncontradosNaAbaSelos || []);
       setSheetNameFound(res.aba || "serviços selos");
       setDetectedCols(res.colunasDetectadas);
       setHasSearched(true);
-      setNeedsScriptUpdate(false);
-      onMarkSupportsServicosSelos(true);
+
+      const parserVer = res.servicosSelosParserVersion ?? 1;
+      onMarkSupportsServicosSelos(true, parserVer);
+      if (parserVer < 2) {
+        setNeedsScriptUpdate(true);
+        setShowScriptHelper(true);
+      } else {
+        setNeedsScriptUpdate(false);
+      }
     } catch (err) {
       if (err instanceof GasApiError && err.code === "not_found") {
         const msg = err.message || "";
@@ -243,13 +283,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           setSearchError(
             "A aba 'serviços selos' ainda não existe na planilha. Crie a aba com esse nome e insira seus dados manualmente.",
           );
-          onMarkSupportsServicosSelos(true);
+          onMarkSupportsServicosSelos(true, servicosSelosParserVersion ?? 2);
         } else {
           setNeedsScriptUpdate(true);
           setShowScriptHelper(true);
-          onMarkSupportsServicosSelos(false);
+          onMarkSupportsServicosSelos(false, null);
           setSearchError(
-            "Sua planilha ainda está com o Apps Script anterior. Copie e implante o Apps Script v2.2 abaixo para habilitar a pesquisa em 'serviços selos'.",
+            "Sua planilha ainda está com o Apps Script anterior. Copie e implante o Apps Script v2.3 abaixo para habilitar o tratamento da Coluna G e o cruzamento com a aba Selos.",
           );
         }
       } else {
@@ -258,6 +298,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         );
       }
       setResults([]);
+      setTotalEncontrados(0);
+      setSelosCruzadosAba([]);
     } finally {
       setSearching(false);
     }
@@ -398,7 +440,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.2) */}
+      {/* Banner de atualização do Apps Script (v2.3) */}
       {(needsScriptUpdate || showScriptHelper) && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
@@ -406,12 +448,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <h3 className="text-sm font-bold text-amber-950">
-                  Atualize o Apps Script da planilha para v2.2
+                  Atualize o Apps Script da planilha para v2.3
                 </h3>
                 <p className="text-xs text-amber-900 leading-relaxed">
-                  A busca na aba <strong>&quot;serviços selos&quot;</strong> (colunas I+J para
-                  cruzamento e M, O, P, Q para leitura) e a gravação automática de Adição,
-                  Supressão, Data e Log exigem o código v2.2 implantado no Google Apps Script.
+                  A versão <strong>v2.3</strong> separa automaticamente a{" "}
+                  <strong>Coluna G</strong> pelo hífen (<em>Poligonal - Localização</em>),
+                  concatena as colunas <strong>I e J</strong> para identificar o selo e cruza
+                  com os registros da aba <strong>Selos</strong>.
                 </p>
               </div>
             </div>
@@ -434,13 +477,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
             >
               {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedCode ? "Código v2.2 copiado!" : "Copiar Apps Script v2.2"}</span>
+              <span>{copiedCode ? "Código v2.3 copiado!" : "Copiar Apps Script v2.3"}</span>
             </button>
           </div>
         </section>
       )}
 
-      {/* Modo de pesquisa cruzando Localização + Poligonal + Selo (Colunas I & J) */}
+      {/* Modo de pesquisa cruzando aba Selos com aba serviços selos */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
         <div className="flex items-start justify-between gap-2">
           <div>
@@ -448,9 +491,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               <FileSpreadsheet className="w-5 h-5 text-[#176b4d]" />
               <span>Pesquisa — Serviços Selos</span>
             </h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Cruza Localização, Poligonal e Selo nas colunas concatenadas{" "}
-              <strong className="text-slate-700">I e J</strong> e retorna as colunas{" "}
+            <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+              Cruza a aba <strong className="text-slate-700">Selos</strong> (Localização,
+              Poligonal e Selo) com a aba{" "}
+              <strong className="text-slate-700">serviços selos</strong>: trata a{" "}
+              <strong className="text-slate-700">Coluna G</strong> (<em>Poligonal - Localização</em>),
+              concatena <strong className="text-slate-700">I + J</strong> e retorna{" "}
               <strong className="text-slate-700">M, O, P e Q</strong>.
             </p>
           </div>
@@ -472,7 +518,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               htmlFor="ss-localizacao"
               className="block text-xs font-semibold text-slate-700 mb-1"
             >
-              Localização
+              Localização (aba Selos ↔ Coluna G após &quot;-&quot;)
             </label>
             <div className="relative">
               <MapPin className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -495,6 +541,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   onClick={() => {
                     setLocalizacaoQuery("");
                     setPoligonal("");
+                    setSelo("");
                     setShowLocSuggestions(true);
                   }}
                   aria-label="Limpar localização"
@@ -536,14 +583,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 htmlFor="ss-poligonal"
                 className="block text-xs font-semibold text-slate-700 mb-1"
               >
-                Poligonal
+                Poligonal (aba Selos ↔ Coluna G antes de &quot;-&quot;)
               </label>
               <input
                 id="ss-poligonal"
                 type="text"
                 value={poligonal}
                 onChange={(e) => setPoligonal(e.target.value)}
-                placeholder="Ex.: Pol 1, Poligonal 2..."
+                placeholder="Ex.: 1, Pol 1, Poligonal 2..."
                 className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
               />
               {availablePoligonais.length > 0 && (
@@ -574,7 +621,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 htmlFor="ss-selo"
                 className="block text-xs font-semibold text-slate-700 mb-1"
               >
-                Número do Selo (cruzado em I + J)
+                Selo (aba Selos ↔ Colunas I + J concatenadas)
               </label>
               <div className="relative">
                 <Tag className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -599,19 +646,32 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         key={s.id}
                         type="button"
                         onClick={() => {
-                          setSelo(s.numero_selo);
+                          setSelo(active ? "" : s.numero_selo);
                           if (!poligonal.trim() && s.poligonal) {
                             setPoligonal(s.poligonal);
                           }
                         }}
-                        className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors flex items-center gap-1 ${
                           active
                             ? "bg-[#176b4d] text-white border-[#176b4d]"
                             : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                         }`}
                       >
-                        {s.numero_selo}
-                        {!poligonal.trim() && s.poligonal ? ` · ${s.poligonal}` : ""}
+                        <span>
+                          {s.numero_selo}
+                          {!poligonal.trim() && s.poligonal ? ` · ${s.poligonal}` : ""}
+                        </span>
+                        <span
+                          className={`text-[10px] ${
+                            active
+                              ? "text-white/80"
+                              : s.status === "finalizado"
+                                ? "text-emerald-700"
+                                : "text-amber-700"
+                          }`}
+                        >
+                          {s.status === "finalizado" ? "Fin." : "And."}
+                        </span>
                       </button>
                     );
                   })}
@@ -620,13 +680,28 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </div>
           </div>
 
+          <label className="flex items-center gap-2.5 min-h-[40px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={apenasCruzados}
+              onChange={(e) => setApenasCruzados(e.target.checked)}
+              className="w-4 h-4 accent-[#176b4d] rounded"
+            />
+            <span className="text-xs font-medium text-slate-700">
+              Mostrar somente itens que cruzam exatamente com selos da aba{" "}
+              <strong>Selos</strong>
+            </span>
+          </label>
+
           <button
             type="submit"
             disabled={searching}
             className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-70 text-white text-sm font-semibold flex items-center justify-center gap-2 transition-colors"
           >
             <Search className={`w-4 h-4 ${searching ? "animate-pulse" : ""}`} />
-            <span>{searching ? "Consultando planilha..." : "Buscar na aba serviços selos"}</span>
+            <span>
+              {searching ? "Cruzando dados da planilha..." : "Pesquisar e cruzar dados"}
+            </span>
           </button>
         </form>
 
@@ -644,16 +719,50 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         )}
       </section>
 
-      {/* Resultados encontrados */}
+      {/* Resumo do cruzamento com aba Selos + Resultados */}
       {hasSearched && (
         <section className="space-y-3">
+          {selosCruzadosAba.length > 0 && (
+            <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-3.5 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-emerald-900">
+                <GitCompareArrows className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>
+                  Aba Selos: {selosCruzadosAba.length}{" "}
+                  {selosCruzadosAba.length === 1 ? "selo correspondente" : "selos correspondentes"}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {selosCruzadosAba.slice(0, 12).map((s) => (
+                  <span
+                    key={s.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[11px] font-semibold text-slate-800"
+                  >
+                    <span>Selo {s.numero_selo}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-600">{s.poligonal}</span>
+                    <span className="text-slate-400">·</span>
+                    <span
+                      className={
+                        s.status === "finalizado" ? "text-emerald-700" : "text-amber-700"
+                      }
+                    >
+                      {s.status === "finalizado" ? "Finalizado" : "Em andamento"}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <h2 className="text-sm font-bold text-slate-800">
               {results.length === 0
-                ? `Nenhum registro encontrado em "${sheetNameFound}"`
-                : `${results.length} ${
-                    results.length === 1 ? "registro encontrado" : "registros encontrados"
-                  }`}
+                ? `Nenhum item encontrado em "${sheetNameFound}"`
+                : totalEncontrados > results.length
+                  ? `Exibindo ${results.length} de ${totalEncontrados} itens`
+                  : `${results.length} ${
+                      results.length === 1 ? "item encontrado" : "itens encontrados"
+                    }`}
             </h2>
             {detectedCols && (
               <span className="text-[11px] text-slate-500 font-mono-tabular">
@@ -667,37 +776,79 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           {results.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-1.5">
               <p className="text-sm font-semibold text-slate-800">
-                Nenhuma linha combinou com a busca
+                Nenhuma linha combinou com o cruzamento
               </p>
-              <p className="text-xs text-slate-500">
-                Verifique se os valores de localização, poligonal e selo estão preenchidos nas
-                colunas <strong>I e J</strong> da aba <strong>&quot;{sheetNameFound}&quot;</strong>.
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Confira se a <strong>Coluna G</strong> da aba{" "}
+                <strong>&quot;{sheetNameFound}&quot;</strong> está no formato{" "}
+                <em>Poligonal - Localização</em> e se a concatenação das colunas{" "}
+                <strong>I e J</strong> corresponde ao selo pesquisado.
               </p>
             </div>
           ) : (
             <div className="space-y-3">
               {results.map((item) => {
                 const campos = [item.colM, item.colO, item.colP, item.colQ];
+                const seloDisplay =
+                  item.seloConcatenado || item.chaveConcatenada || "—";
                 return (
                   <article
                     key={item.rowNumber}
                     className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5"
                   >
-                    {/* Cabeçalho da linha e chave I · J */}
-                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-[#176b4d] font-mono-tabular">
-                            Linha {item.rowNumber}
+                    {/* Cabeçalho da linha, status do cruzamento e dados tratados (Col G + I+J) */}
+                    <div className="space-y-2 border-b border-slate-100 pb-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#176b4d] font-mono-tabular">
+                          Linha {item.rowNumber}
+                        </span>
+                        {item.cruzadoComSelos ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                            <span>
+                              Cruzado com aba Selos
+                              {item.seloAbaSelos?.status === "finalizado"
+                                ? " · Finalizado"
+                                : " · Em andamento"}
+                            </span>
                           </span>
-                          <span className="text-xs text-slate-400">·</span>
-                          <span className="text-xs font-semibold text-slate-600">
-                            Colunas I · J
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+                            Não cadastrado na aba Selos
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-200/70">
+                        <div className="min-w-0">
+                          <span className="text-[11px] text-slate-500 block">
+                            Poligonal (Col G)
+                          </span>
+                          <span className="font-bold text-slate-900 break-words">
+                            {item.poligonalTratada || "—"}
                           </span>
                         </div>
-                        <p className="text-sm font-bold text-slate-900 break-words">
-                          {item.chaveConcatenada || "—"}
-                        </p>
+                        <div className="min-w-0">
+                          <span className="text-[11px] text-slate-500 block">
+                            Localização (Col G)
+                          </span>
+                          <span className="font-bold text-slate-900 break-words">
+                            {item.localizacaoTratada || "—"}
+                          </span>
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-[11px] text-slate-500 block">
+                            Selo (Col I + J)
+                          </span>
+                          <span className="font-bold text-[#176b4d] font-mono-tabular break-words">
+                            {seloDisplay}
+                          </span>
+                          {(item.colunaI || item.colunaJ) && (
+                            <span className="text-[10px] text-slate-400 block font-mono-tabular">
+                              I: {item.colunaI || "∅"} · J: {item.colunaJ || "∅"}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -798,7 +949,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   Lançar Adição e Supressão
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5 break-words">
-                  {activeItem.chaveConcatenada}
+                  {[
+                    activeItem.poligonalTratada,
+                    activeItem.localizacaoTratada,
+                    activeItem.seloConcatenado || activeItem.chaveConcatenada,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </p>
               </div>
               <button

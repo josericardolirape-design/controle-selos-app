@@ -74,8 +74,8 @@ const AREAS_HEADERS = [
 
 const SERVICOS_SELOS_SHEET_NAME = "serviços selos";
 const SERVICOS_SELOS_DEFAULT_HEADERS = [
-  "", "", "", "", "", "", "", "",
-  "Chave I", "Chave J", "", "",
+  "", "", "", "", "", "", "Poligonal - Localização", "",
+  "Selo (Parte I)", "Selo (Parte J)", "", "",
   "Coluna M", "", "Coluna O", "Coluna P", "Coluna Q",
   "Supressão", "Adição", "Data registro", "Log alteração",
 ];
@@ -300,7 +300,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
   };
 
   if (route === "/api/health" && method === "GET") {
-    return { ok: true, mode: "google-sheets", version: "2.2-servicos-selos" };
+    return { ok: true, mode: "google-sheets", version: "2.3-servicos-selos" };
   }
 
   if (route === "/api/bootstrap" && method === "GET") {
@@ -328,6 +328,12 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       .sort((a, b) => a.data_inicio.localeCompare(b.data_inicio)
         || a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }))
       .map(sealView_);
+    const allSelos = data.selos
+      .slice()
+      .sort((a, b) => String(a.localizacao).localeCompare(String(b.localizacao), "pt-BR", { sensitivity: "base" })
+        || String(a.poligonal).localeCompare(String(b.poligonal), "pt-BR", { numeric: true, sensitivity: "base" })
+        || String(a.numero_selo).localeCompare(String(b.numero_selo), "pt-BR", { numeric: true, sensitivity: "base" }))
+      .map(sealView_);
     return {
       ok: true,
       areas,
@@ -335,7 +341,9 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       poligonaisPorArea,
       pares: recentPairs_(data),
       selosEmAndamento: openSelos,
+      selosTodos: allSelos,
       supportsServicosSelos: true,
+      servicosSelosParserVersion: 2,
     };
   }
 
@@ -735,13 +743,20 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
   }
 
   if (route === "/api/servicos-selos/buscar" && method === "GET") {
-    return searchServicosSelos_(spreadsheet, params.localizacao, params.poligonal, params.selo);
+    return searchServicosSelos_(
+      spreadsheet,
+      data.selos,
+      params.localizacao,
+      params.poligonal,
+      params.selo,
+      params.apenasCruzados === "1" || params.apenasCruzados === "true",
+    );
   }
 
   const servicoSeloMatch = String(route || "").match(/^\\/api\\/servicos-selos\\/(\\d+)$/);
   if (servicoSeloMatch && method === "PATCH") {
     const rowNumber = Number(servicoSeloMatch[1]);
-    return updateServicoSeloRow_(spreadsheet, rowNumber, payload);
+    return updateServicoSeloRow_(spreadsheet, rowNumber, payload, data.selos);
   }
 
   throw apiError_("Operação não disponível.", "not_found");
@@ -1680,42 +1695,89 @@ function hasTokenMatch_(haystackNorm, needleNorm) {
   return false;
 }
 
-function matchSealInIJ_(rawI, rawJ, selo, localizacao, poligonal) {
+function parseColunaG_(rawG) {
+  const cleaned = String(rawG || "")
+    .replace(/[\\u2012\\u2013\\u2014\\u2015\\u2212]/g, "-")
+    .replace(/\\s+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return { rawG: "", poligonalG: "", localizacaoG: "" };
+  }
+  const dashIdx = cleaned.indexOf("-");
+  if (dashIdx >= 0) {
+    const poligonalG = cleaned.slice(0, dashIdx).replace(/\\s+/g, " ").trim();
+    const localizacaoG = cleaned.slice(dashIdx + 1).replace(/\\s+/g, " ").trim();
+    return { rawG: cleaned, poligonalG, localizacaoG };
+  }
+  return { rawG: cleaned, poligonalG: "", localizacaoG: cleaned };
+}
+
+function extractPolyCore_(value) {
+  const norm = normalizeArea_(value)
+    .replace(/^(?:poligonal|polig|pol|ponto|pt)\\s*/i, "")
+    .replace(/\\s+/g, " ")
+    .trim();
+  if (!norm) return "";
+  return norm.replace(/\\b0+(?=\\d)/g, "");
+}
+
+function matchPoligonal_(candidatePoly, targetPoly) {
+  const targetNorm = normalizeArea_(targetPoly);
+  if (!targetNorm) return true;
+  const candNorm = normalizeArea_(candidatePoly);
+  if (!candNorm) return false;
+  if (candNorm === targetNorm) return true;
+
+  const targetCore = extractPolyCore_(targetPoly);
+  const candCore = extractPolyCore_(candidatePoly);
+  if (targetCore && candCore && candCore === targetCore) return true;
+
+  return false;
+}
+
+function matchLocalizacao_(candidateLoc, targetLoc) {
+  const targetNorm = normalizeArea_(targetLoc);
+  if (!targetNorm) return true;
+  const candNorm = normalizeArea_(candidateLoc);
+  if (!candNorm) return false;
+  if (candNorm === targetNorm) return true;
+  if (hasTokenMatch_(candNorm, targetNorm) || hasTokenMatch_(targetNorm, candNorm)) return true;
+
+  const targetCompact = normalizeCompact_(targetLoc);
+  const candCompact = normalizeCompact_(candidateLoc);
+  if (targetCompact.length >= 4 && candCompact.length >= 4) {
+    if (candCompact.includes(targetCompact) || targetCompact.includes(candCompact)) return true;
+  }
+  return false;
+}
+
+function concatSeloIJ_(rawI, rawJ) {
+  const partI = String(rawI || "").replace(/\\s+/g, " ").trim();
+  const partJ = String(rawJ || "").replace(/\\s+/g, " ").trim();
+  return \`\${partI}\${partJ}\`.trim();
+}
+
+function matchSealInIJ_(rawI, rawJ, selo) {
   const sealClean = normalizeSeal_(selo);
   if (!sealClean) return true;
-  if (normalizeSeal_(rawI) === sealClean || normalizeSeal_(rawJ) === sealClean) return true;
-
-  const splitTokens = (text) => String(text || "")
-    .normalize("NFD")
-    .replace(/[\\u0300-\\u036f]/g, "")
-    .split(/[^\\p{L}\\p{N}]+/gu)
-    .map((t) => normalizeSeal_(t))
-    .filter(Boolean);
-
-  const tokensIJ = [...splitTokens(rawI), ...splitTokens(rawJ)];
-  if (tokensIJ.includes(sealClean)) return true;
-
-  const cI = normalizeSeal_(rawI);
-  const cJ = normalizeSeal_(rawJ);
-  const cIJ = cI + cJ;
-  const cJI = cJ + cI;
-  const cLoc = normalizeSeal_(localizacao);
-  const cPoly = normalizeSeal_(poligonal);
-  const combos = [
-    cLoc + cPoly + sealClean,
-    cLoc + sealClean + cPoly,
-    sealClean + cLoc + cPoly,
-    cPoly + cLoc + sealClean,
-    cPoly + sealClean + cLoc,
-    sealClean + cPoly + cLoc,
-    cLoc + sealClean,
-    cPoly + sealClean,
-    sealClean + cPoly,
-  ].filter(Boolean);
-  if (combos.some((combo) => cIJ === combo || cJI === combo)) return true;
-  if (cLoc && cPoly && cIJ.endsWith(sealClean) && cIJ.includes(cLoc) && cIJ.includes(cPoly)) return true;
-  if (cLoc && cPoly && cJI.endsWith(sealClean) && cJI.includes(cLoc) && cJI.includes(cPoly)) return true;
+  const concatClean = normalizeSeal_(concatSeloIJ_(rawI, rawJ));
+  if (concatClean && concatClean === sealClean) return true;
+  const withSpaceClean = normalizeSeal_(\`\${rawI || ""} \${rawJ || ""}\`);
+  if (withSpaceClean && withSpaceClean === sealClean) return true;
   return false;
+}
+
+function findSeloCruzado_(selosList, localizacao, poligonal, rawI, rawJ) {
+  if (!Array.isArray(selosList) || !selosList.length) return null;
+  const concatNorm = normalizeSeal_(concatSeloIJ_(rawI, rawJ));
+  if (!concatNorm) return null;
+
+  return selosList.find((s) => {
+    if (normalizeSeal_(s.numero_selo) !== concatNorm) return false;
+    if (localizacao && !matchLocalizacao_(localizacao, s.localizacao)) return false;
+    if (poligonal && !matchPoligonal_(poligonal, s.poligonal)) return false;
+    return true;
+  }) || null;
 }
 
 function resolveServicosSelosColumns_(headers) {
@@ -1798,7 +1860,7 @@ function parseSheetNumber_(rawVal, displayVal) {
   return Number.isFinite(num) ? num : null;
 }
 
-function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols) {
+function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, selosList) {
   const makeCampo = (idx) => {
     const colLetter = columnLetter_(idx);
     const title = String(headers[idx] || "").trim() || \`Coluna \${colLetter}\`;
@@ -1812,17 +1874,31 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols) {
     };
   };
 
+  const parsedG = parseColunaG_(displayRow[6] ?? valuesRow[6] ?? "");
+  const fallbackLoc = cols.locIdx >= 0 ? String(displayRow[cols.locIdx] ?? valuesRow[cols.locIdx] ?? "").trim() : "";
+  const fallbackPoly = cols.polyIdx >= 0 ? String(displayRow[cols.polyIdx] ?? valuesRow[cols.polyIdx] ?? "").trim() : "";
+  const localizacaoTratada = parsedG.localizacaoG || fallbackLoc;
+  const poligonalTratada = parsedG.poligonalG || fallbackPoly;
+
   const rawI = String(displayRow[8] ?? valuesRow[8] ?? "").trim();
   const rawJ = String(displayRow[9] ?? valuesRow[9] ?? "").trim();
+  const seloConcatenado = concatSeloIJ_(rawI, rawJ);
+  const seloCruzado = findSeloCruzado_(selosList, localizacaoTratada, poligonalTratada, rawI, rawJ);
 
   const adicaoVal = cols.adicaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.adicaoIdx], displayRow[cols.adicaoIdx]) : null;
   const supressaoVal = cols.supressaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.supressaoIdx], displayRow[cols.supressaoIdx]) : null;
 
   return {
     rowNumber,
+    colunaG: parsedG.rawG,
+    poligonalTratada,
+    localizacaoTratada,
     colunaI: rawI,
     colunaJ: rawJ,
-    chaveConcatenada: [rawI, rawJ].filter(Boolean).join(" · "),
+    seloConcatenado,
+    chaveConcatenada: seloConcatenado || [rawI, rawJ].filter(Boolean).join(" · "),
+    cruzadoComSelos: Boolean(seloCruzado),
+    seloAbaSelos: seloCruzado ? sealView_(seloCruzado) : null,
     colM: makeCampo(12),
     colO: makeCampo(14),
     colP: makeCampo(15),
@@ -1836,7 +1912,7 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols) {
   };
 }
 
-function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, seloParam) {
+function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligonalParam, seloParam, apenasCruzados) {
   const sheet = findServicosSelosSheet_(spreadsheet);
   if (!sheet) {
     throw apiError_("A aba 'serviços selos' não foi encontrada na planilha.", "not_found");
@@ -1845,9 +1921,16 @@ function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, sel
   const localizacao = String(localizacaoParam || "").replace(/\\s+/g, " ").trim();
   const poligonal = String(poligonalParam || "").replace(/\\s+/g, " ").trim();
   const selo = String(seloParam || "").replace(/\\s+/g, " ").trim();
-  if (!localizacao && !selo) {
-    throw apiError_("Informe a localização ou o número do selo para pesquisar.", "invalid_input");
+  if (!localizacao && !selo && !poligonal) {
+    throw apiError_("Informe a localização, a poligonal ou o número do selo para pesquisar.", "invalid_input");
   }
+
+  const selosEncontradosNaAbaSelos = (selosList || [])
+    .filter((s) =>
+      (!localizacao || matchLocalizacao_(s.localizacao, localizacao))
+      && (!poligonal || matchPoligonal_(s.poligonal, poligonal))
+      && (!selo || normalizeSeal_(s.numero_selo) === normalizeSeal_(selo)))
+    .map(sealView_);
 
   const lastRow = sheet.getLastRow();
   const lastCol = Math.max(sheet.getLastColumn(), 17);
@@ -1859,6 +1942,9 @@ function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, sel
       ok: true,
       aba: sheet.getName(),
       itens: [],
+      totalEncontrados: 0,
+      selosEncontradosNaAbaSelos,
+      servicosSelosParserVersion: 2,
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -1872,59 +1958,33 @@ function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, sel
   const values = range.getValues();
   const displayValues = range.getDisplayValues();
 
-  const locNorm = normalizeArea_(localizacao);
-  const locCompact = normalizeCompact_(localizacao);
-  const polyNorm = normalizeArea_(poligonal);
-  const polyCompact = normalizeCompact_(poligonal);
-  const polyNumOnly = polyNorm.replace(/^(poligonal|pol)\\s*/i, "").trim();
-
   const matches = [];
   for (let r = 0; r < values.length; r += 1) {
     const valRow = values[r];
     const dispRow = displayValues[r];
     if (dispRow.every((cell) => String(cell || "").trim() === "")) continue;
 
+    const parsedG = parseColunaG_(dispRow[6] ?? valRow[6] ?? "");
+    const fallbackLoc = cols.locIdx >= 0 ? String(dispRow[cols.locIdx] ?? valRow[cols.locIdx] ?? "").trim() : "";
+    const fallbackPoly = cols.polyIdx >= 0 ? String(dispRow[cols.polyIdx] ?? valRow[cols.polyIdx] ?? "").trim() : "";
+    const effLoc = parsedG.localizacaoG || fallbackLoc;
+    const effPoly = parsedG.poligonalG || fallbackPoly;
+
     const rawI = String(dispRow[8] ?? valRow[8] ?? "").trim();
     const rawJ = String(dispRow[9] ?? valRow[9] ?? "").trim();
-    if (!rawI && !rawJ) continue;
 
-    const normI = normalizeArea_(rawI);
-    const normJ = normalizeArea_(rawJ);
-    const concatNorm = \`\${normI} \${normJ}\`.replace(/\\s+/g, " ").trim();
-    const concatCompact = normalizeCompact_(rawI) + normalizeCompact_(rawJ);
+    if (localizacao && !matchLocalizacao_(effLoc, localizacao)) continue;
+    if (poligonal && !matchPoligonal_(effPoly, poligonal)) continue;
+    if (selo && !matchSealInIJ_(rawI, rawJ, selo)) continue;
 
-    // Concatenated row text for auxiliary columns A..L if user keeps location/poligonal outside I,J
-    const auxNorm = normalizeArea_(dispRow.slice(0, 12).join(" "));
-    const locCellNorm = cols.locIdx >= 0 ? normalizeArea_(dispRow[cols.locIdx]) : "";
-    const polyCellNorm = cols.polyIdx >= 0 ? normalizeArea_(dispRow[cols.polyIdx]) : "";
+    const item = buildServicoSeloRow_(r + 2, valRow, dispRow, headers, cols, selosList);
+    if (apenasCruzados && !item.cruzadoComSelos) continue;
 
-    let okLoc = true;
-    if (locNorm) {
-      okLoc = hasTokenMatch_(concatNorm, locNorm)
-        || concatCompact.includes(locCompact)
-        || (locCellNorm && locCellNorm === locNorm)
-        || hasTokenMatch_(auxNorm, locNorm);
-    }
-
-    let okPoly = true;
-    if (polyNorm) {
-      okPoly = hasTokenMatch_(concatNorm, polyNorm)
-        || concatCompact.includes(polyCompact)
-        || (polyNumOnly && (hasTokenMatch_(concatNorm, polyNumOnly) || hasTokenMatch_(concatNorm, \`pol \${polyNumOnly}\`) || hasTokenMatch_(concatNorm, \`poligonal \${polyNumOnly}\`)))
-        || (polyCellNorm && (polyCellNorm === polyNorm || (polyNumOnly && polyCellNorm.replace(/^(poligonal|pol)\\s*/i, "").trim() === polyNumOnly)))
-        || hasTokenMatch_(auxNorm, polyNorm);
-    }
-
-    const okSelo = matchSealInIJ_(rawI, rawJ, selo, localizacao, poligonal);
-    if (!okLoc || !okPoly || !okSelo) continue;
-
-    const inIJLoc = !locNorm || hasTokenMatch_(concatNorm, locNorm) || concatCompact.includes(locCompact);
-    const inIJPoly = !polyNorm || hasTokenMatch_(concatNorm, polyNorm) || concatCompact.includes(polyCompact);
-    const score = (inIJLoc ? 2 : 0) + (inIJPoly ? 2 : 0) + (selo ? 3 : 0);
-
+    const exactLocScore = localizacao && normalizeArea_(effLoc) === normalizeArea_(localizacao) ? 2 : 0;
+    const crossScore = item.cruzadoComSelos ? 4 : 0;
     matches.push({
-      score,
-      item: buildServicoSeloRow_(r + 2, valRow, dispRow, headers, cols),
+      score: crossScore + exactLocScore,
+      item,
     });
   }
 
@@ -1933,7 +1993,10 @@ function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, sel
   return {
     ok: true,
     aba: sheet.getName(),
-    itens: matches.slice(0, 60).map((m) => m.item),
+    itens: matches.slice(0, 200).map((m) => m.item),
+    totalEncontrados: matches.length,
+    selosEncontradosNaAbaSelos,
+    servicosSelosParserVersion: 2,
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -1943,7 +2006,7 @@ function searchServicosSelos_(spreadsheet, localizacaoParam, poligonalParam, sel
   };
 }
 
-function updateServicoSeloRow_(spreadsheet, rowNumber, payload) {
+function updateServicoSeloRow_(spreadsheet, rowNumber, payload, selosList) {
   const sheet = findServicosSelosSheet_(spreadsheet);
   if (!sheet) {
     throw apiError_("A aba 'serviços selos' não foi encontrada na planilha.", "not_found");
@@ -2054,7 +2117,7 @@ function updateServicoSeloRow_(spreadsheet, rowNumber, payload) {
 
   return {
     ok: true,
-    item: buildServicoSeloRow_(rowNumber, updatedValues, updatedDisplay, updatedHeaders, updatedCols),
+    item: buildServicoSeloRow_(rowNumber, updatedValues, updatedDisplay, updatedHeaders, updatedCols, selosList),
   };
 }
 

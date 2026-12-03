@@ -76,9 +76,15 @@ export interface ServicoSeloCampo {
 
 export interface ServicoSeloItem {
   rowNumber: number;
+  colunaG?: string;
+  poligonalTratada?: string;
+  localizacaoTratada?: string;
   colunaI: string;
   colunaJ: string;
+  seloConcatenado?: string;
   chaveConcatenada: string;
+  cruzadoComSelos?: boolean;
+  seloAbaSelos?: SeloItem | null;
   colM: ServicoSeloCampo;
   colO: ServicoSeloCampo;
   colP: ServicoSeloCampo;
@@ -95,6 +101,9 @@ export interface ServicoSeloBuscaResponse {
   ok: true;
   aba: string;
   itens: ServicoSeloItem[];
+  totalEncontrados?: number;
+  selosEncontradosNaAbaSelos?: SeloItem[];
+  servicosSelosParserVersion?: number;
   colunasDetectadas: {
     adicaoCol: string;
     supressaoCol: string;
@@ -130,7 +139,9 @@ export interface LocalCacheState {
   poligonaisPorArea: Record<string, string[]>;
   pares: ParRecente[];
   selosEmAndamento: SeloItem[];
+  selosTodos?: SeloItem[];
   supportsServicosSelos: boolean | null;
+  servicosSelosParserVersion?: number | null;
   lastSyncedAt: string | null;
   supportsBatch: boolean | null;
 }

@@ -126,7 +126,9 @@ const DEFAULT_CACHE: LocalCacheState = {
   poligonaisPorArea: {},
   pares: [],
   selosEmAndamento: [],
+  selosTodos: [],
   supportsServicosSelos: null,
+  servicosSelosParserVersion: null,
   lastSyncedAt: null,
   supportsBatch: null,
 };
@@ -145,9 +147,14 @@ export function loadCache(): LocalCacheState {
           : {},
       pares: Array.isArray(parsed.pares) ? parsed.pares : [],
       selosEmAndamento: Array.isArray(parsed.selosEmAndamento) ? parsed.selosEmAndamento : [],
+      selosTodos: Array.isArray(parsed.selosTodos) ? parsed.selosTodos : [],
       supportsServicosSelos:
         typeof parsed.supportsServicosSelos === "boolean"
           ? parsed.supportsServicosSelos
+          : null,
+      servicosSelosParserVersion:
+        typeof parsed.servicosSelosParserVersion === "number"
+          ? parsed.servicosSelosParserVersion
           : null,
       lastSyncedAt: typeof parsed.lastSyncedAt === "string" ? parsed.lastSyncedAt : null,
       supportsBatch: typeof parsed.supportsBatch === "boolean" ? parsed.supportsBatch : null,
@@ -326,7 +333,9 @@ export async function fetchBootstrapOrLegacy(
       poligonaisPorArea: Record<string, string[]>;
       pares: ParRecente[];
       selosEmAndamento: SeloItem[];
+      selosTodos?: SeloItem[];
       supportsServicosSelos?: boolean;
+      servicosSelosParserVersion?: number;
     }>("/api/bootstrap", {}, gasUrl);
 
     return {
@@ -335,7 +344,12 @@ export async function fetchBootstrapOrLegacy(
       poligonaisPorArea: boot.poligonaisPorArea,
       pares: boot.pares,
       selosEmAndamento: boot.selosEmAndamento,
+      selosTodos: Array.isArray(boot.selosTodos) ? boot.selosTodos : boot.selosEmAndamento,
       supportsServicosSelos: Boolean(boot.supportsServicosSelos),
+      servicosSelosParserVersion:
+        typeof boot.servicosSelosParserVersion === "number"
+          ? boot.servicosSelosParserVersion
+          : null,
       lastSyncedAt: new Date().toISOString(),
       supportsBatch: true,
     };
@@ -353,6 +367,7 @@ export async function fetchBootstrapOrLegacy(
         construtoras: construtorasRes.construtoras,
         pares: paresRes.pares,
         supportsServicosSelos: false,
+        servicosSelosParserVersion: null,
         lastSyncedAt: new Date().toISOString(),
         supportsBatch: false,
       };
@@ -394,7 +409,12 @@ export async function fetchResumo(
 }
 
 export async function searchServicosSelos(
-  params: { localizacao: string; poligonal: string; selo: string },
+  params: {
+    localizacao: string;
+    poligonal: string;
+    selo: string;
+    apenasCruzados?: boolean;
+  },
   gasUrl?: string,
 ): Promise<ServicoSeloBuscaResponse> {
   return gasGet<ServicoSeloBuscaResponse>(
@@ -403,6 +423,7 @@ export async function searchServicosSelos(
       localizacao: params.localizacao.trim(),
       poligonal: params.poligonal.trim(),
       selo: params.selo.trim(),
+      apenasCruzados: params.apenasCruzados ? "1" : "0",
     },
     gasUrl,
   );

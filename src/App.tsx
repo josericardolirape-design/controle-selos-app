@@ -799,10 +799,17 @@ export default function App() {
             areas={cache.areas}
             poligonaisPorArea={cache.poligonaisPorArea}
             selosEmAndamento={cache.selosEmAndamento}
+            selosTodos={cache.selosTodos}
             isConnected={isConnected}
             supportsServicosSelos={cache.supportsServicosSelos}
-            onMarkSupportsServicosSelos={(supported) =>
-              setCache((prev) => ({ ...prev, supportsServicosSelos: supported }))
+            servicosSelosParserVersion={cache.servicosSelosParserVersion}
+            onMarkSupportsServicosSelos={(supported, parserVersion) =>
+              setCache((prev) => ({
+                ...prev,
+                supportsServicosSelos: supported,
+                servicosSelosParserVersion:
+                  parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
+              }))
             }
             onSearchFocusChange={setIsLocationSearching}
           />
