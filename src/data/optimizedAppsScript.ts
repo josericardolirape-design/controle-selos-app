@@ -74,7 +74,7 @@ const AREAS_HEADERS = [
 
 const SERVICOS_SELOS_SHEET_NAME = "serviços selos";
 const SERVICOS_SELOS_DEFAULT_HEADERS = [
-  "", "", "", "", "", "", "Poligonal - Localização", "",
+  "", "", "", "", "", "", "Poligonal - Localização", "Proprietário",
   "Selo (Parte I)", "Selo (Parte J)", "", "",
   "Coluna M", "", "Coluna O", "Coluna P", "Coluna Q",
   "Supressão", "Adição", "Data registro", "Log alteração",
@@ -300,7 +300,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
   };
 
   if (route === "/api/health" && method === "GET") {
-    return { ok: true, mode: "google-sheets", version: "2.3-servicos-selos" };
+    return { ok: true, mode: "google-sheets", version: "2.4-servicos-selos" };
   }
 
   if (route === "/api/bootstrap" && method === "GET") {
@@ -325,14 +325,14 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     });
     const openSelos = data.selos
       .filter((row) => row.status === "em_andamento")
-      .sort((a, b) => a.data_inicio.localeCompare(b.data_inicio)
-        || a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }))
+      .sort((a, b) => String(a.data_inicio || "").localeCompare(String(b.data_inicio || ""))
+        || String(a.numero_selo || "").localeCompare(String(b.numero_selo || ""), "pt-BR", { numeric: true }))
       .map(sealView_);
     const allSelos = data.selos
       .slice()
-      .sort((a, b) => String(a.localizacao).localeCompare(String(b.localizacao), "pt-BR", { sensitivity: "base" })
-        || String(a.poligonal).localeCompare(String(b.poligonal), "pt-BR", { numeric: true, sensitivity: "base" })
-        || String(a.numero_selo).localeCompare(String(b.numero_selo), "pt-BR", { numeric: true, sensitivity: "base" }))
+      .sort((a, b) => String(a.localizacao || "").localeCompare(String(b.localizacao || ""), "pt-BR", { sensitivity: "base" })
+        || String(a.poligonal || "").localeCompare(String(b.poligonal || ""), "pt-BR", { numeric: true, sensitivity: "base" })
+        || String(a.numero_selo || "").localeCompare(String(b.numero_selo || ""), "pt-BR", { numeric: true, sensitivity: "base" }))
       .map(sealView_);
     return {
       ok: true,
@@ -343,7 +343,8 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosEmAndamento: openSelos,
       selosTodos: allSelos,
       supportsServicosSelos: true,
-      servicosSelosParserVersion: 2,
+      servicosSelosParserVersion: 3,
+      versaoScript: "2.4-servicos-selos",
     };
   }
 
@@ -884,13 +885,15 @@ function ensureServicosSelosSheet_(spreadsheet) {
   if (!sheet) {
     sheet = spreadsheet.insertSheet(SERVICOS_SELOS_SHEET_NAME);
     sheet.getRange(1, 1, 1, SERVICOS_SELOS_DEFAULT_HEADERS.length).setValues([SERVICOS_SELOS_DEFAULT_HEADERS]);
-    sheet.setFrozenRows(1);
+    try { sheet.setFrozenRows(1); } catch (_e) {}
     sheet.setTabColor("#0f766e");
     return sheet;
   }
-  if (sheet.getFrozenRows() < 1) {
-    sheet.setFrozenRows(1);
-  }
+  try {
+    if (sheet.getFrozenRows() < 1) {
+      sheet.setFrozenRows(1);
+    }
+  } catch (_e) {}
   return sheet;
 }
 
@@ -1034,6 +1037,11 @@ function readRows_(sheet, headers, tz) {
       row[header] = cells[index];
     });
     if (!row.id) continue;
+    if ("numero_selo" in row) row.numero_selo = String(row.numero_selo ?? "").replace(/\\s+/g, " ").trim();
+    if ("localizacao" in row) row.localizacao = String(row.localizacao ?? "").replace(/\\s+/g, " ").trim();
+    if ("poligonal" in row) row.poligonal = String(row.poligonal ?? "").replace(/\\s+/g, " ").trim();
+    if ("nome" in row) row.nome = String(row.nome ?? "").replace(/\\s+/g, " ").trim();
+    if ("construtora" in row) row.construtora = String(row.construtora ?? "").replace(/\\s+/g, " ").trim();
     if ("data_inicio" in row) row.data_inicio = isoDate_(row.data_inicio, tz);
     if ("data_fim" in row) row.data_fim = isoDate_(row.data_fim, tz) || null;
     if ("data_visitoria" in row) row.data_visitoria = isoDate_(row.data_visitoria, tz);
@@ -1646,10 +1654,10 @@ function isoDate_(value, tz) {
 
 function sealView_(row) {
   return {
-    id: row.id,
-    numero_selo: row.numero_selo,
-    localizacao: row.localizacao,
-    poligonal: row.poligonal,
+    id: String(row.id || ""),
+    numero_selo: String(row.numero_selo ?? "").replace(/\\s+/g, " ").trim(),
+    localizacao: String(row.localizacao ?? "").replace(/\\s+/g, " ").trim(),
+    poligonal: String(row.poligonal ?? "").replace(/\\s+/g, " ").trim(),
     data_inicio: row.data_inicio,
     data_fim: row.data_fim,
     status: row.status,
@@ -1806,6 +1814,10 @@ function resolveServicosSelosColumns_(headers) {
     (h) => h === "log" || h === "log alteracao" || h === "log registro" || h === "responsavel",
     (h) => h.includes("log") || h.includes("responsavel") || h.includes("usuario") || h.includes("alterado por") || h.includes("quem"),
   ]);
+  const proprietarioIdx = findCol([
+    (h) => h === "proprietario" || h === "nome proprietario" || h === "nome do proprietario" || h === "beneficiario" || h === "morador" || h === "titular",
+    (h) => h.includes("proprietario") || h.includes("beneficiario") || h.includes("morador") || h.includes("titular") || h.includes("cliente"),
+  ]);
   const locIdx = findCol([(h) => h === "localizacao" || h.includes("localizacao") || h === "obra" || h === "area"]);
   const polyIdx = findCol([(h) => h === "poligonal" || h.includes("poligonal")]);
   const seloIdx = findCol([(h) => h === "selo" || h === "numero selo" || h.includes("numero selo")]);
@@ -1815,16 +1827,65 @@ function resolveServicosSelosColumns_(headers) {
     supressaoIdx,
     dataIdx,
     logIdx,
+    proprietarioIdx,
     locIdx,
     polyIdx,
     seloIdx,
   };
 }
 
+function resolveServicosSelosHeaderContext_(sheet, minCols) {
+  const lastRow = sheet.getLastRow();
+  const lastCol = Math.max(sheet.getLastColumn(), minCols || 17);
+  if (lastRow < 1) {
+    return {
+      headerRowNumber: 1,
+      dataStartRow: 2,
+      headers: Array(lastCol).fill(""),
+      cols: resolveServicosSelosColumns_(Array(lastCol).fill("")),
+    };
+  }
+
+  const scanCount = Math.min(lastRow, 5);
+  const topRows = sheet.getRange(1, 1, scanCount, lastCol).getDisplayValues();
+  const keywords = [
+    "proprietario", "beneficiario", "morador", "titular",
+    "localizacao", "poligonal", "selo", "servico", "descricao",
+    "etapa", "unidade", "quantidade", "qtd", "adicao", "supressao",
+    "data", "log", "item", "codigo", "grupo", "valor",
+  ];
+
+  let bestRowIdx = 0;
+  let bestScore = -1;
+  for (let r = 0; r < topRows.length; r += 1) {
+    let score = 0;
+    for (const cell of topRows[r]) {
+      const norm = normalizeArea_(cell);
+      if (!norm) continue;
+      if (keywords.some((kw) => norm === kw || norm.includes(kw))) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestRowIdx = r;
+    }
+  }
+
+  const headerIdx = bestScore >= 2 ? bestRowIdx : 0;
+  const headers = topRows[headerIdx].map((v) => String(v || "").trim());
+  const dataStartRow = bestScore >= 2 ? headerIdx + 2 : 2;
+  return {
+    headerRowNumber: headerIdx + 1,
+    dataStartRow,
+    headers,
+    cols: resolveServicosSelosColumns_(headers),
+  };
+}
+
 function ensureServicosSelosWriteColumns_(sheet) {
-  const lastCol = Math.max(sheet.getLastColumn(), 21);
-  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map((v) => String(v || "").trim());
-  const cols = resolveServicosSelosColumns_(headers);
+  const ctx = resolveServicosSelosHeaderContext_(sheet, 21);
+  const { headerRowNumber, headers, cols } = ctx;
 
   let nextCol = Math.max(sheet.getLastColumn(), 17); // Após coluna Q (17)
   const allocCol = (label) => {
@@ -1833,7 +1894,7 @@ function ensureServicosSelosWriteColumns_(sheet) {
     }
     const assigned = nextCol;
     headers[assigned] = label;
-    sheet.getRange(1, assigned + 1).setValue(label).setFontWeight("bold");
+    sheet.getRange(headerRowNumber, assigned + 1).setValue(label).setFontWeight("bold");
     nextCol += 1;
     return assigned;
   };
@@ -1843,7 +1904,7 @@ function ensureServicosSelosWriteColumns_(sheet) {
   if (cols.dataIdx < 0) cols.dataIdx = allocCol("Data registro");
   if (cols.logIdx < 0) cols.logIdx = allocCol("Log alteração");
 
-  return { headers, cols };
+  return { headerRowNumber, headers, cols };
 }
 
 function parseSheetNumber_(rawVal, displayVal) {
@@ -1858,6 +1919,34 @@ function parseSheetNumber_(rawVal, displayVal) {
   }
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : null;
+}
+
+function looksLikeOwnerName_(text) {
+  const clean = String(text || "").replace(/\\s+/g, " ").trim();
+  if (clean.length < 3) return false;
+  if (/^[\\d.,/%R$\\s-]+$/i.test(clean)) return false;
+  if (/^(?:un|m2|m3|m²|m³|m|kg|vb|cj|und|sim|nao|não)$/i.test(clean)) return false;
+  return /[A-Za-zÀ-ÿ]{2,}/.test(clean);
+}
+
+function extractProprietario_(valRow, dispRow, cols) {
+  if (cols.proprietarioIdx >= 0) {
+    const val = String(dispRow[cols.proprietarioIdx] ?? valRow[cols.proprietarioIdx] ?? "")
+      .replace(/\\s+/g, " ")
+      .trim();
+    return { nome: val, coluna: columnLetter_(cols.proprietarioIdx) };
+  }
+
+  // Fallback quando a aba não tem cabeçalho explícito para Proprietário
+  const candidateCols = [7, 10, 11, 5, 4, 3, 2, 1, 0];
+  for (const idx of candidateCols) {
+    if (idx >= dispRow.length) continue;
+    const val = String(dispRow[idx] ?? valRow[idx] ?? "").replace(/\\s+/g, " ").trim();
+    if (looksLikeOwnerName_(val)) {
+      return { nome: val, coluna: columnLetter_(idx) };
+    }
+  }
+  return { nome: "", coluna: "" };
 }
 
 function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, selosList) {
@@ -1884,6 +1973,7 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
   const rawJ = String(displayRow[9] ?? valuesRow[9] ?? "").trim();
   const seloConcatenado = concatSeloIJ_(rawI, rawJ);
   const seloCruzado = findSeloCruzado_(selosList, localizacaoTratada, poligonalTratada, rawI, rawJ);
+  const propInfo = extractProprietario_(valuesRow, displayRow, cols);
 
   const adicaoVal = cols.adicaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.adicaoIdx], displayRow[cols.adicaoIdx]) : null;
   const supressaoVal = cols.supressaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.supressaoIdx], displayRow[cols.supressaoIdx]) : null;
@@ -1893,6 +1983,8 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
     colunaG: parsedG.rawG,
     poligonalTratada,
     localizacaoTratada,
+    proprietario: propInfo.nome,
+    proprietarioColuna: propInfo.coluna,
     colunaI: rawI,
     colunaJ: rawJ,
     seloConcatenado,
@@ -1934,27 +2026,29 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
 
   const lastRow = sheet.getLastRow();
   const lastCol = Math.max(sheet.getLastColumn(), 17);
-  const headers = sheet.getRange(1, 1, 1, lastCol).getDisplayValues()[0].map((v) => String(v || "").trim());
-  const cols = resolveServicosSelosColumns_(headers);
+  const ctx = resolveServicosSelosHeaderContext_(sheet, lastCol);
+  const { dataStartRow, headers, cols } = ctx;
 
-  if (lastRow < 2) {
+  if (lastRow < dataStartRow) {
     return {
       ok: true,
       aba: sheet.getName(),
       itens: [],
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
-      servicosSelosParserVersion: 2,
+      servicosSelosParserVersion: 3,
+      versaoScript: "2.4-servicos-selos",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
         dataCol: cols.dataIdx >= 0 ? columnLetter_(cols.dataIdx) : "T",
         logCol: cols.logIdx >= 0 ? columnLetter_(cols.logIdx) : "U",
+        proprietarioCol: cols.proprietarioIdx >= 0 ? columnLetter_(cols.proprietarioIdx) : "H",
       },
     };
   }
 
-  const range = sheet.getRange(2, 1, lastRow - 1, lastCol);
+  const range = sheet.getRange(dataStartRow, 1, lastRow - dataStartRow + 1, lastCol);
   const values = range.getValues();
   const displayValues = range.getDisplayValues();
 
@@ -1977,7 +2071,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     if (poligonal && !matchPoligonal_(effPoly, poligonal)) continue;
     if (selo && !matchSealInIJ_(rawI, rawJ, selo)) continue;
 
-    const item = buildServicoSeloRow_(r + 2, valRow, dispRow, headers, cols, selosList);
+    const item = buildServicoSeloRow_(dataStartRow + r, valRow, dispRow, headers, cols, selosList);
     if (apenasCruzados && !item.cruzadoComSelos) continue;
 
     const exactLocScore = localizacao && normalizeArea_(effLoc) === normalizeArea_(localizacao) ? 2 : 0;
@@ -1996,12 +2090,14 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     itens: matches.slice(0, 200).map((m) => m.item),
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
-    servicosSelosParserVersion: 2,
+    servicosSelosParserVersion: 3,
+    versaoScript: "2.4-servicos-selos",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
       dataCol: cols.dataIdx >= 0 ? columnLetter_(cols.dataIdx) : "T",
       logCol: cols.logIdx >= 0 ? columnLetter_(cols.logIdx) : "U",
+      proprietarioCol: cols.proprietarioIdx >= 0 ? columnLetter_(cols.proprietarioIdx) : "H",
     },
   };
 }
@@ -2019,7 +2115,7 @@ function updateServicoSeloRow_(spreadsheet, rowNumber, payload, selosList) {
   const responsavel = cleanText_(String(payload.responsavel || ""), "o nome do responsável pelo registro", 80);
   const modo = payload.modo === "definir" ? "definir" : "somar";
 
-  const { headers, cols } = ensureServicosSelosWriteColumns_(sheet);
+  const { headerRowNumber, headers, cols } = ensureServicosSelosWriteColumns_(sheet);
   const width = Math.max(sheet.getLastColumn(), headers.length, 21);
   const rowRange = sheet.getRange(rowNumber, 1, 1, width);
   const curValues = rowRange.getValues()[0];
@@ -2112,7 +2208,7 @@ function updateServicoSeloRow_(spreadsheet, rowNumber, payload, selosList) {
   const updatedRange = sheet.getRange(rowNumber, 1, 1, width);
   const updatedValues = updatedRange.getValues()[0];
   const updatedDisplay = updatedRange.getDisplayValues()[0];
-  const updatedHeaders = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map((v) => String(v || "").trim());
+  const updatedHeaders = sheet.getRange(headerRowNumber, 1, 1, width).getDisplayValues()[0].map((v) => String(v || "").trim());
   const updatedCols = resolveServicosSelosColumns_(updatedHeaders);
 
   return {

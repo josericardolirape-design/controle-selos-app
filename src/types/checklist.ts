@@ -79,6 +79,8 @@ export interface ServicoSeloItem {
   colunaG?: string;
   poligonalTratada?: string;
   localizacaoTratada?: string;
+  proprietario?: string;
+  proprietarioColuna?: string;
   colunaI: string;
   colunaJ: string;
   seloConcatenado?: string;
@@ -104,11 +106,13 @@ export interface ServicoSeloBuscaResponse {
   totalEncontrados?: number;
   selosEncontradosNaAbaSelos?: SeloItem[];
   servicosSelosParserVersion?: number;
+  versaoScript?: string;
   colunasDetectadas: {
     adicaoCol: string;
     supressaoCol: string;
     dataCol: string;
     logCol: string;
+    proprietarioCol?: string;
   };
 }
 

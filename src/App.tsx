@@ -23,6 +23,7 @@ import {
   normalizeText,
   saveCache,
   saveQueue,
+  setStoredGasUrl,
 } from "./services/checklistClient";
 import type {
   AreaItem,
@@ -35,7 +36,7 @@ type ActiveTab = "checklist" | "resumo" | "servicos_selos";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
-  const [gasUrl] = useState<string>(() => getStoredGasUrl());
+  const [gasUrl, setGasUrl] = useState<string>(() => getStoredGasUrl());
   const [cache, setCache] = useState<LocalCacheState>(() => loadCache());
   const [queue, setQueue] = useState<QueuedOperation[]>(() => loadQueue());
   const [isSyncing, setIsSyncing] = useState(false);
@@ -129,6 +130,16 @@ export default function App() {
       }
     },
     [gasUrl, cache],
+  );
+
+  const handleUpdateGasUrl = useCallback(
+    async (nextUrl: string) => {
+      const cleaned = nextUrl.trim();
+      setStoredGasUrl(cleaned);
+      setGasUrl(cleaned);
+      await refreshAllFromSheet(cleaned);
+    },
+    [refreshAllFromSheet],
   );
 
   // Initial load on mount when connected
@@ -796,6 +807,7 @@ export default function App() {
 
         {activeTab === "servicos_selos" && (
           <ServicosSelosView
+            gasUrl={gasUrl}
             areas={cache.areas}
             poligonaisPorArea={cache.poligonaisPorArea}
             selosEmAndamento={cache.selosEmAndamento}
@@ -811,6 +823,7 @@ export default function App() {
                   parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
               }))
             }
+            onUpdateGasUrl={handleUpdateGasUrl}
             onSearchFocusChange={setIsLocationSearching}
           />
         )}

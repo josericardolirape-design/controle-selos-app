@@ -9,10 +9,13 @@ import {
   FileSpreadsheet,
   GitCompareArrows,
   History,
+  Link2,
   MapPin,
   PlusCircle,
+  RefreshCw,
   Search,
   Tag,
+  User,
   UserCheck,
   X,
 } from "lucide-react";
@@ -20,16 +23,19 @@ import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import {
   GasApiError,
   getStoredResponsavelLog,
+  isValidGasUrl,
   normalizeArea,
   normalizeSeal,
   normalizeText,
   searchServicosSelos,
   setStoredResponsavelLog,
+  testGasConnection,
   updateServicoSeloRow,
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 
 interface ServicosSelosViewProps {
+  gasUrl: string;
   areas: AreaItem[];
   poligonaisPorArea: Record<string, string[]>;
   selosEmAndamento: SeloItem[];
@@ -38,6 +44,7 @@ interface ServicosSelosViewProps {
   supportsServicosSelos: boolean | null;
   servicosSelosParserVersion?: number | null;
   onMarkSupportsServicosSelos: (supported: boolean, parserVersion?: number | null) => void;
+  onUpdateGasUrl: (nextUrl: string) => Promise<void>;
   onSearchFocusChange?: (focused: boolean) => void;
 }
 
@@ -57,6 +64,7 @@ function parseDecimalInput(raw: string): number | null {
 }
 
 export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
+  gasUrl,
   areas,
   poligonaisPorArea,
   selosEmAndamento,
@@ -65,6 +73,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   supportsServicosSelos,
   servicosSelosParserVersion,
   onMarkSupportsServicosSelos,
+  onUpdateGasUrl,
   onSearchFocusChange,
 }) => {
   const [responsavel, setResponsavel] = useState<string>(() => getStoredResponsavelLog());
@@ -73,6 +82,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [poligonal, setPoligonal] = useState("");
   const [selo, setSelo] = useState("");
   const [apenasCruzados, setApenasCruzados] = useState(false);
+  const [resultFilter, setResultFilter] = useState("");
 
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -86,15 +96,24 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     supressaoCol: string;
     dataCol: string;
     logCol: string;
+    proprietarioCol?: string;
   } | null>(null);
 
   const scriptOutdated =
     supportsServicosSelos === false ||
-    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 2);
+    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 3);
   const [needsScriptUpdate, setNeedsScriptUpdate] = useState(scriptOutdated);
   const [showScriptHelper, setShowScriptHelper] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
+
+  // Teste e troca rápida da URL /exec do Apps Script
+  const [customGasUrl, setCustomGasUrl] = useState(gasUrl);
+  const [testingUrl, setTestingUrl] = useState(false);
+  const [urlStatusMsg, setUrlStatusMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   // Bottom-sheet modal for editing Adição / Supressão
   const [activeItem, setActiveItem] = useState<ServicoSeloItem | null>(null);
@@ -118,6 +137,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   useEffect(() => {
     setNeedsScriptUpdate(scriptOutdated);
   }, [scriptOutdated]);
+
+  useEffect(() => {
+    setCustomGasUrl(gasUrl);
+  }, [gasUrl]);
 
   useEffect(() => {
     onSearchFocusChange?.(showLocSuggestions);
@@ -207,24 +230,30 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   // Quick seal suggestions from "Selos" sheet matching current location (+ optional poligonal)
   const quickSelos = useMemo(() => {
     const areaKey = normalizeArea(localizacaoQuery);
-    const polyKey = normalizeText(poligonal);
+    const polyKey = normalizeText(String(poligonal ?? ""));
     if (!areaKey) return [];
     const matched = selosBase.filter((item) => {
       if (normalizeArea(item.localizacao) !== areaKey) return false;
-      if (polyKey && normalizeText(item.poligonal) !== polyKey) return false;
+      if (polyKey && normalizeText(String(item.poligonal ?? "")) !== polyKey) return false;
       return true;
     });
     const seen = new Set<string>();
     const list: SeloItem[] = [];
     for (const item of matched) {
-      const k = `${normalizeText(item.poligonal)}::${normalizeSeal(item.numero_selo)}`;
+      const numSelo = String(item.numero_selo ?? "").trim();
+      const polyStr = String(item.poligonal ?? "").trim();
+      const k = `${normalizeText(polyStr)}::${normalizeSeal(numSelo)}`;
       if (seen.has(k)) continue;
       seen.add(k);
-      list.push(item);
+      list.push({
+        ...item,
+        numero_selo: numSelo,
+        poligonal: polyStr,
+      });
     }
     return list
       .sort((a, b) =>
-        a.numero_selo.localeCompare(b.numero_selo, "pt-BR", {
+        String(a.numero_selo ?? "").localeCompare(String(b.numero_selo ?? ""), "pt-BR", {
           numeric: true,
           sensitivity: "base",
         }),
@@ -232,20 +261,39 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       .slice(0, 24);
   }, [localizacaoQuery, poligonal, selosBase]);
 
+  const filteredResults = useMemo(() => {
+    const q = normalizeArea(resultFilter);
+    if (!q) return results;
+    return results.filter((item) => {
+      const hay = normalizeArea(
+        [
+          item.proprietario || "",
+          item.poligonalTratada || "",
+          item.localizacaoTratada || "",
+          item.seloConcatenado || "",
+          item.colM.valorFormatado,
+          item.colO.valorFormatado,
+        ].join(" "),
+      );
+      return hay.includes(q);
+    });
+  }, [results, resultFilter]);
+
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setSearchError(null);
     setSuccessNotice(null);
     setShowLocSuggestions(false);
+    setResultFilter("");
 
     if (!isConnected) {
       setSearchError("Conecte uma planilha do Google para pesquisar na aba 'serviços selos'.");
       return;
     }
 
-    const locTrim = localizacaoQuery.trim();
-    const polyTrim = poligonal.trim();
-    const seloTrim = selo.trim();
+    const locTrim = String(localizacaoQuery ?? "").trim();
+    const polyTrim = String(poligonal ?? "").trim();
+    const seloTrim = String(selo ?? "").trim();
 
     if (!locTrim && !seloTrim && !polyTrim) {
       setSearchError("Informe a localização, a poligonal ou o número do selo para pesquisar.");
@@ -254,12 +302,15 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     setSearching(true);
     try {
-      const res = await searchServicosSelos({
-        localizacao: locTrim,
-        poligonal: polyTrim,
-        selo: seloTrim,
-        apenasCruzados,
-      });
+      const res = await searchServicosSelos(
+        {
+          localizacao: locTrim,
+          poligonal: polyTrim,
+          selo: seloTrim,
+          apenasCruzados,
+        },
+        gasUrl,
+      );
       setResults(res.itens);
       setTotalEncontrados(res.totalEncontrados ?? res.itens.length);
       setSelosCruzadosAba(res.selosEncontradosNaAbaSelos || []);
@@ -269,7 +320,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
       const parserVer = res.servicosSelosParserVersion ?? 1;
       onMarkSupportsServicosSelos(true, parserVer);
-      if (parserVer < 2) {
+      if (parserVer < 3) {
         setNeedsScriptUpdate(true);
         setShowScriptHelper(true);
       } else {
@@ -283,13 +334,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           setSearchError(
             "A aba 'serviços selos' ainda não existe na planilha. Crie a aba com esse nome e insira seus dados manualmente.",
           );
-          onMarkSupportsServicosSelos(true, servicosSelosParserVersion ?? 2);
+          onMarkSupportsServicosSelos(true, servicosSelosParserVersion ?? 3);
         } else {
           setNeedsScriptUpdate(true);
           setShowScriptHelper(true);
           onMarkSupportsServicosSelos(false, null);
           setSearchError(
-            "Sua planilha ainda está com o Apps Script anterior. Copie e implante o Apps Script v2.3 abaixo para habilitar o tratamento da Coluna G e o cruzamento com a aba Selos.",
+            "Sua planilha ainda está com uma versão anterior do Apps Script. Copie e implante o Apps Script v2.4 abaixo (via Gerenciar implantações > Editar > Nova versão).",
           );
         }
       } else {
@@ -329,6 +380,47 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
   };
 
+  const handleTestOrSwitchUrl = async (overrideTarget?: string) => {
+    const candidate = String(overrideTarget ?? customGasUrl).trim();
+    if (!isValidGasUrl(candidate)) {
+      setUrlStatusMsg({
+        ok: false,
+        text: "URL inválida. Cole o link completo https://script.google.com/macros/s/.../exec",
+      });
+      return;
+    }
+    setTestingUrl(true);
+    setUrlStatusMsg(null);
+    try {
+      const health = await testGasConnection(candidate);
+      const isNewUrl = candidate !== gasUrl;
+      if (isNewUrl) {
+        await onUpdateGasUrl(candidate);
+      }
+      const isV24 = health.version.startsWith("2.4");
+      setUrlStatusMsg({
+        ok: isV24,
+        text: isV24
+          ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva)" : ""}.`
+          : `Esta URL ainda está respondendo na versão "${health.version}". No Apps Script, clique em Implantar > Gerenciar implantações > Editar (lápis) > Versão: Nova versão > Implantar.`,
+      });
+      if (isV24) {
+        onMarkSupportsServicosSelos(true, 3);
+        setNeedsScriptUpdate(false);
+      }
+    } catch (err) {
+      setUrlStatusMsg({
+        ok: false,
+        text:
+          err instanceof Error
+            ? err.message
+            : "Não foi possível validar a versão nesta URL do Apps Script.",
+      });
+    } finally {
+      setTestingUrl(false);
+    }
+  };
+
   const handleSaveRowUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeItem) return;
@@ -360,19 +452,23 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     setSavingRow(true);
     try {
-      const updated = await updateServicoSeloRow(activeItem.rowNumber, {
-        modo: editMode,
-        ...(editMode === "somar"
-          ? {
-              adicaoDelta: addNum ?? 0,
-              supressaoDelta: supNum ?? 0,
-            }
-          : {
-              adicaoValor: addNum,
-              supressaoValor: supNum,
-            }),
-        responsavel: respTrim,
-      });
+      const updated = await updateServicoSeloRow(
+        activeItem.rowNumber,
+        {
+          modo: editMode,
+          ...(editMode === "somar"
+            ? {
+                adicaoDelta: addNum ?? 0,
+                supressaoDelta: supNum ?? 0,
+              }
+            : {
+                adicaoValor: addNum,
+                supressaoValor: supNum,
+              }),
+          responsavel: respTrim,
+        },
+        gasUrl,
+      );
 
       setResults((prev) =>
         prev.map((row) => (row.rowNumber === updated.rowNumber ? updated : row)),
@@ -440,22 +536,37 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.3) */}
+      {/* Banner de atualização do Apps Script (v2.4) */}
       {(needsScriptUpdate || showScriptHelper) && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <h3 className="text-sm font-bold text-amber-950">
-                  Atualize o Apps Script da planilha para v2.3
+                  Apps Script v2.4 (com Proprietário e correção de erro)
                 </h3>
                 <p className="text-xs text-amber-900 leading-relaxed">
-                  A versão <strong>v2.3</strong> separa automaticamente a{" "}
-                  <strong>Coluna G</strong> pelo hífen (<em>Poligonal - Localização</em>),
-                  concatena as colunas <strong>I e J</strong> para identificar o selo e cruza
-                  com os registros da aba <strong>Selos</strong>.
+                  A versão <strong>v2.4</strong> corrige erros de leitura em linhas mescladas ou
+                  células numéricas, lê o <strong>Proprietário</strong> da aba{" "}
+                  <strong>serviços selos</strong>, separa a <strong>Coluna G</strong> pelo hífen
+                  (<em>Poligonal - Localização</em>) e concatena <strong>I + J</strong> para cruzar
+                  com a aba <strong>Selos</strong>.
                 </p>
+                <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5">
+                  <li>
+                    Copie o código abaixo, abra <strong>Extensões &gt; Apps Script</strong> na
+                    planilha, substitua tudo e salve.
+                  </li>
+                  <li>
+                    Para manter a mesma URL: <strong>Implantar &gt; Gerenciar implantações &gt;
+                    Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>.
+                  </li>
+                  <li>
+                    Se você clicou em <em>Nova implantação</em>, cole a nova URL{" "}
+                    <code className="font-mono-tabular">/exec</code> abaixo.
+                  </li>
+                </ol>
               </div>
             </div>
             {!needsScriptUpdate && (
@@ -477,8 +588,57 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
             >
               {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedCode ? "Código v2.3 copiado!" : "Copiar Apps Script v2.3"}</span>
+              <span>{copiedCode ? "Código v2.4 copiado!" : "Copiar Apps Script v2.4"}</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => void handleTestOrSwitchUrl(gasUrl)}
+              disabled={testingUrl}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/70 disabled:opacity-60 text-amber-950 text-xs font-semibold flex items-center gap-2 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${testingUrl ? "animate-spin" : ""}`} />
+              <span>{testingUrl ? "Verificando..." : "Verificar versão atual"}</span>
+            </button>
+          </div>
+
+          <div className="pt-2 border-t border-amber-200/80 space-y-2">
+            <label
+              htmlFor="ss-gas-url"
+              className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-950"
+            >
+              <Link2 className="w-3.5 h-3.5 text-amber-800" />
+              <span>URL /exec conectada (cole aqui se criou uma Nova implantação)</span>
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                id="ss-gas-url"
+                type="url"
+                value={customGasUrl}
+                onChange={(e) => setCustomGasUrl(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-amber-300 bg-white text-xs font-mono-tabular text-slate-900 focus:border-[#176b4d] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void handleTestOrSwitchUrl()}
+                disabled={testingUrl}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+              >
+                {customGasUrl.trim() !== gasUrl ? "Testar e conectar URL" : "Testar URL"}
+              </button>
+            </div>
+            {urlStatusMsg && (
+              <p
+                className={`text-xs font-medium rounded-lg px-3 py-2 border ${
+                  urlStatusMsg.ok
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                    : "bg-red-50 border-red-200 text-red-900"
+                }`}
+              >
+                {urlStatusMsg.text}
+              </p>
+            )}
           </div>
         </section>
       )}
@@ -494,7 +654,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
               Cruza a aba <strong className="text-slate-700">Selos</strong> (Localização,
               Poligonal e Selo) com a aba{" "}
-              <strong className="text-slate-700">serviços selos</strong>: trata a{" "}
+              <strong className="text-slate-700">serviços selos</strong>: exibe o{" "}
+              <strong className="text-slate-700">Proprietário</strong>, trata a{" "}
               <strong className="text-slate-700">Coluna G</strong> (<em>Poligonal - Localização</em>),
               concatena <strong className="text-slate-700">I + J</strong> e retorna{" "}
               <strong className="text-slate-700">M, O, P e Q</strong>.
@@ -637,18 +798,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               {quickSelos.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 mt-2">
                   {quickSelos.map((s) => {
+                    const polyStr = String(s.poligonal ?? "").trim();
+                    const seloStr = String(s.numero_selo ?? "").trim();
+                    const currentPolyStr = String(poligonal ?? "").trim();
                     const active =
-                      normalizeSeal(selo) === normalizeSeal(s.numero_selo) &&
-                      (!poligonal ||
-                        normalizeText(poligonal) === normalizeText(s.poligonal));
+                      normalizeSeal(selo) === normalizeSeal(seloStr) &&
+                      (!currentPolyStr || normalizeText(currentPolyStr) === normalizeText(polyStr));
                     return (
                       <button
                         key={s.id}
                         type="button"
                         onClick={() => {
-                          setSelo(active ? "" : s.numero_selo);
-                          if (!poligonal.trim() && s.poligonal) {
-                            setPoligonal(s.poligonal);
+                          setSelo(active ? "" : seloStr);
+                          if (!currentPolyStr && polyStr) {
+                            setPoligonal(polyStr);
                           }
                         }}
                         className={`min-h-[34px] px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors flex items-center gap-1 ${
@@ -658,8 +821,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         }`}
                       >
                         <span>
-                          {s.numero_selo}
-                          {!poligonal.trim() && s.poligonal ? ` · ${s.poligonal}` : ""}
+                          {seloStr}
+                          {!currentPolyStr && polyStr ? ` · ${polyStr}` : ""}
                         </span>
                         <span
                           className={`text-[10px] ${
@@ -758,14 +921,17 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             <h2 className="text-sm font-bold text-slate-800">
               {results.length === 0
                 ? `Nenhum item encontrado em "${sheetNameFound}"`
-                : totalEncontrados > results.length
-                  ? `Exibindo ${results.length} de ${totalEncontrados} itens`
-                  : `${results.length} ${
-                      results.length === 1 ? "item encontrado" : "itens encontrados"
-                    }`}
+                : resultFilter.trim()
+                  ? `${filteredResults.length} de ${results.length} itens filtrados`
+                  : totalEncontrados > results.length
+                    ? `Exibindo ${results.length} de ${totalEncontrados} itens`
+                    : `${results.length} ${
+                        results.length === 1 ? "item encontrado" : "itens encontrados"
+                      }`}
             </h2>
             {detectedCols && (
               <span className="text-[11px] text-slate-500 font-mono-tabular">
+                {detectedCols.proprietarioCol ? `Prop. ${detectedCols.proprietarioCol} · ` : ""}
                 Escrita: Adição {detectedCols.adicaoCol} · Supressão{" "}
                 {detectedCols.supressaoCol} · Data {detectedCols.dataCol} · Log{" "}
                 {detectedCols.logCol}
@@ -773,21 +939,52 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             )}
           </div>
 
-          {results.length === 0 ? (
+          {results.length > 1 && (
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={resultFilter}
+                onChange={(e) => setResultFilter(e.target.value)}
+                placeholder="Filtrar resultados por proprietário, selo ou descrição..."
+                className="w-full min-h-[44px] pl-10 pr-9 py-2 rounded-xl border border-slate-200 bg-white focus:border-[#176b4d] focus:outline-none text-xs text-slate-900"
+              />
+              {resultFilter && (
+                <button
+                  type="button"
+                  onClick={() => setResultFilter("")}
+                  aria-label="Limpar filtro"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {filteredResults.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-1.5">
               <p className="text-sm font-semibold text-slate-800">
-                Nenhuma linha combinou com o cruzamento
+                {results.length > 0
+                  ? "Nenhum item corresponde ao filtro digitado"
+                  : "Nenhuma linha combinou com o cruzamento"}
               </p>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Confira se a <strong>Coluna G</strong> da aba{" "}
-                <strong>&quot;{sheetNameFound}&quot;</strong> está no formato{" "}
-                <em>Poligonal - Localização</em> e se a concatenação das colunas{" "}
-                <strong>I e J</strong> corresponde ao selo pesquisado.
+                {results.length > 0
+                  ? "Limpe o campo de filtro acima para voltar a ver todos os itens encontrados."
+                  : (
+                    <>
+                      Confira se a <strong>Coluna G</strong> da aba{" "}
+                      <strong>&quot;{sheetNameFound}&quot;</strong> está no formato{" "}
+                      <em>Poligonal - Localização</em> e se a concatenação das colunas{" "}
+                      <strong>I e J</strong> corresponde ao selo pesquisado.
+                    </>
+                    )}
               </p>
             </div>
           ) : (
             <div className="space-y-3">
-              {results.map((item) => {
+              {filteredResults.map((item) => {
                 const campos = [item.colM, item.colO, item.colP, item.colQ];
                 const seloDisplay =
                   item.seloConcatenado || item.chaveConcatenada || "—";
@@ -796,8 +993,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     key={item.rowNumber}
                     className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5"
                   >
-                    {/* Cabeçalho da linha, status do cruzamento e dados tratados (Col G + I+J) */}
-                    <div className="space-y-2 border-b border-slate-100 pb-3">
+                    {/* Cabeçalho da linha, proprietário, status do cruzamento e dados tratados */}
+                    <div className="space-y-2.5 border-b border-slate-100 pb-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-[#176b4d] font-mono-tabular">
                           Linha {item.rowNumber}
@@ -815,6 +1012,26 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         ) : (
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
                             Não cadastrado na aba Selos
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Proprietário da aba serviços selos */}
+                      <div className="flex items-center justify-between gap-2 rounded-xl bg-[#176b4d]/5 border border-[#176b4d]/15 px-3 py-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <User className="w-4 h-4 text-[#176b4d] shrink-0" />
+                          <div className="min-w-0">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 block">
+                              Proprietário
+                            </span>
+                            <span className="text-xs sm:text-sm font-bold text-slate-900 break-words">
+                              {item.proprietario || "Não informado na linha"}
+                            </span>
+                          </div>
+                        </div>
+                        {item.proprietarioColuna && (
+                          <span className="text-[10px] font-bold text-[#176b4d] bg-white border border-[#176b4d]/20 rounded px-1.5 py-0.5 font-mono-tabular shrink-0">
+                            Col {item.proprietarioColuna}
                           </span>
                         )}
                       </div>
@@ -957,6 +1174,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     .filter(Boolean)
                     .join(" · ")}
                 </p>
+                {activeItem.proprietario && (
+                  <p className="text-xs font-semibold text-slate-800 mt-1 flex items-center gap-1.5">
+                    <User className="w-3.5 h-3.5 text-[#176b4d] shrink-0" />
+                    <span>Proprietário: {activeItem.proprietario}</span>
+                  </p>
+                )}
               </div>
               <button
                 type="button"

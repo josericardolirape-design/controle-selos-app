@@ -133,21 +133,72 @@ const DEFAULT_CACHE: LocalCacheState = {
   supportsBatch: null,
 };
 
+function toCleanString(value: unknown, fallback = ""): string {
+  if (value === null || value === undefined) return fallback;
+  return String(value).trim();
+}
+
+function normalizeSeloItem(raw: Partial<SeloItem> | null | undefined): SeloItem {
+  const item = raw && typeof raw === "object" ? raw : {};
+  return {
+    id: toCleanString(item.id),
+    numero_selo: toCleanString(item.numero_selo),
+    localizacao: toCleanString(item.localizacao),
+    poligonal: toCleanString(item.poligonal),
+    data_inicio: toCleanString(item.data_inicio),
+    data_fim: item.data_fim ? toCleanString(item.data_fim) : null,
+    status: item.status === "finalizado" ? "finalizado" : "em_andamento",
+    pendencia: toCleanString(item.pendencia),
+    ...(item._pending ? { _pending: true } : {}),
+  };
+}
+
+function normalizeAreaItem(raw: Partial<AreaItem> | null | undefined): AreaItem {
+  const item = raw && typeof raw === "object" ? raw : {};
+  return {
+    id: toCleanString(item.id),
+    nome: toCleanString(item.nome),
+    construtora: toCleanString(item.construtora, "Sem construtora") || "Sem construtora",
+  };
+}
+
+function normalizeParRecente(raw: Partial<ParRecente> | null | undefined): ParRecente {
+  const item = raw && typeof raw === "object" ? raw : {};
+  return {
+    localizacao: toCleanString(item.localizacao),
+    poligonal: toCleanString(item.poligonal),
+  };
+}
+
+function normalizePoligonaisMap(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== "object") return {};
+  const result: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (Array.isArray(v)) {
+      result[k] = v.map((p) => toCleanString(p)).filter(Boolean);
+    }
+  }
+  return result;
+}
+
 export function loadCache(): LocalCacheState {
   try {
     const raw = localStorage.getItem(STORAGE_CACHE_KEY);
     if (!raw) return { ...DEFAULT_CACHE };
     const parsed = JSON.parse(raw) as Partial<LocalCacheState>;
     return {
-      areas: Array.isArray(parsed.areas) ? parsed.areas : [],
-      construtoras: Array.isArray(parsed.construtoras) ? parsed.construtoras : [],
-      poligonaisPorArea:
-        parsed.poligonaisPorArea && typeof parsed.poligonaisPorArea === "object"
-          ? parsed.poligonaisPorArea
-          : {},
-      pares: Array.isArray(parsed.pares) ? parsed.pares : [],
-      selosEmAndamento: Array.isArray(parsed.selosEmAndamento) ? parsed.selosEmAndamento : [],
-      selosTodos: Array.isArray(parsed.selosTodos) ? parsed.selosTodos : [],
+      areas: Array.isArray(parsed.areas) ? parsed.areas.map(normalizeAreaItem) : [],
+      construtoras: Array.isArray(parsed.construtoras)
+        ? parsed.construtoras.map((c) => toCleanString(c)).filter(Boolean)
+        : [],
+      poligonaisPorArea: normalizePoligonaisMap(parsed.poligonaisPorArea),
+      pares: Array.isArray(parsed.pares) ? parsed.pares.map(normalizeParRecente) : [],
+      selosEmAndamento: Array.isArray(parsed.selosEmAndamento)
+        ? parsed.selosEmAndamento.map(normalizeSeloItem)
+        : [],
+      selosTodos: Array.isArray(parsed.selosTodos)
+        ? parsed.selosTodos.map(normalizeSeloItem)
+        : [],
       supportsServicosSelos:
         typeof parsed.supportsServicosSelos === "boolean"
           ? parsed.supportsServicosSelos
@@ -338,13 +389,22 @@ export async function fetchBootstrapOrLegacy(
       servicosSelosParserVersion?: number;
     }>("/api/bootstrap", {}, gasUrl);
 
+    const normalizedAndamento = Array.isArray(boot.selosEmAndamento)
+      ? boot.selosEmAndamento.map(normalizeSeloItem)
+      : [];
+    const normalizedTodos = Array.isArray(boot.selosTodos)
+      ? boot.selosTodos.map(normalizeSeloItem)
+      : normalizedAndamento;
+
     return {
-      areas: boot.areas,
-      construtoras: boot.construtoras,
-      poligonaisPorArea: boot.poligonaisPorArea,
-      pares: boot.pares,
-      selosEmAndamento: boot.selosEmAndamento,
-      selosTodos: Array.isArray(boot.selosTodos) ? boot.selosTodos : boot.selosEmAndamento,
+      areas: Array.isArray(boot.areas) ? boot.areas.map(normalizeAreaItem) : [],
+      construtoras: Array.isArray(boot.construtoras)
+        ? boot.construtoras.map((c) => toCleanString(c)).filter(Boolean)
+        : [],
+      poligonaisPorArea: normalizePoligonaisMap(boot.poligonaisPorArea),
+      pares: Array.isArray(boot.pares) ? boot.pares.map(normalizeParRecente) : [],
+      selosEmAndamento: normalizedAndamento,
+      selosTodos: normalizedTodos,
       supportsServicosSelos: Boolean(boot.supportsServicosSelos),
       servicosSelosParserVersion:
         typeof boot.servicosSelosParserVersion === "number"
@@ -363,9 +423,11 @@ export async function fetchBootstrapOrLegacy(
       ]);
       return {
         ...currentCache,
-        areas: areasRes.areas,
-        construtoras: construtorasRes.construtoras,
-        pares: paresRes.pares,
+        areas: Array.isArray(areasRes.areas) ? areasRes.areas.map(normalizeAreaItem) : [],
+        construtoras: Array.isArray(construtorasRes.construtoras)
+          ? construtorasRes.construtoras.map((c) => toCleanString(c)).filter(Boolean)
+          : [],
+        pares: Array.isArray(paresRes.pares) ? paresRes.pares.map(normalizeParRecente) : [],
         supportsServicosSelos: false,
         servicosSelosParserVersion: null,
         lastSyncedAt: new Date().toISOString(),
@@ -377,12 +439,14 @@ export async function fetchBootstrapOrLegacy(
 }
 
 export async function fetchPoligonais(localizacao: string, gasUrl?: string): Promise<string[]> {
-  const res = await gasGet<{ ok: true; poligonais: string[] }>(
+  const res = await gasGet<{ ok: true; poligonais: unknown[] }>(
     "/api/poligonais",
     { localizacao },
     gasUrl,
   );
-  return res.poligonais;
+  return Array.isArray(res.poligonais)
+    ? res.poligonais.map((p) => toCleanString(p)).filter(Boolean)
+    : [];
 }
 
 export async function fetchSelos(
@@ -394,7 +458,7 @@ export async function fetchSelos(
   const params: Record<string, string> = { localizacao, poligonal };
   if (selo) params.selo = selo;
   const res = await gasGet<{ ok: true; selos: SeloItem[] }>("/api/selos", params, gasUrl);
-  return res.selos;
+  return Array.isArray(res.selos) ? res.selos.map(normalizeSeloItem) : [];
 }
 
 export async function fetchResumo(
@@ -417,7 +481,7 @@ export async function searchServicosSelos(
   },
   gasUrl?: string,
 ): Promise<ServicoSeloBuscaResponse> {
-  return gasGet<ServicoSeloBuscaResponse>(
+  const res = await gasGet<ServicoSeloBuscaResponse>(
     "/api/servicos-selos/buscar",
     {
       localizacao: params.localizacao.trim(),
@@ -427,6 +491,23 @@ export async function searchServicosSelos(
     },
     gasUrl,
   );
+  return {
+    ...res,
+    selosEncontradosNaAbaSelos: Array.isArray(res.selosEncontradosNaAbaSelos)
+      ? res.selosEncontradosNaAbaSelos.map(normalizeSeloItem)
+      : [],
+    itens: Array.isArray(res.itens)
+      ? res.itens.map((item) => ({
+          ...item,
+          poligonalTratada: toCleanString(item.poligonalTratada),
+          localizacaoTratada: toCleanString(item.localizacaoTratada),
+          seloConcatenado: toCleanString(item.seloConcatenado),
+          proprietario: toCleanString(item.proprietario),
+          proprietarioColuna: toCleanString(item.proprietarioColuna),
+          seloAbaSelos: item.seloAbaSelos ? normalizeSeloItem(item.seloAbaSelos) : null,
+        }))
+      : [],
+  };
 }
 
 export async function updateServicoSeloRow(
