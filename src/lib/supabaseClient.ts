@@ -1,7 +1,22 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
-const rawSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || "";
-const supabaseUrl = rawSupabaseUrl.replace(/\/rest\/v1\/?$/i, "").replace(/\/+$/, "");
+function sanitizeSupabaseUrl(raw: string): string {
+  let cleaned = raw.trim();
+  if (/^https:\/\/(www\.)?google\.com\/url\b/i.test(cleaned)) {
+    try {
+      const target = new URL(cleaned).searchParams.get("q") || new URL(cleaned).searchParams.get("url");
+      if (target) {
+        cleaned = target.trim();
+      }
+    } catch {
+      // keep raw if URL parsing fails
+    }
+  }
+  return cleaned.replace(/\/rest\/v1\/?$/i, "").replace(/\/+$/, "");
+}
+
+const rawSupabaseUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined) || "";
+const supabaseUrl = sanitizeSupabaseUrl(rawSupabaseUrl);
 const supabaseAnonKey =
   (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || "";
 
