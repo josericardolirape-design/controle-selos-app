@@ -261,6 +261,21 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       .slice(0, 24);
   }, [localizacaoQuery, poligonal, selosBase]);
 
+  const proprietariosResumo = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const item of results) {
+      const name = String(item.proprietario || "").trim();
+      if (!name) continue;
+      const key = normalizeArea(name);
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(name);
+      }
+    }
+    return list;
+  }, [results]);
+
   const filteredResults = useMemo(() => {
     const q = normalizeArea(resultFilter);
     if (!q) return results;
@@ -917,6 +932,31 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </div>
           )}
 
+          {results.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-[#176b4d]/10 text-[#176b4d] flex items-center justify-center shrink-0">
+                  <User className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 block">
+                    {proprietariosResumo.length > 1 ? "Proprietários" : "Proprietário"}
+                  </span>
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900 break-words">
+                    {proprietariosResumo.length > 0
+                      ? proprietariosResumo.join(" · ")
+                      : "Não informado na aba serviços selos"}
+                  </h2>
+                </div>
+              </div>
+              {detectedCols?.proprietarioCol && (
+                <span className="text-[10px] font-bold text-[#176b4d] bg-[#176b4d]/5 border border-[#176b4d]/20 rounded px-2 py-0.5 font-mono-tabular shrink-0">
+                  Col {detectedCols.proprietarioCol}
+                </span>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2 px-1">
             <h2 className="text-sm font-bold text-slate-800">
               {results.length === 0
@@ -931,7 +971,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </h2>
             {detectedCols && (
               <span className="text-[11px] text-slate-500 font-mono-tabular">
-                {detectedCols.proprietarioCol ? `Prop. ${detectedCols.proprietarioCol} · ` : ""}
                 Escrita: Adição {detectedCols.adicaoCol} · Supressão{" "}
                 {detectedCols.supressaoCol} · Data {detectedCols.dataCol} · Log{" "}
                 {detectedCols.logCol}
@@ -993,8 +1032,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     key={item.rowNumber}
                     className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5"
                   >
-                    {/* Cabeçalho da linha, proprietário, status do cruzamento e dados tratados */}
-                    <div className="space-y-2.5 border-b border-slate-100 pb-3">
+                    {/* Cabeçalho da linha, status do cruzamento e dados tratados */}
+                    <div className="space-y-2 border-b border-slate-100 pb-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-[#176b4d] font-mono-tabular">
                           Linha {item.rowNumber}
@@ -1012,26 +1051,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         ) : (
                           <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
                             Não cadastrado na aba Selos
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Proprietário da aba serviços selos */}
-                      <div className="flex items-center justify-between gap-2 rounded-xl bg-[#176b4d]/5 border border-[#176b4d]/15 px-3 py-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <User className="w-4 h-4 text-[#176b4d] shrink-0" />
-                          <div className="min-w-0">
-                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 block">
-                              Proprietário
-                            </span>
-                            <span className="text-xs sm:text-sm font-bold text-slate-900 break-words">
-                              {item.proprietario || "Não informado na linha"}
-                            </span>
-                          </div>
-                        </div>
-                        {item.proprietarioColuna && (
-                          <span className="text-[10px] font-bold text-[#176b4d] bg-white border border-[#176b4d]/20 rounded px-1.5 py-0.5 font-mono-tabular shrink-0">
-                            Col {item.proprietarioColuna}
                           </span>
                         )}
                       </div>
@@ -1174,12 +1193,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     .filter(Boolean)
                     .join(" · ")}
                 </p>
-                {activeItem.proprietario && (
-                  <p className="text-xs font-semibold text-slate-800 mt-1 flex items-center gap-1.5">
-                    <User className="w-3.5 h-3.5 text-[#176b4d] shrink-0" />
-                    <span>Proprietário: {activeItem.proprietario}</span>
-                  </p>
-                )}
               </div>
               <button
                 type="button"
