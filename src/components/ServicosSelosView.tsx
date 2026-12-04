@@ -81,7 +81,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [showLocSuggestions, setShowLocSuggestions] = useState(false);
   const [poligonal, setPoligonal] = useState("");
   const [selo, setSelo] = useState("");
-  const [apenasCruzados, setApenasCruzados] = useState(false);
   const [resultFilter, setResultFilter] = useState("");
 
   const [searching, setSearching] = useState(false);
@@ -322,7 +321,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           localizacao: locTrim,
           poligonal: polyTrim,
           selo: seloTrim,
-          apenasCruzados,
+          apenasCruzados: true,
         },
         gasUrl,
       );
@@ -857,19 +856,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               )}
             </div>
           </div>
-
-          <label className="flex items-center gap-2.5 min-h-[40px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={apenasCruzados}
-              onChange={(e) => setApenasCruzados(e.target.checked)}
-              className="w-4 h-4 accent-[#176b4d] rounded"
-            />
-            <span className="text-xs font-medium text-slate-700">
-              Mostrar somente itens que cruzam exatamente com selos da aba{" "}
-              <strong>Selos</strong>
-            </span>
-          </label>
 
           <button
             type="submit"
