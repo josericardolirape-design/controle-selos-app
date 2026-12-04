@@ -1,0 +1,520 @@
+import Dexie, { type Table } from "dexie";
+import {
+  normalizeArea,
+  normalizeSeal,
+  normalizeText,
+} from "../services/checklistClient";
+import type {
+  AreaItem,
+  LocalCacheState,
+  ParRecente,
+  PoligonalItem,
+  ResumoConstrutora,
+  ResumoResponse,
+  SeloFinalizado,
+  SeloItem,
+  ServicoSeloBuscaResponse,
+  ServicoSeloItem,
+  SyncOutboxItem,
+  VistoriaItem,
+} from "../types/checklist";
+
+export interface AreaRecord extends AreaItem {
+  nome_normalizado: string;
+  version: number;
+  updated_at: string;
+}
+
+export interface PoligonalRecord extends PoligonalItem {
+  localizacao_normalizada: string;
+  poligonal_normalizada: string;
+  version: number;
+  updated_at: string;
+}
+
+export interface SeloRecord extends SeloItem {
+  localizacao_normalizada: string;
+  poligonal_normalizada: string;
+  numero_selo_normalizado: string;
+  version: number;
+  updated_at: string;
+}
+
+export interface VistoriaRecord extends VistoriaItem {
+  localizacao_normalizada: string;
+  poligonal_normalizada: string;
+  version: number;
+  updated_at: string;
+}
+
+export interface ServicoSeloRecord extends ServicoSeloItem {
+  id: string;
+  localizacao_normalizada: string;
+  poligonal_normalizada: string;
+  selo_normalizado: string;
+  version: number;
+  updated_at: string;
+}
+
+export interface MetaRecord {
+  key: string;
+  value: unknown;
+}
+
+export class ChecklistDexieDB extends Dexie {
+  areas!: Table<AreaRecord, string>;
+  poligonais!: Table<PoligonalRecord, string>;
+  selos!: Table<SeloRecord, string>;
+  visitorias!: Table<VistoriaRecord, string>;
+  servicos_selos!: Table<ServicoSeloRecord, string>;
+  fila_operacoes!: Table<SyncOutboxItem, string>;
+  meta!: Table<MetaRecord, string>;
+
+  constructor(dbName = "checklist_obras_offline_v1") {
+    super(dbName);
+    this.version(1).stores({
+      areas: "id, nome_normalizado, construtora, updated_at",
+      poligonais: "id, area_id, localizacao_normalizada, poligonal_normalizada",
+      selos:
+        "id, localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado, status, data_fim, deleted_at",
+      visitorias: "id, localizacao_normalizada, poligonal_normalizada, data_visitoria, deleted_at",
+      servicos_selos:
+        "id, legacy_row_number, localizacao_normalizada, poligonal_normalizada, selo_normalizado",
+      fila_operacoes: "client_op_id, status, entity_id, created_at, next_retry_at",
+      meta: "key",
+    });
+  }
+}
+
+export function createChecklistDb(dbName?: string): ChecklistDexieDB {
+  return new ChecklistDexieDB(dbName);
+}
+
+export const db = createChecklistDb();
+
+export function generateUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export function toAreaRecord(item: AreaItem): AreaRecord {
+  return {
+    id: item.id,
+    nome: item.nome,
+    construtora: item.construtora || "Sem construtora",
+    nome_normalizado: normalizeArea(item.nome),
+    legacy_id: item.legacy_id ?? null,
+    version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+  };
+}
+
+export function toPoligonalRecord(item: PoligonalItem): PoligonalRecord {
+  return {
+    id: item.id,
+    area_id: item.area_id,
+    localizacao: item.localizacao,
+    poligonal: item.poligonal,
+    localizacao_normalizada: normalizeArea(item.localizacao),
+    poligonal_normalizada: normalizeText(item.poligonal),
+    legacy_id: item.legacy_id ?? null,
+    version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+  };
+}
+
+export function toSeloRecord(item: SeloItem): SeloRecord {
+  return {
+    id: item.id,
+    area_id: item.area_id ?? null,
+    numero_selo: String(item.numero_selo || "").trim(),
+    localizacao: String(item.localizacao || "").trim(),
+    poligonal: String(item.poligonal || "").trim(),
+    data_inicio: item.data_inicio,
+    data_fim: item.data_fim ?? null,
+    status: item.status === "finalizado" ? "finalizado" : "em_andamento",
+    pendencia: String(item.pendencia || ""),
+    deleted_at: item.deleted_at ?? null,
+    legacy_id: item.legacy_id ?? null,
+    version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+    localizacao_normalizada: normalizeArea(item.localizacao),
+    poligonal_normalizada: normalizeText(item.poligonal),
+    numero_selo_normalizado: normalizeSeal(item.numero_selo),
+    ...(item._pending ? { _pending: true } : {}),
+    ...(item._conflict ? { _conflict: true } : {}),
+  };
+}
+
+export function toVistoriaRecord(item: VistoriaItem): VistoriaRecord {
+  return {
+    id: item.id,
+    area_id: item.area_id ?? null,
+    localizacao: String(item.localizacao || "").trim(),
+    poligonal: String(item.poligonal || "").trim(),
+    efetivo: Number(item.efetivo),
+    data_visitoria: item.data_visitoria,
+    deleted_at: item.deleted_at ?? null,
+    legacy_id: item.legacy_id ?? null,
+    version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+    localizacao_normalizada: normalizeArea(item.localizacao),
+    poligonal_normalizada: normalizeText(item.poligonal),
+    ...(item._pending ? { _pending: true } : {}),
+  };
+}
+
+export function toServicoSeloRecord(item: ServicoSeloItem): ServicoSeloRecord {
+  const id = item.id || `ss_row_${item.rowNumber}`;
+  const seloMerged = item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`;
+  return {
+    ...item,
+    id,
+    localizacao_normalizada: normalizeArea(item.localizacaoTratada || ""),
+    poligonal_normalizada: normalizeText(item.poligonalTratada || ""),
+    selo_normalizado: normalizeSeal(seloMerged),
+    version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+  };
+}
+
+export async function getMetaValue<T>(targetDb: ChecklistDexieDB, key: string): Promise<T | null> {
+  const row = await targetDb.meta.get(key);
+  return row ? (row.value as T) : null;
+}
+
+export async function setMetaValue(
+  targetDb: ChecklistDexieDB,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  await targetDb.meta.put({ key, value });
+}
+
+export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<LocalCacheState> {
+  const [areas, poligonais, selos, paresMeta, lastSyncedAt] = await Promise.all([
+    targetDb.areas.toArray(),
+    targetDb.poligonais.toArray(),
+    targetDb.selos.filter((s) => !s.deleted_at).toArray(),
+    getMetaValue<ParRecente[]>(targetDb, "pares_recentes"),
+    getMetaValue<string | null>(targetDb, "last_synced_at"),
+  ]);
+
+  const sortedAreas = [...areas].sort((a, b) =>
+    a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }),
+  );
+
+  const construtoras = Array.from(
+    new Set(sortedAreas.map((a) => a.construtora).filter(Boolean)),
+  ).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+
+  const poligonaisPorArea: Record<string, string[]> = {};
+  for (const poly of poligonais) {
+    const key = poly.localizacao_normalizada;
+    if (!poligonaisPorArea[key]) poligonaisPorArea[key] = [];
+    if (!poligonaisPorArea[key].some((p) => normalizeText(p) === poly.poligonal_normalizada)) {
+      poligonaisPorArea[key].push(poly.poligonal);
+    }
+  }
+  for (const key of Object.keys(poligonaisPorArea)) {
+    poligonaisPorArea[key].sort((a, b) =>
+      a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
+    );
+  }
+
+  const selosEmAndamento = selos.filter((s) => s.status === "em_andamento");
+
+  return {
+    areas: sortedAreas,
+    construtoras,
+    poligonaisPorArea,
+    pares: Array.isArray(paresMeta) ? paresMeta : [],
+    selosEmAndamento,
+    selosTodos: selos,
+    supportsServicosSelos: true,
+    servicosSelosParserVersion: 3,
+    lastSyncedAt: lastSyncedAt ?? null,
+    supportsBatch: true,
+  };
+}
+
+function daysBetweenIso(start: string, end: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !/^\d{4}-\d{2}-\d{2}$/.test(end)) return 0;
+  const startMs = new Date(`${start}T00:00:00Z`).getTime();
+  const endMs = new Date(`${end}T00:00:00Z`).getTime();
+  return Math.max(0, Math.round((endMs - startMs) / 86400000));
+}
+
+export async function computeOfflineResumo(
+  targetDb: ChecklistDexieDB,
+  params: { inicio: string; fim: string; construtora?: string },
+): Promise<ResumoResponse> {
+  const [areas, allSelos, allVisitorias] = await Promise.all([
+    targetDb.areas.toArray(),
+    targetDb.selos.filter((s) => !s.deleted_at).toArray(),
+    targetDb.visitorias.filter((v) => !v.deleted_at).toArray(),
+  ]);
+
+  const companyByAreaKey = new Map<string, string>();
+  for (const area of areas) {
+    companyByAreaKey.set(area.nome_normalizado, area.construtora || "Sem construtora");
+  }
+  const companyFor = (localizacao: string) =>
+    companyByAreaKey.get(normalizeArea(localizacao)) || "Sem construtora";
+
+  const start = params.inicio <= params.fim ? params.inicio : params.fim;
+  const end = params.inicio <= params.fim ? params.fim : params.inicio;
+
+  const finalizadosAll = allSelos
+    .filter(
+      (s) =>
+        s.status === "finalizado" &&
+        Boolean(s.data_fim) &&
+        (s.data_fim as string) >= start &&
+        (s.data_fim as string) <= end,
+    )
+    .sort(
+      (a, b) =>
+        String(b.data_fim).localeCompare(String(a.data_fim)) ||
+        a.numero_selo.localeCompare(b.numero_selo, "pt-BR", { numeric: true }),
+    );
+
+  const visitoriasInRange = allVisitorias.filter(
+    (v) => v.data_visitoria >= start && v.data_visitoria <= end,
+  );
+
+  const somaEfetivo = visitoriasInRange.reduce((sum, v) => sum + (Number(v.efetivo) || 0), 0);
+  const localizacoesSet = new Set(
+    finalizadosAll.map((s) => normalizeArea(s.localizacao)).filter(Boolean),
+  );
+
+  // Resumo por construtora (sempre considera o período total)
+  const compGroups = new Map<
+    string,
+    {
+      construtora: string;
+      seals: number;
+      visitorias: number;
+      somaEfetivo: number;
+      localizacoes: Set<string>;
+    }
+  >();
+  const ensureCompGroup = (comp: string) => {
+    let g = compGroups.get(comp);
+    if (!g) {
+      g = {
+        construtora: comp,
+        seals: 0,
+        visitorias: 0,
+        somaEfetivo: 0,
+        localizacoes: new Set<string>(),
+      };
+      compGroups.set(comp, g);
+    }
+    return g;
+  };
+
+  for (const s of finalizadosAll) {
+    const g = ensureCompGroup(companyFor(s.localizacao));
+    g.seals += 1;
+    g.localizacoes.add(normalizeArea(s.localizacao));
+  }
+  for (const v of visitoriasInRange) {
+    const g = ensureCompGroup(companyFor(v.localizacao));
+    g.visitorias += 1;
+    g.somaEfetivo += Number(v.efetivo) || 0;
+    g.localizacoes.add(normalizeArea(v.localizacao));
+  }
+
+  const resumoConstrutoras: ResumoConstrutora[] = Array.from(compGroups.values())
+    .sort((a, b) => a.construtora.localeCompare(b.construtora, "pt-BR", { sensitivity: "base" }))
+    .map((g) => ({
+      construtora: g.construtora,
+      finalizados: g.seals,
+      visitorias: g.visitorias,
+      media_efetivo: g.visitorias ? g.somaEfetivo / g.visitorias : null,
+      soma_efetivo: g.somaEfetivo,
+      produtividade: g.somaEfetivo ? g.seals / g.somaEfetivo : null,
+      total_localizacoes: g.localizacoes.size,
+    }));
+
+  const targetComp = params.construtora ? normalizeText(params.construtora) : "";
+  const finalizadosDetalhados: SeloFinalizado[] = finalizadosAll
+    .filter((s) => !targetComp || normalizeText(companyFor(s.localizacao)) === targetComp)
+    .map((s) => ({
+      numero_selo: s.numero_selo,
+      construtora: companyFor(s.localizacao),
+      localizacao: s.localizacao,
+      poligonal: s.poligonal,
+      data_inicio: s.data_inicio,
+      data_fim: s.data_fim as string,
+      duracao_dias: daysBetweenIso(s.data_inicio, s.data_fim as string),
+    }));
+
+  return {
+    ok: true,
+    resumo: {
+      inicio: start,
+      fim: end,
+      finalizados: finalizadosAll.length,
+      visitorias: visitoriasInRange.length,
+      media_efetivo: visitoriasInRange.length ? somaEfetivo / visitoriasInRange.length : null,
+      soma_efetivo: somaEfetivo,
+      produtividade: somaEfetivo ? finalizadosAll.length / somaEfetivo : null,
+      total_localizacoes: localizacoesSet.size,
+    },
+    resumo_construtoras: resumoConstrutoras,
+    finalizados: finalizadosDetalhados,
+  };
+}
+
+export async function queryOfflineServicosSelos(
+  targetDb: ChecklistDexieDB,
+  params: {
+    localizacao: string;
+    poligonal: string;
+    selo: string;
+    apenasCruzados?: boolean;
+  },
+): Promise<ServicoSeloBuscaResponse> {
+  const locKey = normalizeArea(params.localizacao);
+  const polyKey = normalizeText(params.poligonal);
+  const sealKey = normalizeSeal(params.selo);
+  const apenasCruzados = params.apenasCruzados !== false;
+
+  const [allSelos, allServicos] = await Promise.all([
+    targetDb.selos.filter((s) => !s.deleted_at).toArray(),
+    targetDb.servicos_selos.toArray(),
+  ]);
+
+  const selosMap = new Map<string, SeloRecord>();
+  const matchedSelosAba: SeloItem[] = [];
+  for (const s of allSelos) {
+    const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
+    selosMap.set(key, s);
+    const matchLoc = !locKey || s.localizacao_normalizada.includes(locKey);
+    const matchPoly = !polyKey || s.poligonal_normalizada === polyKey;
+    const matchSeal = !sealKey || s.numero_selo_normalizado === sealKey;
+    if (matchLoc && matchPoly && matchSeal) {
+      matchedSelosAba.push(s);
+    }
+  }
+
+  const matchedItems: ServicoSeloItem[] = [];
+  for (const row of allServicos) {
+    const rLoc = row.localizacao_normalizada;
+    const rPoly = row.poligonal_normalizada;
+    const rSeal = row.selo_normalizado;
+
+    if (locKey && !rLoc.includes(locKey) && !normalizeArea(row.colunaG || "").includes(locKey)) {
+      continue;
+    }
+    if (polyKey && rPoly !== polyKey) continue;
+    if (sealKey && rSeal !== sealKey) continue;
+
+    const crossKey = `${rLoc}::${rPoly}::${rSeal}`;
+    const matchedSelo = selosMap.get(crossKey) || null;
+    const cruzadoComSelos = Boolean(matchedSelo);
+    if (apenasCruzados && !cruzadoComSelos) continue;
+
+    matchedItems.push({
+      ...row,
+      cruzadoComSelos,
+      seloAbaSelos: matchedSelo,
+    });
+  }
+
+  matchedItems.sort((a, b) => a.rowNumber - b.rowNumber);
+
+  return {
+    ok: true,
+    aba: "serviços selos",
+    itens: matchedItems.slice(0, 150),
+    totalEncontrados: matchedItems.length,
+    selosEncontradosNaAbaSelos: matchedSelosAba,
+    servicosSelosParserVersion: 3,
+    versaoScript: "supabase-offline-v1",
+    colunasDetectadas: {
+      adicaoCol: "R",
+      supressaoCol: "S",
+      dataCol: "T",
+      logCol: "U",
+      proprietarioCol: matchedItems.find((i) => i.proprietarioColuna)?.proprietarioColuna || "H",
+    },
+  };
+}
+
+export async function migrateLegacyLocalStorageIfNeeded(
+  targetDb: ChecklistDexieDB,
+): Promise<boolean> {
+  if (typeof window === "undefined" || typeof localStorage === "undefined") return false;
+  const alreadyMigrated = await getMetaValue<boolean>(targetDb, "legacy_ls_migrated");
+  if (alreadyMigrated) return false;
+
+  const existingAreaCount = await targetDb.areas.count();
+  if (existingAreaCount > 0) {
+    await setMetaValue(targetDb, "legacy_ls_migrated", true);
+    return false;
+  }
+
+  try {
+    const rawCache = localStorage.getItem("checklist_obras_cache_v2");
+    if (rawCache) {
+      const parsed = JSON.parse(rawCache) as Partial<LocalCacheState>;
+      const areas = Array.isArray(parsed.areas) ? parsed.areas : [];
+      if (areas.length > 0) {
+        await targetDb.areas.bulkPut(areas.map(toAreaRecord));
+      }
+
+      const selos = Array.isArray(parsed.selosTodos) && parsed.selosTodos.length > 0
+        ? parsed.selosTodos
+        : Array.isArray(parsed.selosEmAndamento)
+          ? parsed.selosEmAndamento
+          : [];
+      if (selos.length > 0) {
+        await targetDb.selos.bulkPut(selos.map(toSeloRecord));
+      }
+
+      if (parsed.poligonaisPorArea && typeof parsed.poligonaisPorArea === "object") {
+        const areaByKey = new Map(areas.map((a) => [normalizeArea(a.nome), a]));
+        const polyRows: PoligonalRecord[] = [];
+        for (const [areaKey, list] of Object.entries(parsed.poligonaisPorArea)) {
+          const matchedArea = areaByKey.get(areaKey);
+          if (!matchedArea || !Array.isArray(list)) continue;
+          for (const poly of list) {
+            polyRows.push(
+              toPoligonalRecord({
+                id: generateUuid(),
+                area_id: matchedArea.id,
+                localizacao: matchedArea.nome,
+                poligonal: String(poly),
+              }),
+            );
+          }
+        }
+        if (polyRows.length > 0) {
+          await targetDb.poligonais.bulkPut(polyRows);
+        }
+      }
+
+      if (Array.isArray(parsed.pares)) {
+        await setMetaValue(targetDb, "pares_recentes", parsed.pares);
+      }
+    }
+    await setMetaValue(targetDb, "legacy_ls_migrated", true);
+    return true;
+  } catch {
+    return false;
+  }
+}

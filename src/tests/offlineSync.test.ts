@@ -1,0 +1,564 @@
+import "fake-indexeddb/auto";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  ChecklistDexieDB,
+  computeOfflineResumo,
+  createChecklistDb,
+  loadLocalSnapshot,
+  queryOfflineServicosSelos,
+  toAreaRecord,
+  toSeloRecord,
+  toServicoSeloRecord,
+} from "../db/dexieDb";
+import {
+  OfflineFirstSyncEngine,
+  type RemotePullPayload,
+  type SyncRpcResponse,
+  type SyncTransport,
+  createLocalCadastroAndEnqueue,
+  createLocalSeloAndEnqueue,
+  createLocalVistoriaAndEnqueue,
+  updateLocalSeloAndEnqueue,
+  updateLocalServicoSeloAndEnqueue,
+} from "../services/syncEngine";
+import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
+
+class InMemoryServerMock implements SyncTransport {
+  areas: AreaItem[] = [];
+  poligonais: RemotePullPayload["poligonais"] = [];
+  selos: SeloItem[] = [];
+  visitorias: VistoriaItem[] = [];
+  servicos_selos: ServicoSeloItem[] = [];
+  processedOps = new Map<string, SyncRpcResponse>();
+  failNextApplyCalls = 0;
+  dropAckAfterWriteOnce = false;
+
+  async applyOperation(params: {
+    client_op_id: string;
+    op_type: string;
+    expected_version: number | null;
+    force_overwrite: boolean;
+    payload: Record<string, unknown>;
+  }): Promise<SyncRpcResponse> {
+    if (this.failNextApplyCalls > 0) {
+      this.failNextApplyCalls -= 1;
+      throw new Error("Sem conexão com o servidor (erro simulado).");
+    }
+
+    const existingAck = this.processedOps.get(params.client_op_id);
+    if (existingAck) {
+      return { ...existingAck, deduplicated: true };
+    }
+
+    let response: SyncRpcResponse;
+
+    if (params.op_type === "criar_cadastro") {
+      const loc = String(params.payload.localizacao || "").trim();
+      const poly = String(params.payload.poligonal || "").trim();
+      const comp = String(params.payload.construtora || "Sem construtora").trim();
+      let area = this.areas.find((a) => a.nome.toLowerCase() === loc.toLowerCase());
+      if (!area) {
+        area = {
+          id: `srv-area-${this.areas.length + 1}`,
+          nome: loc,
+          construtora: comp,
+          version: 1,
+          updated_at: new Date().toISOString(),
+        };
+        this.areas.push(area);
+      }
+      const polyObj = {
+        id: `srv-poly-${this.poligonais.length + 1}`,
+        area_id: area.id,
+        localizacao: area.nome,
+        poligonal: poly,
+        version: 1,
+        updated_at: new Date().toISOString(),
+      };
+      if (
+        !this.poligonais.some(
+          (p) => p.area_id === area!.id && p.poligonal.toLowerCase() === poly.toLowerCase(),
+        )
+      ) {
+        this.poligonais.push(polyObj);
+      }
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "area",
+        entity_id: area.id,
+        area: { ...area },
+        poligonal: { ...polyObj },
+        version: area.version,
+      };
+    } else if (params.op_type === "registrar_vistoria") {
+      const vist: VistoriaItem = {
+        id: String(params.payload.id),
+        localizacao: String(params.payload.localizacao),
+        poligonal: String(params.payload.poligonal),
+        efetivo: Number(params.payload.efetivo),
+        data_visitoria: String(params.payload.data_visitoria),
+        version: 1,
+        updated_at: new Date().toISOString(),
+      };
+      this.visitorias.push(vist);
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "vistoria",
+        entity_id: vist.id,
+        vistoria: { ...vist },
+        version: 1,
+      };
+    } else if (params.op_type === "criar_selo") {
+      const selo: SeloItem = {
+        id: String(params.payload.id),
+        numero_selo: String(params.payload.numero_selo),
+        localizacao: String(params.payload.localizacao),
+        poligonal: String(params.payload.poligonal),
+        data_inicio: String(params.payload.data_inicio),
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        version: 1,
+        updated_at: new Date().toISOString(),
+      };
+      this.selos.push(selo);
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "selo",
+        entity_id: selo.id,
+        selo: { ...selo },
+        version: 1,
+      };
+    } else if (params.op_type === "atualizar_selo") {
+      const targetId = String(params.payload.id);
+      const idx = this.selos.findIndex((s) => s.id === targetId);
+      if (idx === -1) {
+        return {
+          ok: false,
+          status: "conflict",
+          message: "Selo não encontrado no servidor.",
+          server_record: null,
+          server_version: null,
+        };
+      }
+      const cur = this.selos[idx];
+      const curVer = cur.version ?? 1;
+      if (
+        params.expected_version !== null &&
+        curVer !== params.expected_version &&
+        !params.force_overwrite
+      ) {
+        return {
+          ok: false,
+          status: "conflict",
+          message: `Selo alterado no servidor (v${curVer} vs v${params.expected_version}).`,
+          server_record: { ...cur },
+          server_version: curVer,
+        };
+      }
+      const next: SeloItem = {
+        ...cur,
+        data_inicio: String(params.payload.data_inicio ?? cur.data_inicio),
+        data_fim: params.payload.data_fim ? String(params.payload.data_fim) : null,
+        status: params.payload.data_fim ? "finalizado" : "em_andamento",
+        pendencia: String(params.payload.pendencia ?? cur.pendencia),
+        version: curVer + 1,
+        updated_at: new Date().toISOString(),
+      };
+      this.selos[idx] = next;
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "selo",
+        entity_id: next.id,
+        selo: { ...next },
+        version: next.version,
+      };
+    } else if (params.op_type === "atualizar_servico_selo") {
+      const targetId = String(params.payload.id);
+      const idx = this.servicos_selos.findIndex((s) => s.id === targetId);
+      if (idx === -1) {
+        return {
+          ok: false,
+          status: "conflict",
+          message: "Serviço não encontrado.",
+          server_record: null,
+          server_version: null,
+        };
+      }
+      const cur = this.servicos_selos[idx];
+      const curVer = cur.version ?? 1;
+      if (
+        params.expected_version !== null &&
+        curVer !== params.expected_version &&
+        !params.force_overwrite
+      ) {
+        return {
+          ok: false,
+          status: "conflict",
+          message: "Serviço alterado no servidor.",
+          server_record: {
+            id: cur.id,
+            legacy_row_number: cur.rowNumber,
+            adicao: cur.adicao,
+            supressao: cur.supressao,
+            data_registro: cur.dataRegistro,
+            log_registro: cur.logRegistro,
+            version: curVer,
+            coluna_g: cur.colunaG,
+            poligonal_tratada: cur.poligonalTratada,
+            localizacao_tratada: cur.localizacaoTratada,
+            proprietario: cur.proprietario,
+            coluna_i: cur.colunaI,
+            coluna_j: cur.colunaJ,
+            selo_concatenado: cur.seloConcatenado,
+            chave_concatenada: cur.chaveConcatenada,
+            col_m_titulo: cur.colM.titulo,
+            col_m_valor: cur.colM.valorFormatado,
+            col_o_titulo: cur.colO.titulo,
+            col_o_valor: cur.colO.valorFormatado,
+            col_p_titulo: cur.colP.titulo,
+            col_p_valor: cur.colP.valorFormatado,
+            col_q_titulo: cur.colQ.titulo,
+            col_q_valor: cur.colQ.valorFormatado,
+          },
+          server_version: curVer,
+        };
+      }
+      const modo = params.payload.modo;
+      const nextAdd =
+        modo === "somar"
+          ? Number(cur.adicao ?? 0) + Number(params.payload.adicaoDelta ?? 0)
+          : Number(params.payload.adicaoValor ?? cur.adicao ?? 0);
+      const nextSup =
+        modo === "somar"
+          ? Number(cur.supressao ?? 0) + Number(params.payload.supressaoDelta ?? 0)
+          : Number(params.payload.supressaoValor ?? cur.supressao ?? 0);
+
+      const next: ServicoSeloItem = {
+        ...cur,
+        adicao: nextAdd,
+        supressao: nextSup,
+        dataRegistro: "04/12/2026",
+        logRegistro: `${String(params.payload.responsavel)} | Adição: ${nextAdd}`,
+        version: curVer + 1,
+      };
+      this.servicos_selos[idx] = next;
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "servico_selo",
+        entity_id: next.id,
+        servico_selo: {
+          id: next.id,
+          legacy_row_number: next.rowNumber,
+          adicao: next.adicao,
+          supressao: next.supressao,
+          data_registro: next.dataRegistro,
+          log_registro: next.logRegistro,
+          version: next.version,
+          coluna_g: next.colunaG,
+          poligonal_tratada: next.poligonalTratada,
+          localizacao_tratada: next.localizacaoTratada,
+          proprietario: next.proprietario,
+          coluna_i: next.colunaI,
+          coluna_j: next.colunaJ,
+          selo_concatenado: next.seloConcatenado,
+          chave_concatenada: next.chaveConcatenada,
+          col_m_titulo: next.colM.titulo,
+          col_m_valor: next.colM.valorFormatado,
+          col_o_titulo: next.colO.titulo,
+          col_o_valor: next.colO.valorFormatado,
+          col_p_titulo: next.colP.titulo,
+          col_p_valor: next.colP.valorFormatado,
+          col_q_titulo: next.colQ.titulo,
+          col_q_valor: next.colQ.valorFormatado,
+        },
+        version: next.version,
+      };
+    } else {
+      throw new Error(`Operação não suportada no mock: ${params.op_type}`);
+    }
+
+    this.processedOps.set(params.client_op_id, response);
+
+    if (this.dropAckAfterWriteOnce) {
+      this.dropAckAfterWriteOnce = false;
+      throw new Error("Queda de rede após gravação no servidor (ACK perdido).");
+    }
+
+    return response;
+  }
+
+  async pullAll(): Promise<RemotePullPayload> {
+    return {
+      areas: [...this.areas],
+      poligonais: [...this.poligonais],
+      selos: [...this.selos],
+      visitorias: [...this.visitorias],
+      servicos_selos: [...this.servicos_selos],
+    };
+  }
+}
+
+let testDbCounter = 0;
+
+function makeTestHarness() {
+  testDbCounter += 1;
+  const testDb: ChecklistDexieDB = createChecklistDb(`test_checklist_${testDbCounter}`);
+  const server = new InMemoryServerMock();
+  let online = true;
+  const engine = new OfflineFirstSyncEngine({
+    db: testDb,
+    getTransport: () => server,
+    isOnline: () => online,
+  });
+  return {
+    db: testDb,
+    server,
+    engine,
+    setOnline: (v: boolean) => {
+      online = v;
+    },
+  };
+}
+
+describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
+  beforeEach(() => {
+    // cada teste usa banco isolado via makeTestHarness()
+  });
+
+  it("1. Funcionamento online: grava localmente, sincroniza com o servidor e limpa a fila", async () => {
+    const { db, server, engine } = makeTestHarness();
+
+    await createLocalCadastroAndEnqueue(db, engine, {
+      localizacao: "Campina do Barreto",
+      poligonal: "1",
+      construtora: "Construtora Alfa",
+    });
+    await createLocalSeloAndEnqueue(db, engine, {
+      numero_selo: "O1",
+      localizacao: "Campina do Barreto",
+      poligonal: "1",
+      data_inicio: "2026-12-01",
+    });
+    await createLocalVistoriaAndEnqueue(db, engine, {
+      localizacao: "Campina do Barreto",
+      poligonal: "1",
+      data_visitoria: "2026-12-04",
+      efetivo: 6,
+    });
+
+    const status = await engine.syncNow();
+    expect(status.pendingCount).toBe(0);
+    expect(status.errorCount).toBe(0);
+    expect(server.areas).toHaveLength(1);
+    expect(server.selos).toHaveLength(1);
+    expect(server.visitorias).toHaveLength(1);
+
+    const snapshot = await loadLocalSnapshot(db);
+    expect(snapshot.areas[0].nome).toBe("Campina do Barreto");
+    expect(snapshot.selosEmAndamento[0]._pending).toBeFalsy();
+  });
+
+  it("2. Funcionamento offline: consultas, cadastros, Resumo e Serviços Selos funcionam sem internet", async () => {
+    const { db, engine, setOnline } = makeTestHarness();
+
+    // Seed inicial previamente sincronizado
+    await db.areas.put(
+      toAreaRecord({ id: "area-1", nome: "Mustardinha", construtora: "Construtora Beta", version: 1 }),
+    );
+    await db.selos.put(
+      toSeloRecord({
+        id: "selo-j2",
+        numero_selo: "J2",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-12-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        version: 1,
+      }),
+    );
+    await db.servicos_selos.put(
+      toServicoSeloRecord({
+        id: "ss-1",
+        rowNumber: 118,
+        colunaG: "1 - Mustardinha",
+        poligonalTratada: "1",
+        localizacaoTratada: "Mustardinha",
+        proprietario: "Maria das Graças",
+        proprietarioColuna: "H",
+        colunaI: "J",
+        colunaJ: "2",
+        seloConcatenado: "J2",
+        chaveConcatenada: "1|mustardinha|j2",
+        colM: { coluna: "M", titulo: "Tipo de serviço", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: 10, valorFormatado: "10,00" },
+        colQ: { coluna: "Q", titulo: "Total", valor: 500, valorFormatado: "R$ 500,00" },
+        adicao: 2,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "01/12/2026",
+        logRegistro: "",
+        version: 1,
+      }),
+    );
+
+    // Entra em modo offline
+    setOnline(false);
+
+    // Finaliza selo offline e lança vistoria + adição em serviço selo
+    const seloExistente = (await db.selos.get("selo-j2"))!;
+    await updateLocalSeloAndEnqueue(db, engine, seloExistente, {
+      data_inicio: "2026-12-01",
+      data_fim: "2026-12-04",
+      pendencia: "Concluído offline",
+    });
+    await createLocalVistoriaAndEnqueue(db, engine, {
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      data_visitoria: "2026-12-04",
+      efetivo: 5,
+    });
+
+    const servicosOffline = await queryOfflineServicosSelos(db, {
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      selo: "J2",
+      apenasCruzados: true,
+    });
+    expect(servicosOffline.itens).toHaveLength(1);
+    expect(servicosOffline.itens[0].proprietario).toBe("Maria das Graças");
+
+    const updatedServico = await updateLocalServicoSeloAndEnqueue(db, engine, servicosOffline.itens[0], {
+      modo: "somar",
+      adicaoDelta: 3.5,
+      supressaoDelta: 1,
+      responsavel: "José Ricardo",
+    });
+    expect(updatedServico.adicao).toBe(5.5);
+    expect(updatedServico.supressao).toBe(1);
+    expect(updatedServico._pending).toBe(true);
+
+    // Resumo calculado 100% offline a partir do IndexedDB
+    const resumoOffline = await computeOfflineResumo(db, {
+      inicio: "2026-12-01",
+      fim: "2026-12-31",
+    });
+    expect(resumoOffline.resumo.finalizados).toBe(1);
+    expect(resumoOffline.resumo.visitorias).toBe(1);
+    expect(resumoOffline.resumo.soma_efetivo).toBe(5);
+    expect(resumoOffline.resumo.produtividade).toBeCloseTo(1 / 5);
+    expect(resumoOffline.finalizados[0].duracao_dias).toBe(3);
+
+    const outbox = await engine.listOutbox();
+    expect(outbox).toHaveLength(3);
+    expect(outbox.every((o) => o.status === "pendente" && Boolean(o.client_op_id))).toBe(true);
+  });
+
+  it("3. Sincronização automática ao recuperar conexão e proteção contra duplicidade (idempotência UUID)", async () => {
+    const { db, server, engine, setOnline } = makeTestHarness();
+
+    setOnline(false);
+    await createLocalVistoriaAndEnqueue(db, engine, {
+      localizacao: "Bairro Novo",
+      poligonal: "2",
+      data_visitoria: "2026-12-04",
+      efetivo: 8,
+    });
+
+    // Simula perda de ACK após o servidor já ter gravado o registro na primeira tentativa
+    setOnline(true);
+    server.dropAckAfterWriteOnce = true;
+
+    const firstAttempt = await engine.syncNow({ skipPull: true });
+    expect(firstAttempt.errorCount).toBe(1);
+    expect(server.visitorias).toHaveLength(1);
+
+    // Reenvio forçado com o MESMO client_op_id não pode criar duplicata no servidor
+    const retryAttempt = await engine.syncNow({ forceRetryAll: true });
+    expect(retryAttempt.pendingCount).toBe(0);
+    expect(retryAttempt.errorCount).toBe(0);
+    expect(server.visitorias).toHaveLength(1);
+  });
+
+  it("4. Controle de conflito em alterações simultâneas: mantém servidor ou aplica alteração do usuário", async () => {
+    const { db, server, engine, setOnline } = makeTestHarness();
+
+    // Servidor possui selo na versão 1
+    server.selos.push({
+      id: "selo-conflito-1",
+      numero_selo: "A10",
+      localizacao: "Centro",
+      poligonal: "P1",
+      data_inicio: "2026-12-01",
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "",
+      version: 1,
+    });
+    await engine.syncNow();
+
+    // Dispositivo fica offline e altera o selo (baseado na v1)
+    setOnline(false);
+    const localSelo = (await db.selos.get("selo-conflito-1"))!;
+    await updateLocalSeloAndEnqueue(db, engine, localSelo, {
+      data_inicio: "2026-12-01",
+      data_fim: null,
+      pendencia: "Pendência digitada offline",
+    });
+
+    // Enquanto isso, outro usuário atualiza o mesmo selo no servidor para v2
+    server.selos[0] = {
+      ...server.selos[0],
+      pendencia: "Pendência do outro fiscal no servidor",
+      version: 2,
+    };
+
+    // Ao reconectar, o servidor detecta v2 != expected_version(1) e NÃO sobrescreve
+    setOnline(true);
+    const syncRes = await engine.syncNow();
+    expect(syncRes.conflictCount).toBe(1);
+    expect(server.selos[0].pendencia).toBe("Pendência do outro fiscal no servidor");
+
+    const conflicts = (await engine.listOutbox()).filter((o) => o.status === "conflito");
+    expect(conflicts).toHaveLength(1);
+
+    // Escolha A: Aplicar minha alteração explicitamente -> atualiza servidor para v3
+    const afterApply = await engine.resolveConflictApplyMine(conflicts[0].client_op_id);
+    expect(afterApply.conflictCount).toBe(0);
+    expect(server.selos[0].pendencia).toBe("Pendência digitada offline");
+    expect(server.selos[0].version).toBe(3);
+
+    // Escolha B: Novo conflito e usuário escolhe Manter versão do servidor
+    setOnline(false);
+    const seloV3 = (await db.selos.get("selo-conflito-1"))!;
+    await updateLocalSeloAndEnqueue(db, engine, seloV3, {
+      data_inicio: "2026-12-01",
+      data_fim: null,
+      pendencia: "Outra alteração local descartável",
+    });
+    server.selos[0] = {
+      ...server.selos[0],
+      pendencia: "Versão oficial do servidor v4",
+      version: 4,
+    };
+    setOnline(true);
+    await engine.syncNow();
+
+    const conflicts2 = (await engine.listOutbox()).filter((o) => o.status === "conflito");
+    expect(conflicts2).toHaveLength(1);
+
+    await engine.resolveConflictKeepServer(conflicts2[0].client_op_id);
+    const syncedLocal = await db.selos.get("selo-conflito-1");
+    expect(syncedLocal?.pendencia).toBe("Versão oficial do servidor v4");
+    expect(syncedLocal?._conflict).toBeFalsy();
+  });
+});

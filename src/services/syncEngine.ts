@@ -1,0 +1,1054 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  type AreaRecord,
+  type ChecklistDexieDB,
+  type PoligonalRecord,
+  type SeloRecord,
+  type ServicoSeloRecord,
+  type VistoriaRecord,
+  generateUuid,
+  setMetaValue,
+  toAreaRecord,
+  toPoligonalRecord,
+  toSeloRecord,
+  toServicoSeloRecord,
+  toVistoriaRecord,
+} from "../db/dexieDb";
+import { normalizeArea, normalizeSeal, normalizeText } from "./checklistClient";
+import type {
+  AreaItem,
+  QueuedOpType,
+  SeloItem,
+  ServicoSeloItem,
+  SyncEntityType,
+  SyncOutboxItem,
+  SyncStatusState,
+} from "../types/checklist";
+
+export interface SyncRpcResponse {
+  ok: boolean;
+  status: "applied" | "conflict";
+  deduplicated?: boolean;
+  message?: string;
+  entity_type?: string;
+  entity_id?: string;
+  version?: number;
+  server_version?: number | null;
+  server_record?: Record<string, unknown> | null;
+  area?: Record<string, unknown>;
+  poligonal?: Record<string, unknown>;
+  selo?: Record<string, unknown>;
+  vistoria?: Record<string, unknown>;
+  servico_selo?: Record<string, unknown>;
+}
+
+export interface RemotePullPayload {
+  areas: AreaItem[];
+  poligonais: Array<{
+    id: string;
+    area_id: string;
+    localizacao: string;
+    poligonal: string;
+    version?: number;
+    legacy_id?: string | null;
+    updated_at?: string;
+  }>;
+  selos: SeloItem[];
+  visitorias: Array<{
+    id: string;
+    area_id?: string | null;
+    localizacao: string;
+    poligonal: string;
+    efetivo: number;
+    data_visitoria: string;
+    deleted_at?: string | null;
+    version?: number;
+    legacy_id?: string | null;
+    updated_at?: string;
+  }>;
+  servicos_selos: ServicoSeloItem[];
+}
+
+export interface SyncTransport {
+  applyOperation(params: {
+    client_op_id: string;
+    op_type: QueuedOpType;
+    expected_version: number | null;
+    force_overwrite: boolean;
+    payload: Record<string, unknown>;
+  }): Promise<SyncRpcResponse>;
+  pullAll(): Promise<RemotePullPayload>;
+}
+
+function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem {
+  const rowNumber = Number(raw.legacy_row_number ?? raw.row_number ?? 0) || 0;
+  const adicao = raw.adicao !== null && raw.adicao !== undefined ? Number(raw.adicao) : 0;
+  const supressao =
+    raw.supressao !== null && raw.supressao !== undefined ? Number(raw.supressao) : 0;
+  return {
+    id: String(raw.id || ""),
+    selo_id: raw.selo_id ? String(raw.selo_id) : null,
+    rowNumber,
+    colunaG: String(raw.coluna_g || ""),
+    poligonalTratada: String(raw.poligonal_tratada || ""),
+    localizacaoTratada: String(raw.localizacao_tratada || ""),
+    proprietario: String(raw.proprietario || ""),
+    proprietarioColuna: String(raw.proprietario_coluna || ""),
+    colunaI: String(raw.coluna_i || ""),
+    colunaJ: String(raw.coluna_j || ""),
+    seloConcatenado: String(raw.selo_concatenado || ""),
+    chaveConcatenada: String(raw.chave_concatenada || ""),
+    colM: {
+      coluna: "M",
+      titulo: String(raw.col_m_titulo || "Tipo de serviço"),
+      valor: String(raw.col_m_valor || ""),
+      valorFormatado: String(raw.col_m_valor || ""),
+    },
+    colO: {
+      coluna: "O",
+      titulo: String(raw.col_o_titulo || "Serviço"),
+      valor: String(raw.col_o_valor || ""),
+      valorFormatado: String(raw.col_o_valor || ""),
+    },
+    colP: {
+      coluna: "P",
+      titulo: String(raw.col_p_titulo || "Qtd"),
+      valor: String(raw.col_p_valor || ""),
+      valorFormatado: String(raw.col_p_valor || ""),
+    },
+    colQ: {
+      coluna: "Q",
+      titulo: String(raw.col_q_titulo || "Total"),
+      valor: String(raw.col_q_valor || ""),
+      valorFormatado: String(raw.col_q_valor || ""),
+    },
+    adicao,
+    adicaoTitulo: String(raw.adicao_titulo || "Adição"),
+    supressao,
+    supressaoTitulo: String(raw.supressao_titulo || "Supressão"),
+    dataRegistro: String(raw.data_registro || ""),
+    logRegistro: String(raw.log_registro || ""),
+    version: typeof raw.version === "number" ? raw.version : 1,
+    updated_at: raw.updated_at ? String(raw.updated_at) : undefined,
+  };
+}
+
+export function createSupabaseSyncTransport(client: SupabaseClient): SyncTransport {
+  return {
+    async applyOperation(params) {
+      const { data, error } = await client.rpc("sync_aplicar_operacao", {
+        p_client_op_id: params.client_op_id,
+        p_op_type: params.op_type,
+        p_expected_version: params.expected_version,
+        p_force_overwrite: params.force_overwrite,
+        p_payload: params.payload,
+      });
+      if (error) {
+        const err = new Error(error.message || "Falha ao sincronizar com Supabase.") as Error & {
+          code?: string;
+        };
+        err.code = error.code;
+        throw err;
+      }
+      return data as SyncRpcResponse;
+    },
+
+    async pullAll() {
+      const fetchTable = async (table: string, selectCols: string) => {
+        const rows: Record<string, unknown>[] = [];
+        const pageSize = 1000;
+        let from = 0;
+        while (true) {
+          const { data, error } = await client
+            .from(table)
+            .select(selectCols)
+            .range(from, from + pageSize - 1);
+          if (error) throw new Error(error.message);
+          if (!data || data.length === 0) break;
+          rows.push(...(data as unknown as Record<string, unknown>[]));
+          if (data.length < pageSize) break;
+          from += pageSize;
+        }
+        return rows;
+      };
+
+      const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw] = await Promise.all([
+        fetchTable("areas", "id, legacy_id, nome, construtora, version, updated_at"),
+        fetchTable("poligonais", "id, legacy_id, area_id, localizacao, poligonal, version, updated_at"),
+        fetchTable(
+          "selos",
+          "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
+        ),
+        fetchTable(
+          "visitorias",
+          "id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at, version, updated_at",
+        ),
+        fetchTable(
+          "servicos_selos",
+          "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+        ),
+      ]);
+
+      return {
+        areas: areasRaw.map((r) => ({
+          id: String(r.id),
+          legacy_id: r.legacy_id ? String(r.legacy_id) : null,
+          nome: String(r.nome),
+          construtora: String(r.construtora || "Sem construtora"),
+          version: Number(r.version ?? 1),
+          updated_at: String(r.updated_at || ""),
+        })),
+        poligonais: polysRaw.map((r) => ({
+          id: String(r.id),
+          legacy_id: r.legacy_id ? String(r.legacy_id) : null,
+          area_id: String(r.area_id),
+          localizacao: String(r.localizacao),
+          poligonal: String(r.poligonal),
+          version: Number(r.version ?? 1),
+          updated_at: String(r.updated_at || ""),
+        })),
+        selos: selosRaw.map((r) => ({
+          id: String(r.id),
+          legacy_id: r.legacy_id ? String(r.legacy_id) : null,
+          area_id: r.area_id ? String(r.area_id) : null,
+          numero_selo: String(r.numero_selo),
+          localizacao: String(r.localizacao),
+          poligonal: String(r.poligonal),
+          data_inicio: String(r.data_inicio),
+          data_fim: r.data_fim ? String(r.data_fim) : null,
+          status: r.status === "finalizado" ? "finalizado" : "em_andamento",
+          pendencia: String(r.pendencia || ""),
+          deleted_at: r.deleted_at ? String(r.deleted_at) : null,
+          version: Number(r.version ?? 1),
+          updated_at: String(r.updated_at || ""),
+        })),
+        visitorias: visitoriasRaw.map((r) => ({
+          id: String(r.id),
+          legacy_id: r.legacy_id ? String(r.legacy_id) : null,
+          area_id: r.area_id ? String(r.area_id) : null,
+          localizacao: String(r.localizacao),
+          poligonal: String(r.poligonal),
+          efetivo: Number(r.efetivo),
+          data_visitoria: String(r.data_visitoria),
+          deleted_at: r.deleted_at ? String(r.deleted_at) : null,
+          version: Number(r.version ?? 1),
+          updated_at: String(r.updated_at || ""),
+        })),
+        servicos_selos: servicosRaw.map(mapServerServicoSeloRow),
+      };
+    },
+  };
+}
+
+export class OfflineFirstSyncEngine {
+  private readonly targetDb: ChecklistDexieDB;
+  private readonly getTransport: () => SyncTransport | null;
+  private readonly isOnlineFn: () => boolean;
+  private readonly listeners = new Set<() => void>();
+  private isSyncing = false;
+  private lastError: string | null = null;
+  private lastSyncedAt: string | null = null;
+  private syncPromise: Promise<SyncStatusState> | null = null;
+
+  constructor(options: {
+    db: ChecklistDexieDB;
+    getTransport: () => SyncTransport | null;
+    isOnline?: () => boolean;
+  }) {
+    this.targetDb = options.db;
+    this.getTransport = options.getTransport;
+    this.isOnlineFn =
+      options.isOnline ||
+      (() => (typeof navigator !== "undefined" ? navigator.onLine : true));
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  async getStatus(): Promise<SyncStatusState> {
+    const queue = await this.targetDb.fila_operacoes.toArray();
+    const pendingCount = queue.filter((q) => q.status === "pendente" || q.status === "enviando").length;
+    const conflictCount = queue.filter((q) => q.status === "conflito").length;
+    const errorCount = queue.filter((q) => q.status === "erro").length;
+
+    if (!this.lastSyncedAt) {
+      const meta = await this.targetDb.meta.get("last_synced_at");
+      if (meta && typeof meta.value === "string") {
+        this.lastSyncedAt = meta.value;
+      }
+    }
+
+    return {
+      online: this.isOnlineFn(),
+      syncing: this.isSyncing,
+      pendingCount,
+      conflictCount,
+      errorCount,
+      lastSyncedAt: this.lastSyncedAt,
+      lastError: this.lastError,
+    };
+  }
+
+  async listOutbox(): Promise<SyncOutboxItem[]> {
+    return this.targetDb.fila_operacoes.orderBy("created_at").toArray();
+  }
+
+  async enqueueOperation(input: {
+    op_type: QueuedOpType;
+    entity_type: SyncEntityType;
+    entity_id: string;
+    label: string;
+    payload: Record<string, unknown>;
+    expected_version: number | null;
+    local_before?: Record<string, unknown> | null;
+    client_op_id?: string;
+  }): Promise<SyncOutboxItem> {
+    const item: SyncOutboxItem = {
+      client_op_id: input.client_op_id || generateUuid(),
+      op_type: input.op_type,
+      entity_type: input.entity_type,
+      entity_id: input.entity_id,
+      label: input.label,
+      payload: input.payload,
+      expected_version: input.expected_version,
+      local_before: input.local_before ?? null,
+      server_snapshot: null,
+      server_version: null,
+      attempts: 0,
+      next_retry_at: 0,
+      created_at: new Date().toISOString(),
+      status: "pendente",
+    };
+    await this.targetDb.fila_operacoes.put(item);
+    this.emit();
+    return item;
+  }
+
+  async removeOutboxItem(clientOpId: string): Promise<void> {
+    await this.targetDb.fila_operacoes.delete(clientOpId);
+    this.emit();
+  }
+
+  async resolveConflictKeepServer(clientOpId: string): Promise<void> {
+    const op = await this.targetDb.fila_operacoes.get(clientOpId);
+    if (!op) return;
+
+    const snap = op.server_snapshot;
+    if (op.entity_type === "selo") {
+      if (snap && !snap.deleted_at) {
+        await this.targetDb.selos.put(
+          toSeloRecord({
+            id: String(snap.id),
+            area_id: snap.area_id ? String(snap.area_id) : null,
+            numero_selo: String(snap.numero_selo),
+            localizacao: String(snap.localizacao),
+            poligonal: String(snap.poligonal),
+            data_inicio: String(snap.data_inicio),
+            data_fim: snap.data_fim ? String(snap.data_fim) : null,
+            status: snap.status === "finalizado" ? "finalizado" : "em_andamento",
+            pendencia: String(snap.pendencia || ""),
+            version: Number(snap.version ?? op.server_version ?? 1),
+            updated_at: String(snap.updated_at || new Date().toISOString()),
+            _pending: false,
+            _conflict: false,
+          }),
+        );
+      } else {
+        await this.targetDb.selos.delete(op.entity_id);
+      }
+    } else if (op.entity_type === "servico_selo" && snap) {
+      await this.targetDb.servicos_selos.put(
+        toServicoSeloRecord({
+          ...mapServerServicoSeloRow(snap),
+          _pending: false,
+          _conflict: false,
+        }),
+      );
+    } else if (op.entity_type === "area" && snap) {
+      await this.targetDb.areas.put(
+        toAreaRecord({
+          id: String(snap.id),
+          nome: String(snap.nome),
+          construtora: String(snap.construtora || "Sem construtora"),
+          version: Number(snap.version ?? 1),
+          updated_at: String(snap.updated_at || new Date().toISOString()),
+        }),
+      );
+    }
+
+    await this.targetDb.fila_operacoes.delete(clientOpId);
+    this.emit();
+  }
+
+  async resolveConflictApplyMine(clientOpId: string): Promise<SyncStatusState> {
+    const op = await this.targetDb.fila_operacoes.get(clientOpId);
+    if (!op) return this.getStatus();
+
+    const updatedOp: SyncOutboxItem = {
+      ...op,
+      status: "pendente",
+      expected_version: op.server_version ?? op.expected_version,
+      payload: {
+        ...op.payload,
+        _forceOverwrite: true,
+      },
+      next_retry_at: 0,
+      error_message: undefined,
+      error_code: undefined,
+    };
+    await this.targetDb.fila_operacoes.put(updatedOp);
+    this.emit();
+    return this.syncNow({ skipPull: false, forceRetryAll: true });
+  }
+
+  private async reconcileServerEntity(op: SyncOutboxItem, res: SyncRpcResponse): Promise<void> {
+    if (res.selo) {
+      const s = res.selo;
+      await this.targetDb.selos.put(
+        toSeloRecord({
+          id: String(s.id),
+          area_id: s.area_id ? String(s.area_id) : null,
+          numero_selo: String(s.numero_selo),
+          localizacao: String(s.localizacao),
+          poligonal: String(s.poligonal),
+          data_inicio: String(s.data_inicio),
+          data_fim: s.data_fim ? String(s.data_fim) : null,
+          status: s.status === "finalizado" ? "finalizado" : "em_andamento",
+          pendencia: String(s.pendencia || ""),
+          deleted_at: s.deleted_at ? String(s.deleted_at) : null,
+          version: Number(s.version ?? res.version ?? 1),
+          updated_at: String(s.updated_at || new Date().toISOString()),
+          _pending: false,
+          _conflict: false,
+        }),
+      );
+    }
+    if (res.area) {
+      const a = res.area;
+      await this.targetDb.areas.put(
+        toAreaRecord({
+          id: String(a.id),
+          nome: String(a.nome),
+          construtora: String(a.construtora || "Sem construtora"),
+          version: Number(a.version ?? res.version ?? 1),
+          updated_at: String(a.updated_at || new Date().toISOString()),
+        }),
+      );
+    }
+    if (res.poligonal) {
+      const p = res.poligonal;
+      await this.targetDb.poligonais.put(
+        toPoligonalRecord({
+          id: String(p.id),
+          area_id: String(p.area_id),
+          localizacao: String(p.localizacao),
+          poligonal: String(p.poligonal),
+          version: Number(p.version ?? 1),
+          updated_at: String(p.updated_at || new Date().toISOString()),
+        }),
+      );
+    }
+    if (res.vistoria) {
+      const v = res.vistoria;
+      await this.targetDb.visitorias.put(
+        toVistoriaRecord({
+          id: String(v.id),
+          area_id: v.area_id ? String(v.area_id) : null,
+          localizacao: String(v.localizacao),
+          poligonal: String(v.poligonal),
+          efetivo: Number(v.efetivo),
+          data_visitoria: String(v.data_visitoria),
+          version: Number(v.version ?? 1),
+          updated_at: String(v.updated_at || new Date().toISOString()),
+          _pending: false,
+        }),
+      );
+    }
+    if (res.servico_selo) {
+      await this.targetDb.servicos_selos.put(
+        toServicoSeloRecord({
+          ...mapServerServicoSeloRow(res.servico_selo),
+          _pending: false,
+          _conflict: false,
+        }),
+      );
+    }
+    if (op.op_type === "excluir_selo") {
+      await this.targetDb.selos.delete(op.entity_id);
+    }
+  }
+
+  async applyPulledData(payload: RemotePullPayload): Promise<void> {
+    const remainingOps = await this.targetDb.fila_operacoes.toArray();
+    const protectedEntityIds = new Set(remainingOps.map((op) => op.entity_id));
+
+    await this.targetDb.transaction(
+      "rw",
+      [
+        this.targetDb.areas,
+        this.targetDb.poligonais,
+        this.targetDb.selos,
+        this.targetDb.visitorias,
+        this.targetDb.servicos_selos,
+        this.targetDb.meta,
+      ],
+      async () => {
+        // Areas
+        const areaRows: AreaRecord[] = payload.areas.map(toAreaRecord);
+        const existingPendingAreas = await this.targetDb.areas
+          .filter((a) => protectedEntityIds.has(a.id))
+          .toArray();
+        await this.targetDb.areas.clear();
+        if (areaRows.length > 0) await this.targetDb.areas.bulkPut(areaRows);
+        if (existingPendingAreas.length > 0) {
+          await this.targetDb.areas.bulkPut(existingPendingAreas);
+        }
+
+        // Poligonais
+        const polyRows: PoligonalRecord[] = payload.poligonais.map(toPoligonalRecord);
+        await this.targetDb.poligonais.clear();
+        if (polyRows.length > 0) await this.targetDb.poligonais.bulkPut(polyRows);
+
+        // Selos (preserva alterações ainda pendentes/conflitantes localmente)
+        const pendingSelos = await this.targetDb.selos
+          .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
+          .toArray();
+        const seloRows: SeloRecord[] = payload.selos
+          .filter((s) => !s.deleted_at && !protectedEntityIds.has(s.id))
+          .map((s) => toSeloRecord({ ...s, _pending: false, _conflict: false }));
+        await this.targetDb.selos.clear();
+        if (seloRows.length > 0) await this.targetDb.selos.bulkPut(seloRows);
+        if (pendingSelos.length > 0) await this.targetDb.selos.bulkPut(pendingSelos);
+
+        // Visitorias
+        const pendingVisitorias = await this.targetDb.visitorias
+          .filter((v) => protectedEntityIds.has(v.id) || Boolean(v._pending))
+          .toArray();
+        const vistRows: VistoriaRecord[] = payload.visitorias
+          .filter((v) => !v.deleted_at && !protectedEntityIds.has(v.id))
+          .map((v) => toVistoriaRecord({ ...v, _pending: false }));
+        await this.targetDb.visitorias.clear();
+        if (vistRows.length > 0) await this.targetDb.visitorias.bulkPut(vistRows);
+        if (pendingVisitorias.length > 0) await this.targetDb.visitorias.bulkPut(pendingVisitorias);
+
+        // Serviços Selos
+        const pendingServicos = await this.targetDb.servicos_selos
+          .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
+          .toArray();
+        const servRows: ServicoSeloRecord[] = payload.servicos_selos
+          .filter((s) => !protectedEntityIds.has(s.id || ""))
+          .map((s) => toServicoSeloRecord({ ...s, _pending: false, _conflict: false }));
+        await this.targetDb.servicos_selos.clear();
+        if (servRows.length > 0) await this.targetDb.servicos_selos.bulkPut(servRows);
+        if (pendingServicos.length > 0) await this.targetDb.servicos_selos.bulkPut(pendingServicos);
+
+        const nowIso = new Date().toISOString();
+        this.lastSyncedAt = nowIso;
+        await setMetaValue(this.targetDb, "last_synced_at", nowIso);
+      },
+    );
+  }
+
+  async syncNow(options: { skipPull?: boolean; forceRetryAll?: boolean } = {}): Promise<SyncStatusState> {
+    if (this.syncPromise) return this.syncPromise;
+
+    this.syncPromise = this.runSyncInternal(options).finally(() => {
+      this.syncPromise = null;
+    });
+    return this.syncPromise;
+  }
+
+  private async runSyncInternal(options: {
+    skipPull?: boolean;
+    forceRetryAll?: boolean;
+  }): Promise<SyncStatusState> {
+    const transport = this.getTransport();
+    if (!this.isOnlineFn() || !transport) {
+      this.emit();
+      return this.getStatus();
+    }
+
+    this.isSyncing = true;
+    this.lastError = null;
+    this.emit();
+
+    try {
+      const nowMs = Date.now();
+      const allOps = await this.targetDb.fila_operacoes.orderBy("created_at").toArray();
+      const eligibleOps = allOps.filter((op) => {
+        if (op.status === "conflito") return false;
+        if (options.forceRetryAll) return true;
+        if (op.status === "erro" && op.next_retry_at > nowMs) return false;
+        return op.status === "pendente" || op.status === "erro" || op.status === "enviando";
+      });
+
+      for (const op of eligibleOps) {
+        const forceOverwrite = Boolean(op.payload._forceOverwrite);
+        const cleanPayload = { ...op.payload };
+        delete cleanPayload._forceOverwrite;
+
+        await this.targetDb.fila_operacoes.update(op.client_op_id, {
+          status: "enviando",
+          attempts: op.attempts + 1,
+        });
+        this.emit();
+
+        try {
+          const res = await transport.applyOperation({
+            client_op_id: op.client_op_id,
+            op_type: op.op_type,
+            expected_version: op.expected_version,
+            force_overwrite: forceOverwrite,
+            payload: cleanPayload,
+          });
+
+          if (!res.ok && res.status === "conflict") {
+            await this.targetDb.fila_operacoes.update(op.client_op_id, {
+              status: "conflito",
+              server_snapshot: res.server_record ?? null,
+              server_version: res.server_version ?? null,
+              error_message: res.message || "Conflito detectado com alterações no servidor.",
+              error_code: "version_conflict",
+            });
+            if (op.entity_type === "selo") {
+              await this.targetDb.selos.update(op.entity_id, { _conflict: true, _pending: false });
+            } else if (op.entity_type === "servico_selo") {
+              await this.targetDb.servicos_selos.update(op.entity_id, {
+                _conflict: true,
+                _pending: false,
+              });
+            }
+          } else {
+            await this.reconcileServerEntity(op, res);
+            await this.targetDb.fila_operacoes.delete(op.client_op_id);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Erro ao enviar operação.";
+          const errCode = (err as { code?: string })?.code;
+          const backoffMs = Math.min(300_000, 3_000 * Math.pow(2, op.attempts));
+          await this.targetDb.fila_operacoes.update(op.client_op_id, {
+            status: "erro",
+            next_retry_at: Date.now() + backoffMs,
+            error_message: msg,
+            error_code: errCode,
+          });
+          this.lastError = msg;
+        }
+      }
+
+      if (!options.skipPull) {
+        const pulled = await transport.pullAll();
+        await this.applyPulledData(pulled);
+      }
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : "Falha na sincronização.";
+    } finally {
+      this.isSyncing = false;
+      this.emit();
+    }
+
+    return this.getStatus();
+  }
+}
+
+export async function recordParRecente(
+  targetDb: ChecklistDexieDB,
+  localizacao: string,
+  poligonal: string,
+): Promise<void> {
+  const existing = (await targetDb.meta.get("pares_recentes"))?.value;
+  const list = Array.isArray(existing) ? existing : [];
+  const areaKey = normalizeArea(localizacao);
+  const polyKey = normalizeText(poligonal);
+  const filtered = list.filter(
+    (p: { localizacao?: string; poligonal?: string }) =>
+      normalizeArea(p.localizacao || "") !== areaKey ||
+      normalizeText(p.poligonal || "") !== polyKey,
+  );
+  await setMetaValue(
+    targetDb,
+    "pares_recentes",
+    [{ localizacao, poligonal }, ...filtered].slice(0, 12),
+  );
+}
+
+export async function createLocalCadastroAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  payload: { localizacao: string; poligonal: string; construtora: string },
+): Promise<void> {
+  const areaKey = normalizeArea(payload.localizacao);
+  const existingArea = await targetDb.areas.where("nome_normalizado").equals(areaKey).first();
+
+  if (
+    existingArea &&
+    existingArea.construtora !== "Sem construtora" &&
+    normalizeText(existingArea.construtora) !== normalizeText(payload.construtora)
+  ) {
+    throw new Error(
+      `A localização ${existingArea.nome} já está vinculada à construtora ${existingArea.construtora}.`,
+    );
+  }
+
+  const areaId = existingArea ? existingArea.id : generateUuid();
+  const areaRecord = toAreaRecord({
+    id: areaId,
+    nome: existingArea ? existingArea.nome : payload.localizacao.trim(),
+    construtora: payload.construtora.trim() || "Sem construtora",
+    version: existingArea?.version ?? 1,
+    updated_at: new Date().toISOString(),
+  });
+  await targetDb.areas.put(areaRecord);
+
+  const polyKey = normalizeText(payload.poligonal);
+  const existingPoly = await targetDb.poligonais
+    .where("area_id")
+    .equals(areaId)
+    .filter((p) => p.poligonal_normalizada === polyKey)
+    .first();
+
+  if (!existingPoly) {
+    await targetDb.poligonais.put(
+      toPoligonalRecord({
+        id: generateUuid(),
+        area_id: areaId,
+        localizacao: areaRecord.nome,
+        poligonal: payload.poligonal.trim(),
+      }),
+    );
+  }
+
+  await engine.enqueueOperation({
+    op_type: "criar_cadastro",
+    entity_type: "area",
+    entity_id: areaId,
+    label: `Cadastro: ${payload.localizacao} · ${payload.poligonal}`,
+    payload,
+    expected_version: existingArea?.version ?? null,
+  });
+}
+
+export async function editLocalCadastroAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  payload: {
+    area_id: string;
+    localizacao_original: string;
+    poligonal_original: string;
+    localizacao: string;
+    poligonal: string;
+    construtora: string;
+  },
+): Promise<void> {
+  const oldAreaKey = normalizeArea(payload.localizacao_original);
+  const existingArea =
+    (await targetDb.areas.get(payload.area_id)) ||
+    (await targetDb.areas.where("nome_normalizado").equals(oldAreaKey).first());
+
+  const areaId = existingArea?.id || payload.area_id;
+  await targetDb.areas.put(
+    toAreaRecord({
+      id: areaId,
+      nome: payload.localizacao.trim(),
+      construtora: payload.construtora.trim() || "Sem construtora",
+      version: existingArea?.version ?? 1,
+      updated_at: new Date().toISOString(),
+    }),
+  );
+
+  const polys = await targetDb.poligonais.where("area_id").equals(areaId).toArray();
+  const oldPolyKey = normalizeText(payload.poligonal_original);
+  for (const p of polys) {
+    await targetDb.poligonais.put(
+      toPoligonalRecord({
+        ...p,
+        localizacao: payload.localizacao.trim(),
+        poligonal:
+          p.poligonal_normalizada === oldPolyKey ? payload.poligonal.trim() : p.poligonal,
+      }),
+    );
+  }
+
+  const selos = await targetDb.selos
+    .where("localizacao_normalizada")
+    .equals(oldAreaKey)
+    .toArray();
+  for (const s of selos) {
+    await targetDb.selos.put(
+      toSeloRecord({
+        ...s,
+        localizacao: payload.localizacao.trim(),
+        poligonal: s.poligonal_normalizada === oldPolyKey ? payload.poligonal.trim() : s.poligonal,
+      }),
+    );
+  }
+
+  await engine.enqueueOperation({
+    op_type: "editar_cadastro",
+    entity_type: "area",
+    entity_id: areaId,
+    label: `Editar cadastro: ${payload.localizacao} · ${payload.poligonal}`,
+    payload,
+    expected_version: existingArea?.version ?? null,
+    local_before: existingArea ? { ...existingArea } : null,
+  });
+}
+
+export async function createLocalVistoriaAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    data_visitoria: string;
+    efetivo: number;
+  },
+): Promise<void> {
+  const id = generateUuid();
+  const area = await targetDb.areas
+    .where("nome_normalizado")
+    .equals(normalizeArea(payload.localizacao))
+    .first();
+
+  await targetDb.visitorias.put(
+    toVistoriaRecord({
+      id,
+      area_id: area?.id ?? null,
+      localizacao: payload.localizacao,
+      poligonal: payload.poligonal,
+      efetivo: payload.efetivo,
+      data_visitoria: payload.data_visitoria,
+      version: 1,
+      _pending: true,
+    }),
+  );
+  await recordParRecente(targetDb, payload.localizacao, payload.poligonal);
+
+  await engine.enqueueOperation({
+    op_type: "registrar_vistoria",
+    entity_type: "vistoria",
+    entity_id: id,
+    label: `Vistoria (${payload.efetivo} p.): ${payload.localizacao} · ${payload.poligonal}`,
+    payload: { ...payload, id },
+    expected_version: null,
+  });
+}
+
+export async function createLocalSeloAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  payload: {
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+  },
+): Promise<SeloItem> {
+  const areaKey = normalizeArea(payload.localizacao);
+  const polyKey = normalizeText(payload.poligonal);
+  const sealKey = normalizeSeal(payload.numero_selo);
+
+  const dup = await targetDb.selos
+    .where("localizacao_normalizada")
+    .equals(areaKey)
+    .filter(
+      (s) =>
+        !s.deleted_at &&
+        s.status === "em_andamento" &&
+        s.poligonal_normalizada === polyKey &&
+        s.numero_selo_normalizado === sealKey,
+    )
+    .first();
+
+  if (dup) {
+    throw new Error(
+      `O selo ${dup.numero_selo} já está em andamento em ${dup.localizacao} (${dup.poligonal}).`,
+    );
+  }
+
+  const area = await targetDb.areas.where("nome_normalizado").equals(areaKey).first();
+  const id = generateUuid();
+  const record = toSeloRecord({
+    id,
+    area_id: area?.id ?? null,
+    numero_selo: payload.numero_selo.trim(),
+    localizacao: payload.localizacao.trim(),
+    poligonal: payload.poligonal.trim(),
+    data_inicio: payload.data_inicio,
+    data_fim: null,
+    status: "em_andamento",
+    pendencia: "",
+    version: 1,
+    _pending: true,
+  });
+
+  await targetDb.selos.put(record);
+  await recordParRecente(targetDb, payload.localizacao, payload.poligonal);
+
+  await engine.enqueueOperation({
+    op_type: "criar_selo",
+    entity_type: "selo",
+    entity_id: id,
+    label: `Novo selo ${payload.numero_selo} · ${payload.localizacao}`,
+    payload: { ...payload, id },
+    expected_version: null,
+  });
+
+  return record;
+}
+
+export async function updateLocalSeloAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  selo: SeloItem,
+  payload: { data_inicio: string; data_fim: string | null; pendencia: string },
+): Promise<void> {
+  const current = (await targetDb.selos.get(selo.id)) || toSeloRecord(selo);
+  const nextStatus = payload.data_fim ? "finalizado" : "em_andamento";
+
+  await targetDb.selos.put(
+    toSeloRecord({
+      ...current,
+      data_inicio: payload.data_inicio,
+      data_fim: payload.data_fim,
+      status: nextStatus,
+      pendencia: payload.pendencia,
+      _pending: true,
+    }),
+  );
+
+  await engine.enqueueOperation({
+    op_type: "atualizar_selo",
+    entity_type: "selo",
+    entity_id: current.id,
+    label: `${payload.data_fim ? "Finalizar" : "Atualizar"} selo ${current.numero_selo}`,
+    payload: {
+      id: current.id,
+      ...payload,
+    },
+    expected_version: current.version ?? 1,
+    local_before: {
+      id: current.id,
+      numero_selo: current.numero_selo,
+      data_inicio: current.data_inicio,
+      data_fim: current.data_fim,
+      status: current.status,
+      pendencia: current.pendencia,
+      version: current.version ?? 1,
+    },
+  });
+}
+
+export async function deleteLocalSeloAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  selo: SeloItem,
+): Promise<void> {
+  const current = await targetDb.selos.get(selo.id);
+  const pendingCreate = await targetDb.fila_operacoes
+    .filter((op) => op.entity_id === selo.id && op.op_type === "criar_selo")
+    .first();
+
+  await targetDb.selos.delete(selo.id);
+
+  // Se o selo nunca chegou ao servidor, basta limpar da fila local
+  if (pendingCreate) {
+    const related = await targetDb.fila_operacoes
+      .filter((op) => op.entity_id === selo.id)
+      .toArray();
+    for (const r of related) {
+      await targetDb.fila_operacoes.delete(r.client_op_id);
+    }
+    return;
+  }
+
+  await engine.enqueueOperation({
+    op_type: "excluir_selo",
+    entity_type: "selo",
+    entity_id: selo.id,
+    label: `Excluir selo ${selo.numero_selo}`,
+    payload: { id: selo.id },
+    expected_version: current?.version ?? selo.version ?? 1,
+  });
+}
+
+export async function updateLocalServicoSeloAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  item: ServicoSeloItem,
+  payload: {
+    modo: "somar" | "definir";
+    adicaoDelta?: number;
+    supressaoDelta?: number;
+    adicaoValor?: number | null;
+    supressaoValor?: number | null;
+    responsavel: string;
+  },
+): Promise<ServicoSeloItem> {
+  const itemId = item.id || `ss_row_${item.rowNumber}`;
+  const current = (await targetDb.servicos_selos.get(itemId)) || toServicoSeloRecord(item);
+
+  const nextAdicao =
+    payload.modo === "somar"
+      ? Math.round(((current.adicao ?? 0) + (payload.adicaoDelta ?? 0)) * 100) / 100
+      : (payload.adicaoValor ?? current.adicao ?? 0);
+
+  const nextSupressao =
+    payload.modo === "somar"
+      ? Math.round(((current.supressao ?? 0) + (payload.supressaoDelta ?? 0)) * 100) / 100
+      : (payload.supressaoValor ?? current.supressao ?? 0);
+
+  const now = new Date();
+  const dateBr = `${String(now.getDate()).padStart(2, "0")}/${String(now.getMonth() + 1).padStart(
+    2,
+    "0",
+  )}/${now.getFullYear()}`;
+  const timeBr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(
+    2,
+    "0",
+  )}`;
+  const logLine = `${dateBr} ${timeBr} | ${payload.responsavel} | Adição: ${nextAdicao} | Supressão: ${nextSupressao}`;
+
+  const updated = toServicoSeloRecord({
+    ...current,
+    adicao: nextAdicao,
+    supressao: nextSupressao,
+    dataRegistro: dateBr,
+    logRegistro: current.logRegistro ? `${logLine}\n${current.logRegistro}` : logLine,
+    _pending: true,
+  });
+
+  await targetDb.servicos_selos.put(updated);
+
+  await engine.enqueueOperation({
+    op_type: "atualizar_servico_selo",
+    entity_type: "servico_selo",
+    entity_id: updated.id,
+    label: `Serviço selo ${updated.seloConcatenado || updated.rowNumber} · ${payload.responsavel}`,
+    payload: {
+      id: updated.id,
+      ...payload,
+    },
+    expected_version: current.version ?? 1,
+    local_before: {
+      id: current.id,
+      adicao: current.adicao,
+      supressao: current.supressao,
+      dataRegistro: current.dataRegistro,
+      logRegistro: current.logRegistro,
+      version: current.version ?? 1,
+    },
+  });
+
+  return updated;
+}

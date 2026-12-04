@@ -19,6 +19,7 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
+import { queryOfflineServicosSelos, db } from "../db/dexieDb";
 import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import {
   GasApiError,
@@ -41,10 +42,23 @@ interface ServicosSelosViewProps {
   selosEmAndamento: SeloItem[];
   selosTodos?: SeloItem[];
   isConnected: boolean;
+  isOnline?: boolean;
+  defaultResponsavel?: string;
   supportsServicosSelos: boolean | null;
   servicosSelosParserVersion?: number | null;
   onMarkSupportsServicosSelos: (supported: boolean, parserVersion?: number | null) => void;
   onUpdateGasUrl: (nextUrl: string) => Promise<void>;
+  onUpdateServicoSelo?: (
+    item: ServicoSeloItem,
+    payload: {
+      modo: "somar" | "definir";
+      adicaoDelta?: number;
+      supressaoDelta?: number;
+      adicaoValor?: number | null;
+      supressaoValor?: number | null;
+      responsavel: string;
+    },
+  ) => Promise<ServicoSeloItem>;
   onSearchFocusChange?: (focused: boolean) => void;
 }
 
@@ -70,13 +84,18 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   selosEmAndamento,
   selosTodos = [],
   isConnected,
+  isOnline = true,
+  defaultResponsavel = "",
   supportsServicosSelos,
   servicosSelosParserVersion,
   onMarkSupportsServicosSelos,
   onUpdateGasUrl,
+  onUpdateServicoSelo,
   onSearchFocusChange,
 }) => {
-  const [responsavel, setResponsavel] = useState<string>(() => getStoredResponsavelLog());
+  const [responsavel, setResponsavel] = useState<string>(
+    () => getStoredResponsavelLog() || defaultResponsavel,
+  );
   const [localizacaoQuery, setLocalizacaoQuery] = useState("");
   const [showLocSuggestions, setShowLocSuggestions] = useState(false);
   const [poligonal, setPoligonal] = useState("");
@@ -300,11 +319,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     setShowLocSuggestions(false);
     setResultFilter("");
 
-    if (!isConnected) {
-      setSearchError("Conecte uma planilha do Google para pesquisar na aba 'serviços selos'.");
-      return;
-    }
-
     const locTrim = String(localizacaoQuery ?? "").trim();
     const polyTrim = String(poligonal ?? "").trim();
     const seloTrim = String(selo ?? "").trim();
@@ -316,6 +330,37 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     setSearching(true);
     try {
+      // 1. Consulta offline-first diretamente no IndexedDB (Dexie.js)
+      const localRes = await queryOfflineServicosSelos(db, {
+        localizacao: locTrim,
+        poligonal: polyTrim,
+        selo: seloTrim,
+        apenasCruzados: true,
+      });
+
+      const localTableHasData = (await db.servicos_selos.count()) > 0;
+
+      if (localRes.itens.length > 0 || !isOnline || (localTableHasData && !isConnected)) {
+        setResults(localRes.itens);
+        setTotalEncontrados(localRes.totalEncontrados ?? localRes.itens.length);
+        setSelosCruzadosAba(localRes.selosEncontradosNaAbaSelos || []);
+        setSheetNameFound(localRes.aba || "serviços selos");
+        setDetectedCols(localRes.colunasDetectadas);
+        setHasSearched(true);
+        return;
+      }
+
+      // 2. Se ainda não houver itens no Dexie e houver URL GAS conectada online, consulta backup GAS
+      if (!isConnected) {
+        setResults(localRes.itens);
+        setTotalEncontrados(localRes.totalEncontrados ?? 0);
+        setSelosCruzadosAba(localRes.selosEncontradosNaAbaSelos || []);
+        setSheetNameFound("serviços selos");
+        setDetectedCols(localRes.colunasDetectadas);
+        setHasSearched(true);
+        return;
+      }
+
       const res = await searchServicosSelos(
         {
           localizacao: locTrim,
@@ -354,7 +399,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           setShowScriptHelper(true);
           onMarkSupportsServicosSelos(false, null);
           setSearchError(
-            "Sua planilha ainda está com uma versão anterior do Apps Script. Copie e implante o Apps Script v2.4 abaixo (via Gerenciar implantações > Editar > Nova versão).",
+            "Sua planilha ainda está com uma versão anterior do Apps Script. Copie e implante o Apps Script atualizado abaixo.",
           );
         }
       } else {
@@ -466,37 +511,44 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     setSavingRow(true);
     try {
-      const updated = await updateServicoSeloRow(
-        activeItem.rowNumber,
-        {
-          modo: editMode,
-          ...(editMode === "somar"
-            ? {
-                adicaoDelta: addNum ?? 0,
-                supressaoDelta: supNum ?? 0,
-              }
-            : {
-                adicaoValor: addNum,
-                supressaoValor: supNum,
-              }),
-          responsavel: respTrim,
-        },
-        gasUrl,
-      );
+      const updatePayload = {
+        modo: editMode,
+        ...(editMode === "somar"
+          ? {
+              adicaoDelta: addNum ?? 0,
+              supressaoDelta: supNum ?? 0,
+            }
+          : {
+              adicaoValor: addNum,
+              supressaoValor: supNum,
+            }),
+        responsavel: respTrim,
+      };
+
+      const updated =
+        onUpdateServicoSelo && activeItem.id
+          ? await onUpdateServicoSelo(activeItem, updatePayload)
+          : await updateServicoSeloRow(activeItem.rowNumber, updatePayload, gasUrl);
 
       setResults((prev) =>
-        prev.map((row) => (row.rowNumber === updated.rowNumber ? updated : row)),
+        prev.map((row) =>
+          (row.id && updated.id ? row.id === updated.id : row.rowNumber === updated.rowNumber)
+            ? updated
+            : row,
+        ),
       );
       setActiveItem(null);
       setSuccessNotice(
-        `Linha ${updated.rowNumber} atualizada. Fórmulas da planilha recalculadas e log gravado.`,
+        onUpdateServicoSelo && activeItem.id
+          ? `Lançamento salvo localmente${isOnline ? " e sincronizado" : " na fila offline"} com log.`
+          : `Linha ${updated.rowNumber} atualizada. Fórmulas da planilha recalculadas e log gravado.`,
       );
       window.setTimeout(() => setSuccessNotice(null), 5000);
     } catch (err) {
       setModalError(
         err instanceof Error
           ? err.message
-          : "Não foi possível gravar adição/supressão na planilha.",
+          : "Não foi possível gravar adição/supressão.",
       );
     } finally {
       setSavingRow(false);
@@ -1013,7 +1065,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 const campos = [item.colM, item.colO, item.colP, item.colQ];
                 return (
                   <article
-                    key={item.rowNumber}
+                    key={item.id || item.rowNumber}
                     className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5"
                   >
                     {/* Status do cruzamento com a aba Selos */}
@@ -1033,6 +1085,18 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                           Não cadastrado na aba Selos
                         </span>
                       )}
+
+                      {item._conflict ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>Conflito de versão</span>
+                        </span>
+                      ) : item._pending ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>Na fila</span>
+                        </span>
+                      ) : null}
                     </div>
 
                     {/* Grid 2x2 com colunas M, O, P, Q */}

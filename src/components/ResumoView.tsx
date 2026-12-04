@@ -7,9 +7,9 @@ import {
   RefreshCw,
   Share2,
 } from "lucide-react";
+import { computeOfflineResumo, db } from "../db/dexieDb";
 import type { AreaItem, ResumoResponse, SeloItem } from "../types/checklist";
 import {
-  fetchResumo,
   firstDayOfMonthIso,
   formatDateBR,
   normalizeArea,
@@ -26,6 +26,7 @@ interface ResumoViewProps {
   areas: AreaItem[];
   selosEmAndamento: SeloItem[];
   isConnected: boolean;
+  syncVersion?: number;
   onOpenSetup: () => void;
 }
 
@@ -34,6 +35,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   areas,
   selosEmAndamento,
   isConnected,
+  syncVersion = 0,
   onOpenSetup,
 }) => {
   const [inicio, setInicio] = useState(firstDayOfMonthIso);
@@ -46,24 +48,25 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [exportingPdf, setExportingPdf] = useState(false);
 
   const loadResumo = useCallback(async () => {
-    if (!isConnected) return;
     setLoading(true);
     setError("");
     try {
-      const res = await fetchResumo(inicio, fim, construtora || undefined);
+      const res = await computeOfflineResumo(db, {
+        inicio,
+        fim,
+        construtora: construtora || undefined,
+      });
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao carregar resumo.");
+      setError(err instanceof Error ? err.message : "Erro ao calcular resumo local.");
     } finally {
       setLoading(false);
     }
-  }, [inicio, fim, construtora, isConnected]);
+  }, [inicio, fim, construtora]);
 
   useEffect(() => {
-    if (isConnected) {
-      void loadResumo();
-    }
-  }, [isConnected, loadResumo]);
+    void loadResumo();
+  }, [loadResumo, areas, selosEmAndamento, syncVersion]);
 
   const formatDecimal = (value: number | null | undefined, digits = 2) => {
     if (value === null || value === undefined || Number.isNaN(value)) return "—";
@@ -204,7 +207,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             Resumo
           </h1>
           <p className="text-sm text-slate-600 max-w-2xl">
-            Resumo total do período e detalhamento por localização, pronto para envio em PDF.
+            Resumo total do período e detalhamento por localização, calculado localmente (funciona offline) e pronto para envio em PDF.
           </p>
         </div>
 
@@ -239,26 +242,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         </div>
       )}
 
-      {!isConnected && (
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-base font-bold text-slate-900">
-              Conecte o Google Planilhas para consultar o histórico
-            </h2>
-            <p className="text-sm text-slate-600">
-              O resumo consolida selos finalizados e visitorias gravados na sua planilha.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenSetup}
-            className="h-12 px-5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] text-white text-sm font-semibold whitespace-nowrap shrink-0"
-          >
-            Atualizar dados
-          </button>
-        </div>
-      )}
-
       {/* Filtros */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
@@ -268,17 +251,18 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </p>
             <h2 className="text-base font-bold text-slate-900">Período</h2>
           </div>
-          {isConnected && (
-            <button
-              type="button"
-              onClick={() => void loadResumo()}
-              disabled={loading}
-              className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2 disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>{loading ? "Atualizando..." : "Atualizar"}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (isConnected) onOpenSetup();
+              void loadResumo();
+            }}
+            disabled={loading}
+            className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <span>{loading ? "Atualizando..." : "Atualizar"}</span>
+          </button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

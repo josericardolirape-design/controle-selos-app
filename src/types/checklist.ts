@@ -1,7 +1,30 @@
+export type UserRole = "operador" | "administrador";
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  nome: string;
+  role: UserRole;
+  ativo: boolean;
+}
+
 export interface AreaItem {
   id: string;
   nome: string;
   construtora: string;
+  version?: number;
+  legacy_id?: string | null;
+  updated_at?: string;
+}
+
+export interface PoligonalItem {
+  id: string;
+  area_id: string;
+  localizacao: string;
+  poligonal: string;
+  version?: number;
+  legacy_id?: string | null;
+  updated_at?: string;
 }
 
 export interface ParRecente {
@@ -11,6 +34,7 @@ export interface ParRecente {
 
 export interface SeloItem {
   id: string;
+  area_id?: string | null;
   numero_selo: string;
   localizacao: string;
   poligonal: string;
@@ -18,15 +42,26 @@ export interface SeloItem {
   data_fim: string | null;
   status: "em_andamento" | "finalizado";
   pendencia: string;
+  deleted_at?: string | null;
+  version?: number;
+  legacy_id?: string | null;
+  updated_at?: string;
   _pending?: boolean;
+  _conflict?: boolean;
 }
 
 export interface VistoriaItem {
   id: string;
+  area_id?: string | null;
   localizacao: string;
   poligonal: string;
   efetivo: number;
   data_visitoria: string;
+  deleted_at?: string | null;
+  version?: number;
+  legacy_id?: string | null;
+  updated_at?: string;
+  _pending?: boolean;
 }
 
 export interface ResumoGeral {
@@ -75,6 +110,8 @@ export interface ServicoSeloCampo {
 }
 
 export interface ServicoSeloItem {
+  id?: string;
+  selo_id?: string | null;
   rowNumber: number;
   colunaG?: string;
   poligonalTratada?: string;
@@ -97,6 +134,10 @@ export interface ServicoSeloItem {
   supressaoTitulo: string;
   dataRegistro: string;
   logRegistro: string;
+  version?: number;
+  updated_at?: string;
+  _pending?: boolean;
+  _conflict?: boolean;
 }
 
 export interface ServicoSeloBuscaResponse {
@@ -122,7 +163,36 @@ export type QueuedOpType =
   | "registrar_vistoria"
   | "criar_selo"
   | "atualizar_selo"
-  | "excluir_selo";
+  | "excluir_selo"
+  | "atualizar_servico_selo";
+
+export type SyncEntityType =
+  | "area"
+  | "poligonal"
+  | "selo"
+  | "vistoria"
+  | "servico_selo";
+
+export type SyncOpStatus = "pendente" | "enviando" | "conflito" | "erro";
+
+export interface SyncOutboxItem {
+  client_op_id: string;
+  op_type: QueuedOpType;
+  entity_type: SyncEntityType;
+  entity_id: string;
+  label: string;
+  payload: Record<string, unknown>;
+  expected_version: number | null;
+  local_before?: Record<string, unknown> | null;
+  server_snapshot?: Record<string, unknown> | null;
+  server_version?: number | null;
+  attempts: number;
+  next_retry_at: number;
+  created_at: string;
+  status: SyncOpStatus;
+  error_message?: string;
+  error_code?: string;
+}
 
 export interface QueuedOperation {
   localId: string;
@@ -132,7 +202,8 @@ export interface QueuedOperation {
   method: "POST" | "PATCH" | "DELETE";
   payload: Record<string, unknown>;
   createdAt: string;
-  status: "pendente" | "enviando" | "erro";
+  status: "pendente" | "enviando" | "erro" | "conflito";
+  attempts?: number;
   errorMessage?: string;
   errorCode?: string;
 }
@@ -148,4 +219,14 @@ export interface LocalCacheState {
   servicosSelosParserVersion?: number | null;
   lastSyncedAt: string | null;
   supportsBatch: boolean | null;
+}
+
+export interface SyncStatusState {
+  online: boolean;
+  syncing: boolean;
+  pendingCount: number;
+  conflictCount: number;
+  errorCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
 }

@@ -1,56 +1,223 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckSquare,
+  CloudOff,
   ListChecks,
   PieChart,
   RefreshCw,
+  Wifi,
   Wrench,
 } from "lucide-react";
+import { AuthLoginView } from "./components/AuthLoginView";
 import { ChecklistView } from "./components/ChecklistView";
+import { ConflictResolutionModal } from "./components/ConflictResolutionModal";
+import { PWAInstallButton } from "./components/PWAInstallButton";
 import { ResumoView } from "./components/ResumoView";
 import { ServicosSelosView } from "./components/ServicosSelosView";
+import { SyncQueueView } from "./components/SyncQueueView";
 import {
-  GasApiError,
-  fetchBootstrapOrLegacy,
-  fetchPoligonais,
-  fetchSelos,
-  gasPost,
+  db,
+  loadLocalSnapshot,
+  migrateLegacyLocalStorageIfNeeded,
+} from "./db/dexieDb";
+import { getSupabaseClient, isSupabaseConfigured } from "./lib/supabaseClient";
+import {
+  fetchAndCacheProfile,
+  restorePersistedAuth,
+  signOutUser,
+} from "./services/authService";
+import {
   getStoredGasUrl,
-  loadCache,
-  loadQueue,
-  normalizeArea,
-  normalizeSeal,
-  normalizeText,
-  saveCache,
-  saveQueue,
   setStoredGasUrl,
 } from "./services/checklistClient";
+import {
+  OfflineFirstSyncEngine,
+  createLocalCadastroAndEnqueue,
+  createLocalSeloAndEnqueue,
+  createLocalVistoriaAndEnqueue,
+  createSupabaseSyncTransport,
+  deleteLocalSeloAndEnqueue,
+  editLocalCadastroAndEnqueue,
+  updateLocalSeloAndEnqueue,
+  updateLocalServicoSeloAndEnqueue,
+} from "./services/syncEngine";
 import type {
-  AreaItem,
   LocalCacheState,
-  QueuedOperation,
   SeloItem,
+  ServicoSeloItem,
+  SyncOutboxItem,
+  SyncStatusState,
+  UserProfile,
 } from "./types/checklist";
 
-type ActiveTab = "checklist" | "resumo" | "servicos_selos";
+type ActiveTab = "checklist" | "resumo" | "servicos_selos" | "sync";
+
+const INITIAL_CACHE: LocalCacheState = {
+  areas: [],
+  construtoras: [],
+  poligonaisPorArea: {},
+  pares: [],
+  selosEmAndamento: [],
+  selosTodos: [],
+  supportsServicosSelos: true,
+  servicosSelosParserVersion: 3,
+  lastSyncedAt: null,
+  supportsBatch: true,
+};
 
 export default function App() {
+  const supabaseReady = isSupabaseConfigured();
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
-  const [gasUrl, setGasUrl] = useState<string>(() => getStoredGasUrl());
-  const [cache, setCache] = useState<LocalCacheState>(() => loadCache());
-  const [queue, setQueue] = useState<QueuedOperation[]>(() => loadQueue());
-  const [isSyncing, setIsSyncing] = useState(false);
-  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [localDemoMode, setLocalDemoMode] = useState(false);
+
+  const [gasUrl, setGasUrl] = useState<string>(() => {
+    const envBackup = (import.meta.env.VITE_GAS_BACKUP_URL as string | undefined)?.trim();
+    return envBackup || getStoredGasUrl();
+  });
+
+  const [cache, setCache] = useState<LocalCacheState>(INITIAL_CACHE);
+  const [outbox, setOutbox] = useState<SyncOutboxItem[]>([]);
+  const [syncVersion, setSyncVersion] = useState(0);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== "undefined" ? navigator.onLine : true,
+  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>({
+    online: typeof navigator !== "undefined" ? navigator.onLine : true,
+    syncing: false,
+    pendingCount: 0,
+    conflictCount: 0,
+    errorCount: 0,
+    lastSyncedAt: null,
+    lastError: null,
+  });
+  const [showConflictModal, setShowConflictModal] = useState(false);
+
   const [isLocationSearching, setIsLocationSearching] = useState(false);
   const [isInputFocused, setIsInputFocused] = useState(false);
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
-
-  const syncingRef = useRef(false);
   const blurTimerRef = useRef<number | null>(null);
-  const isConnected = Boolean(gasUrl.trim());
+
   const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
 
-  // Retract mobile bottom nav when typing or when virtual keyboard opens
+  const syncEngine = useMemo(
+    () =>
+      new OfflineFirstSyncEngine({
+        db,
+        getTransport: () => {
+          const client = getSupabaseClient();
+          return client ? createSupabaseSyncTransport(client) : null;
+        },
+        isOnline: () => (typeof navigator !== "undefined" ? navigator.onLine : true),
+      }),
+    [],
+  );
+
+  const refreshFromDexie = useCallback(async () => {
+    const [snapshot, items, status] = await Promise.all([
+      loadLocalSnapshot(db),
+      syncEngine.listOutbox(),
+      syncEngine.getStatus(),
+    ]);
+    setCache(snapshot);
+    setOutbox(items);
+    setSyncStatus(status);
+    setSyncVersion((v) => v + 1);
+  }, [syncEngine]);
+
+  // Monitora conectividade real do navegador
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      void syncEngine.syncNow().then(() => refreshFromDexie());
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      void syncEngine.getStatus().then(setSyncStatus);
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [syncEngine, refreshFromDexie]);
+
+  // Inscreve atualizações de status da fila / motor de sincronização
+  useEffect(() => {
+    return syncEngine.subscribe(() => {
+      void Promise.all([syncEngine.listOutbox(), syncEngine.getStatus()]).then(
+        ([items, status]) => {
+          setOutbox(items);
+          setSyncStatus(status);
+        },
+      );
+    });
+  }, [syncEngine]);
+
+  // Restaura sessão offline-first + migra eventual cache legado do localStorage para Dexie
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      await migrateLegacyLocalStorageIfNeeded(db);
+      await refreshFromDexie();
+      const { profile } = await restorePersistedAuth();
+      if (!active) return;
+      setUserProfile(profile);
+      setAuthChecking(false);
+
+      if (profile && navigator.onLine && supabaseReady) {
+        await syncEngine.syncNow();
+        if (active) await refreshFromDexie();
+      }
+    })();
+
+    const client = getSupabaseClient();
+    if (!client) return;
+    const { data: subscription } = client.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT" || !session) {
+        setUserProfile(null);
+      } else if (session) {
+        void fetchAndCacheProfile(session).then((prof) => {
+          setUserProfile(prof);
+        });
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.subscription.unsubscribe();
+    };
+  }, [refreshFromDexie, syncEngine, supabaseReady]);
+
+  // Sincronização automática ao retornar ao primeiro plano (foreground) e retry periódico
+  useEffect(() => {
+    const canSync = supabaseReady && Boolean(userProfile);
+    if (!canSync) return;
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && navigator.onLine) {
+        void syncEngine.syncNow().then(() => refreshFromDexie());
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      if (navigator.onLine && (syncStatus.pendingCount > 0 || syncStatus.errorCount > 0)) {
+        void syncEngine.syncNow().then(() => refreshFromDexie());
+      }
+    }, 30_000);
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, [supabaseReady, userProfile, syncEngine, refreshFromDexie, syncStatus.pendingCount, syncStatus.errorCount]);
+
+  // Recolhe barra inferior móvel quando teclado abre
   useEffect(() => {
     const isEditableElement = (el: EventTarget | null): el is HTMLElement => {
       if (!(el instanceof HTMLElement)) return false;
@@ -105,353 +272,31 @@ export default function App() {
     return () => vv.removeEventListener("resize", handleResize);
   }, []);
 
-  // Persist cache & queue automatically
-  useEffect(() => {
-    saveCache(cache);
-  }, [cache]);
-
-  useEffect(() => {
-    saveQueue(queue);
-  }, [queue]);
-
-  const refreshAllFromSheet = useCallback(
-    async (overrideUrl?: string) => {
-      const effectiveConnected = Boolean((overrideUrl ?? gasUrl).trim());
-      if (!effectiveConnected) return;
-      setIsSyncing(true);
-      try {
-        const nextCache = await fetchBootstrapOrLegacy(cache, overrideUrl);
-        setCache(nextCache);
-      } catch (err) {
-        setSyncNotice(err instanceof Error ? err.message : "Erro ao atualizar dados da planilha.");
-        window.setTimeout(() => setSyncNotice(null), 5000);
-      } finally {
-        setIsSyncing(false);
-      }
+  const triggerSync = useCallback(
+    async (forceRetryAll = false) => {
+      await syncEngine.syncNow({ forceRetryAll });
+      await refreshFromDexie();
     },
-    [gasUrl, cache],
+    [syncEngine, refreshFromDexie],
   );
 
-  const handleUpdateGasUrl = useCallback(
-    async (nextUrl: string) => {
-      const cleaned = nextUrl.trim();
-      setStoredGasUrl(cleaned);
-      setGasUrl(cleaned);
-      await refreshAllFromSheet(cleaned);
-    },
-    [refreshAllFromSheet],
-  );
+  const handleUpdateGasBackupUrl = useCallback((nextUrl: string) => {
+    const cleaned = nextUrl.trim();
+    setStoredGasUrl(cleaned);
+    setGasUrl(cleaned);
+  }, []);
 
-  // Initial load on mount when connected
-  useEffect(() => {
-    if (!isConnected) return;
-    void fetchBootstrapOrLegacy(loadCache())
-      .then((next) => setCache(next))
-      .catch(() => {
-        // silent background load failure keeps local cache usable
-      });
-  }, [isConnected]);
-
-  // Background queue flusher (supports v2 /api/batch and automatic v1 fallback)
-  const flushQueue = useCallback(
-    async (explicitQueue?: QueuedOperation[]) => {
-      if (!isConnected || syncingRef.current) return;
-      const currentQueue = explicitQueue ?? loadQueue();
-      const pending = currentQueue.filter((q) => q.status === "pendente" || q.status === "erro");
-      if (pending.length === 0) return;
-
-      syncingRef.current = true;
-      setIsSyncing(true);
-
-      const idMap = new Map<string, string>();
-      const rewriteRoute = (route: string) => {
-        for (const [tempId, realId] of idMap.entries()) {
-          if (route.includes(tempId)) {
-            return route.replace(tempId, realId);
-          }
-        }
-        return route;
-      };
-
-      const remaining: QueuedOperation[] = [];
-      let usedBatch = cache.supportsBatch === true;
-
-      try {
-        if (usedBatch && pending.length > 1) {
-          const ops = pending.map((op) => ({
-            route: rewriteRoute(op.route),
-            method: op.method,
-            payload: op.payload,
-          }));
-          try {
-            const batchRes = await gasPost<{
-              ok: true;
-              results: Array<{
-                index: number;
-                ok: boolean;
-                result?: { selo?: SeloItem; area?: AreaItem };
-                error?: { message: string; code: string };
-              }>;
-            }>("/api/batch", "POST", { operacoes: ops });
-
-            batchRes.results.forEach((entry, idx) => {
-              const op = pending[idx];
-              if (!entry.ok) {
-                remaining.push({
-                  ...op,
-                  status: "erro",
-                  errorMessage: entry.error?.message || "Erro ao sincronizar.",
-                  errorCode: entry.error?.code,
-                });
-              } else if (op.type === "criar_selo" && entry.result?.selo) {
-                const realSelo = entry.result.selo;
-                setCache((prev) => ({
-                  ...prev,
-                  selosEmAndamento: prev.selosEmAndamento.map((s) =>
-                    normalizeArea(s.localizacao) === normalizeArea(realSelo.localizacao) &&
-                    normalizeText(s.poligonal) === normalizeText(realSelo.poligonal) &&
-                    normalizeSeal(s.numero_selo) === normalizeSeal(realSelo.numero_selo)
-                      ? { ...realSelo, _pending: false }
-                      : s,
-                  ),
-                }));
-              }
-            });
-            setQueue(remaining);
-            return;
-          } catch (err) {
-            if (err instanceof GasApiError && err.code === "not_found") {
-              usedBatch = false;
-              setCache((prev) => ({ ...prev, supportsBatch: false }));
-            } else {
-              throw err;
-            }
-          }
-        }
-
-        // Sequential execution (for single item or v1 backend)
-        for (let i = 0; i < pending.length; i += 1) {
-          const op = pending[i];
-          const targetRoute = rewriteRoute(op.route);
-          try {
-            const res = await gasPost<{
-              ok: true;
-              selo?: SeloItem;
-              area?: AreaItem;
-            }>(targetRoute, op.method, op.payload);
-
-            if (op.type === "criar_selo" && res.selo) {
-              const realSelo = res.selo;
-              const tempId = (op.payload._tempId as string | undefined) || "";
-              if (tempId) idMap.set(tempId, realSelo.id);
-              setCache((prev) => ({
-                ...prev,
-                selosEmAndamento: prev.selosEmAndamento.map((s) =>
-                  s.id === tempId ||
-                  (normalizeArea(s.localizacao) === normalizeArea(realSelo.localizacao) &&
-                    normalizeText(s.poligonal) === normalizeText(realSelo.poligonal) &&
-                    normalizeSeal(s.numero_selo) === normalizeSeal(realSelo.numero_selo))
-                    ? { ...realSelo, _pending: false }
-                    : s,
-                ),
-              }));
-            } else if (op.type === "atualizar_selo" && res.selo) {
-              const updated = res.selo;
-              setCache((prev) => ({
-                ...prev,
-                selosEmAndamento:
-                  updated.status === "finalizado"
-                    ? prev.selosEmAndamento.filter((s) => s.id !== updated.id)
-                    : prev.selosEmAndamento.map((s) =>
-                        s.id === updated.id ? { ...updated, _pending: false } : s,
-                      ),
-              }));
-            } else if (op.type === "criar_cadastro" && res.area) {
-              const savedArea = res.area;
-              setCache((prev) => {
-                const filtered = prev.areas.filter(
-                  (a) => normalizeArea(a.nome) !== normalizeArea(savedArea.nome),
-                );
-                return {
-                  ...prev,
-                  areas: [...filtered, savedArea].sort((a, b) =>
-                    a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }),
-                  ),
-                };
-              });
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : "Falha ao enviar para a planilha.";
-            const code = err instanceof GasApiError ? err.code : "storage_error";
-            remaining.push({
-              ...op,
-              route: targetRoute,
-              status: "erro",
-              errorMessage: msg,
-              errorCode: code,
-            });
-          }
-        }
-        setQueue(remaining);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Erro de conexão ao sincronizar.";
-        setQueue(
-          pending.map((op) => ({
-            ...op,
-            status: "erro",
-            errorMessage: msg,
-          })),
-        );
-      } finally {
-        syncingRef.current = false;
-        setIsSyncing(false);
-      }
-    },
-    [isConnected, cache.supportsBatch],
-  );
-
-  // Auto-flush queue when coming back online
-  useEffect(() => {
-    const onOnline = () => {
-      if (isConnected) void flushQueue();
-    };
-    window.addEventListener("online", onOnline);
-    return () => window.removeEventListener("online", onOnline);
-  }, [isConnected, flushQueue]);
-
-  const enqueueAndFlush = useCallback(
-    (op: Omit<QueuedOperation, "localId" | "createdAt" | "status">) => {
-      const fullOp: QueuedOperation = {
-        ...op,
-        localId: crypto.randomUUID ? crypto.randomUUID() : `op_${Date.now()}_${Math.random()}`,
-        createdAt: new Date().toISOString(),
-        status: "pendente",
-      };
-      const nextQueue = [...loadQueue(), fullOp];
-      saveQueue(nextQueue);
-      setQueue(nextQueue);
-      if (isConnected && navigator.onLine) {
-        void flushQueue(nextQueue);
-      }
-    },
-    [isConnected, flushQueue],
-  );
-
-  const handleRefreshPoligonais = useCallback(
-    async (localizacao: string) => {
-      if (!isConnected) return;
-      try {
-        const polys = await fetchPoligonais(localizacao);
-        const areaKey = normalizeArea(localizacao);
-        setCache((prev) => ({
-          ...prev,
-          poligonaisPorArea: {
-            ...prev.poligonaisPorArea,
-            [areaKey]: polys,
-          },
-        }));
-      } catch {
-        // ignore background refresh errors
-      }
-    },
-    [isConnected],
-  );
-
-  const handleRefreshSelos = useCallback(
-    async (localizacao: string, poligonal: string) => {
-      if (!isConnected) return;
-      try {
-        const remoteSelos = await fetchSelos(localizacao, poligonal);
-        const areaKey = normalizeArea(localizacao);
-        const polyKey = normalizeText(poligonal);
-        setCache((prev) => {
-          const others = prev.selosEmAndamento.filter(
-            (s) =>
-              normalizeArea(s.localizacao) !== areaKey || normalizeText(s.poligonal) !== polyKey,
-          );
-          const pendingLocal = prev.selosEmAndamento.filter(
-            (s) =>
-              s._pending &&
-              normalizeArea(s.localizacao) === areaKey &&
-              normalizeText(s.poligonal) === polyKey &&
-              !remoteSelos.some(
-                (r) => normalizeSeal(r.numero_selo) === normalizeSeal(s.numero_selo),
-              ),
-          );
-          return {
-            ...prev,
-            selosEmAndamento: [...others, ...remoteSelos, ...pendingLocal],
-          };
-        });
-      } catch {
-        // ignore background refresh errors
-      }
-    },
-    [isConnected],
-  );
-
+  // Handlers CRUD offline-first (Dexie + Fila Outbox + Sync em segundo plano)
   const handleCreateCadastro = async (payload: {
     localizacao: string;
     poligonal: string;
     construtora: string;
   }) => {
-    const areaKey = normalizeArea(payload.localizacao);
-    const existing = cache.areas.find((a) => normalizeArea(a.nome) === areaKey);
-    if (
-      existing &&
-      existing.construtora !== "Sem construtora" &&
-      normalizeText(existing.construtora) !== normalizeText(payload.construtora)
-    ) {
-      throw new Error(
-        `A localização ${existing.nome} já está vinculada à construtora ${existing.construtora}.`,
-      );
+    await createLocalCadastroAndEnqueue(db, syncEngine, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
     }
-
-    setCache((prev) => {
-      const nextAreas = existing
-        ? prev.areas.map((a) =>
-            normalizeArea(a.nome) === areaKey
-              ? { ...a, construtora: payload.construtora }
-              : a,
-          )
-        : [
-            ...prev.areas,
-            {
-              id: `temp_area_${Date.now()}`,
-              nome: payload.localizacao,
-              construtora: payload.construtora,
-            },
-          ].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }));
-
-      const currentPolys = prev.poligonaisPorArea[areaKey] || [];
-      const hasPoly = currentPolys.some(
-        (p) => normalizeText(p) === normalizeText(payload.poligonal),
-      );
-      const nextPolys = hasPoly
-        ? currentPolys
-        : [...currentPolys, payload.poligonal].sort((a, b) =>
-            a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
-          );
-
-      const nextCompanies = Array.from(
-        new Set([...prev.construtoras, payload.construtora]),
-      ).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
-
-      return {
-        ...prev,
-        areas: nextAreas,
-        construtoras: nextCompanies,
-        poligonaisPorArea: { ...prev.poligonaisPorArea, [areaKey]: nextPolys },
-      };
-    });
-
-    enqueueAndFlush({
-      type: "criar_cadastro",
-      label: `Cadastro: ${payload.localizacao} · ${payload.poligonal}`,
-      route: "/api/cadastros",
-      method: "POST",
-      payload,
-    });
   };
 
   const handleEditCadastro = async (payload: {
@@ -462,50 +307,11 @@ export default function App() {
     poligonal: string;
     construtora: string;
   }) => {
-    const oldAreaKey = normalizeArea(payload.localizacao_original);
-    const newAreaKey = normalizeArea(payload.localizacao);
-
-    setCache((prev) => {
-      const nextAreas = prev.areas.map((a) =>
-        a.id === payload.area_id || normalizeArea(a.nome) === oldAreaKey
-          ? { ...a, nome: payload.localizacao, construtora: payload.construtora }
-          : a,
-      );
-      const oldPolys = prev.poligonaisPorArea[oldAreaKey] || [];
-      const updatedPolys = oldPolys.map((p) =>
-        normalizeText(p) === normalizeText(payload.poligonal_original) ? payload.poligonal : p,
-      );
-      const nextMap = { ...prev.poligonaisPorArea };
-      if (oldAreaKey !== newAreaKey) delete nextMap[oldAreaKey];
-      nextMap[newAreaKey] = updatedPolys;
-
-      const nextSelos = prev.selosEmAndamento.map((s) =>
-        normalizeArea(s.localizacao) === oldAreaKey
-          ? {
-              ...s,
-              localizacao: payload.localizacao,
-              poligonal:
-                normalizeText(s.poligonal) === normalizeText(payload.poligonal_original)
-                  ? payload.poligonal
-                  : s.poligonal,
-            }
-          : s,
-      );
-      return {
-        ...prev,
-        areas: nextAreas,
-        poligonaisPorArea: nextMap,
-        selosEmAndamento: nextSelos,
-      };
-    });
-
-    enqueueAndFlush({
-      type: "editar_cadastro",
-      label: `Editar cadastro: ${payload.localizacao} · ${payload.poligonal}`,
-      route: "/api/cadastros",
-      method: "PATCH",
-      payload,
-    });
+    await editLocalCadastroAndEnqueue(db, syncEngine, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
+    }
   };
 
   const handleRegistrarVistoria = async (payload: {
@@ -514,28 +320,11 @@ export default function App() {
     data_visitoria: string;
     efetivo: number;
   }) => {
-    setCache((prev) => {
-      const filteredPares = prev.pares.filter(
-        (p) =>
-          normalizeArea(p.localizacao) !== normalizeArea(payload.localizacao) ||
-          normalizeText(p.poligonal) !== normalizeText(payload.poligonal),
-      );
-      return {
-        ...prev,
-        pares: [
-          { localizacao: payload.localizacao, poligonal: payload.poligonal },
-          ...filteredPares,
-        ].slice(0, 12),
-      };
-    });
-
-    enqueueAndFlush({
-      type: "registrar_vistoria",
-      label: `Vistoria (${payload.efetivo} p.): ${payload.localizacao} · ${payload.poligonal}`,
-      route: "/api/visitorias",
-      method: "POST",
-      payload,
-    });
+    await createLocalVistoriaAndEnqueue(db, syncEngine, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
+    }
   };
 
   const handleCriarSelo = async (payload: {
@@ -544,135 +333,106 @@ export default function App() {
     poligonal: string;
     data_inicio: string;
   }) => {
-    const areaKey = normalizeArea(payload.localizacao);
-    const polyKey = normalizeText(payload.poligonal);
-    const sealKey = normalizeSeal(payload.numero_selo);
-
-    const dup = cache.selosEmAndamento.find(
-      (s) =>
-        normalizeArea(s.localizacao) === areaKey &&
-        normalizeText(s.poligonal) === polyKey &&
-        normalizeSeal(s.numero_selo) === sealKey,
-    );
-    if (dup) {
-      throw new Error(
-        `O selo ${dup.numero_selo} já está em andamento em ${dup.localizacao} (${dup.poligonal}).`,
-      );
+    await createLocalSeloAndEnqueue(db, syncEngine, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
     }
-
-    const tempId = `temp_selo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const newSeal: SeloItem = {
-      id: tempId,
-      numero_selo: payload.numero_selo,
-      localizacao: payload.localizacao,
-      poligonal: payload.poligonal,
-      data_inicio: payload.data_inicio,
-      data_fim: null,
-      status: "em_andamento",
-      pendencia: "",
-      _pending: true,
-    };
-
-    setCache((prev) => {
-      const filteredPares = prev.pares.filter(
-        (p) => normalizeArea(p.localizacao) !== areaKey || normalizeText(p.poligonal) !== polyKey,
-      );
-      return {
-        ...prev,
-        selosEmAndamento: [...prev.selosEmAndamento, newSeal],
-        pares: [
-          { localizacao: payload.localizacao, poligonal: payload.poligonal },
-          ...filteredPares,
-        ].slice(0, 12),
-      };
-    });
-
-    enqueueAndFlush({
-      type: "criar_selo",
-      label: `Novo selo ${payload.numero_selo} · ${payload.localizacao}`,
-      route: "/api/selos",
-      method: "POST",
-      payload: { ...payload, _tempId: tempId },
-    });
   };
 
   const handleAtualizarSelo = async (
     selo: SeloItem,
     payload: { data_inicio: string; data_fim: string | null; pendencia: string },
   ) => {
-    const nextStatus = payload.data_fim ? "finalizado" : "em_andamento";
-
-    setCache((prev) => ({
-      ...prev,
-      selosEmAndamento:
-        nextStatus === "finalizado"
-          ? prev.selosEmAndamento.filter((s) => s.id !== selo.id)
-          : prev.selosEmAndamento.map((s) =>
-              s.id === selo.id
-                ? {
-                    ...s,
-                    data_inicio: payload.data_inicio,
-                    data_fim: payload.data_fim,
-                    pendencia: payload.pendencia,
-                    _pending: true,
-                  }
-                : s,
-            ),
-    }));
-
-    enqueueAndFlush({
-      type: "atualizar_selo",
-      label: `${payload.data_fim ? "Finalizar" : "Atualizar"} selo ${selo.numero_selo}`,
-      route: `/api/selos/${encodeURIComponent(selo.id)}`,
-      method: "PATCH",
-      payload,
-    });
+    await updateLocalSeloAndEnqueue(db, syncEngine, selo, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
+    }
   };
 
   const handleExcluirSelo = async (selo: SeloItem) => {
-    setCache((prev) => ({
-      ...prev,
-      selosEmAndamento: prev.selosEmAndamento.filter((s) => s.id !== selo.id),
-    }));
-
-    // Se o selo ainda nem foi enviado para o servidor, apenas remova da fila local!
-    if (selo.id.startsWith("temp_selo_")) {
-      const nextQueue = loadQueue().filter(
-        (op) => op.payload._tempId !== selo.id && !op.route.includes(selo.id),
-      );
-      setQueue(nextQueue);
-      return;
+    await deleteLocalSeloAndEnqueue(db, syncEngine, selo);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
     }
-
-    enqueueAndFlush({
-      type: "excluir_selo",
-      label: `Excluir selo ${selo.numero_selo}`,
-      route: `/api/selos/${encodeURIComponent(selo.id)}`,
-      method: "DELETE",
-      payload: {},
-    });
   };
 
-  const pendingCount = queue.length;
-  const errorItems = queue.filter((q) => q.status === "erro");
+  const handleUpdateServicoSelo = async (
+    item: ServicoSeloItem,
+    payload: {
+      modo: "somar" | "definir";
+      adicaoDelta?: number;
+      supressaoDelta?: number;
+      adicaoValor?: number | null;
+      supressaoValor?: number | null;
+      responsavel: string;
+    },
+  ): Promise<ServicoSeloItem> => {
+    const updated = await updateLocalServicoSeloAndEnqueue(db, syncEngine, item, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
+    }
+    return updated;
+  };
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    setUserProfile(null);
+    setLocalDemoMode(false);
+  };
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#f4f6f5] flex items-center justify-center p-4">
+        <div className="flex items-center gap-2.5 text-sm font-semibold text-slate-600">
+          <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d]" />
+          <span>Carregando base local...</span>
+        </div>
+      </div>
+    );
+  }
+
+  // Exige autenticação Supabase quando configurado; permite modo local somente se env vars ainda não estiverem preenchidas
+  if ((supabaseReady && !userProfile) || (!supabaseReady && !localDemoMode)) {
+    return (
+      <AuthLoginView
+        supabaseConfigured={supabaseReady}
+        isOnline={isOnline}
+        onAuthenticated={(prof) => {
+          setUserProfile(prof);
+          if (navigator.onLine) {
+            void triggerSync();
+          }
+        }}
+        onContinueLocalOfflineDemo={!supabaseReady ? () => setLocalDemoMode(true) : undefined}
+      />
+    );
+  }
+
+  const totalPendingAttention = syncStatus.pendingCount + syncStatus.errorCount;
+  const conflicts = outbox.filter((o) => o.status === "conflito");
+  const canManageAdmin = !supabaseReady || userProfile?.role === "administrador";
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f6f5] text-slate-900">
-      {/* Top Bar Contract: 3 zonas (Brand — 2 links desktop — 1 ação primária) */}
+      {/* Top Bar */}
       <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => setActiveTab("checklist")}
-            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
+            className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
           >
             <span className="w-7 h-7 rounded-lg bg-[#176b4d] text-white flex items-center justify-center">
               <CheckSquare className="w-4 h-4" />
             </span>
-            <span>Checklist de Obras</span>
+            <span className="truncate max-w-[140px] sm:max-w-none">Checklist de Obras</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600">
             <button
               type="button"
               onClick={() => setActiveTab("checklist")}
@@ -706,27 +466,53 @@ export default function App() {
             >
               Serviços Selos
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("sync")}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors flex items-center gap-1.5 ${
+                activeTab === "sync"
+                  ? "border-[#176b4d] text-slate-900 font-semibold"
+                  : "border-transparent hover:text-slate-900"
+              }`}
+            >
+              <span>Fila &amp; Sync</span>
+              {(totalPendingAttention > 0 || conflicts.length > 0) && (
+                <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
+                  ({totalPendingAttention + conflicts.length})
+                </span>
+              )}
+            </button>
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => {
-                if (pendingCount > 0) {
-                  void flushQueue();
-                } else {
-                  void refreshAllFromSheet();
-                }
-              }}
-              disabled={isSyncing}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-70 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
+              onClick={() => setActiveTab("sync")}
+              title={isOnline ? "Conectado à internet" : "Modo offline"}
+              className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
+                isOnline
+                  ? "border-emerald-200 bg-emerald-50/70 text-[#176b4d]"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              }`}
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`} />
+              {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">{isOnline ? "Online" : "Offline"}</span>
+            </button>
+
+            <PWAInstallButton />
+
+            <button
+              type="button"
+              onClick={() => void triggerSync(true)}
+              disabled={syncStatus.syncing || !isOnline || !supabaseReady}
+              className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
               <span>
-                {isSyncing
+                {syncStatus.syncing
                   ? "Sincronizando..."
-                  : pendingCount > 0
-                    ? `Enviar (${pendingCount})`
+                  : totalPendingAttention > 0
+                    ? `Enviar (${totalPendingAttention})`
                     : "Sincronizar"}
               </span>
             </button>
@@ -734,36 +520,55 @@ export default function App() {
         </div>
       </header>
 
-      {/* Aviso não bloqueante caso haja erro de sincronização */}
-      {syncNotice && (
-        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 text-center">
-          {syncNotice}
+      {/* Banner discreto de conflito ou erro de sincronização */}
+      {conflicts.length > 0 && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950">
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                {conflicts.length}{" "}
+                {conflicts.length === 1
+                  ? "conflito de edição aguardando sua decisão."
+                  : "conflitos de edição aguardando sua decisão."}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowConflictModal(true)}
+              className="px-3 py-1 rounded-lg bg-amber-900 text-white font-semibold"
+            >
+              Resolver conflito
+            </button>
+          </div>
         </div>
       )}
 
-      {errorItems.length > 0 && (
+      {syncStatus.errorCount > 0 && conflicts.length === 0 && (
         <div className="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-900">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span>
-              {errorItems.length}{" "}
-              {errorItems.length === 1 ? "registro aguarda reenvio" : "registros aguardam reenvio"}:{" "}
-              {errorItems[0].errorMessage || "erro ao gravar na planilha."}
+              {syncStatus.errorCount}{" "}
+              {syncStatus.errorCount === 1
+                ? "operação aguarda reenvio na fila."
+                : "operações aguardam reenvio na fila."}{" "}
+              {syncStatus.lastError ? `(${syncStatus.lastError})` : ""}
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => void flushQueue()}
-                disabled={isSyncing}
+                onClick={() => void triggerSync(true)}
+                disabled={syncStatus.syncing || !isOnline}
                 className="px-2.5 py-1 rounded-lg bg-red-700 text-white font-semibold"
               >
-                Reenviar
+                Tentar agora
               </button>
               <button
                 type="button"
-                onClick={() => setQueue((prev) => prev.filter((q) => q.status !== "erro"))}
+                onClick={() => setActiveTab("sync")}
                 className="px-2.5 py-1 rounded-lg border border-red-300 text-red-800 font-semibold"
               >
-                Descartar
+                Ver fila
               </button>
             </div>
           </div>
@@ -782,9 +587,10 @@ export default function App() {
             construtoras={cache.construtoras}
             poligonaisPorArea={cache.poligonaisPorArea}
             selosEmAndamento={cache.selosEmAndamento}
-            isConnected={isConnected}
-            onRefreshPoligonais={handleRefreshPoligonais}
-            onRefreshSelos={handleRefreshSelos}
+            isConnected={isOnline && supabaseReady}
+            canManageCadastrosAndDeletes={canManageAdmin}
+            onRefreshPoligonais={async () => {}}
+            onRefreshSelos={async () => {}}
             onCreateCadastro={handleCreateCadastro}
             onEditCadastro={handleEditCadastro}
             onRegistrarVistoria={handleRegistrarVistoria}
@@ -800,8 +606,9 @@ export default function App() {
             construtoras={cache.construtoras}
             areas={cache.areas}
             selosEmAndamento={cache.selosEmAndamento}
-            isConnected={isConnected}
-            onOpenSetup={() => void refreshAllFromSheet()}
+            isConnected={isOnline && supabaseReady}
+            syncVersion={syncVersion}
+            onOpenSetup={() => void triggerSync(true)}
           />
         )}
 
@@ -812,7 +619,9 @@ export default function App() {
             poligonaisPorArea={cache.poligonaisPorArea}
             selosEmAndamento={cache.selosEmAndamento}
             selosTodos={cache.selosTodos}
-            isConnected={isConnected}
+            isConnected={Boolean(gasUrl.trim())}
+            isOnline={isOnline}
+            defaultResponsavel={userProfile?.nome || ""}
             supportsServicosSelos={cache.supportsServicosSelos}
             servicosSelosParserVersion={cache.servicosSelosParserVersion}
             onMarkSupportsServicosSelos={(supported, parserVersion) =>
@@ -823,13 +632,48 @@ export default function App() {
                   parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
               }))
             }
-            onUpdateGasUrl={handleUpdateGasUrl}
+            onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
+            onUpdateServicoSelo={handleUpdateServicoSelo}
             onSearchFocusChange={setIsLocationSearching}
+          />
+        )}
+
+        {activeTab === "sync" && (
+          <SyncQueueView
+            outbox={outbox}
+            syncStatus={syncStatus}
+            userProfile={userProfile}
+            gasBackupUrl={gasUrl}
+            onSyncNow={() => triggerSync(true)}
+            onRemoveItem={async (clientOpId) => {
+              await syncEngine.removeOutboxItem(clientOpId);
+              await refreshFromDexie();
+            }}
+            onOpenConflictModal={() => setShowConflictModal(true)}
+            onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
+            onMigrationComplete={refreshFromDexie}
+            onSignOut={handleSignOut}
           />
         )}
       </main>
 
-      {/* Navegação Inferior Fixa no Celular (se recolhe ao buscar localização ou digitar) */}
+      {/* Modal de resolução de conflitos */}
+      {showConflictModal && (
+        <ConflictResolutionModal
+          conflicts={conflicts}
+          onKeepServer={async (clientOpId) => {
+            await syncEngine.resolveConflictKeepServer(clientOpId);
+            await refreshFromDexie();
+          }}
+          onApplyMine={async (clientOpId) => {
+            await syncEngine.resolveConflictApplyMine(clientOpId);
+            await refreshFromDexie();
+          }}
+          onClose={() => setShowConflictModal(false)}
+        />
+      )}
+
+      {/* Navegação Inferior Fixa no Celular */}
       <nav
         aria-label="Navegação principal"
         aria-hidden={hideMobileNav}
@@ -837,7 +681,7 @@ export default function App() {
           hideMobileNav ? "translate-y-full opacity-0 pointer-events-none" : "translate-y-0 opacity-100"
         }`}
       >
-        <div className="grid grid-cols-3 h-16 items-center">
+        <div className="grid grid-cols-4 h-16 items-center">
           <button
             type="button"
             onClick={() => setActiveTab("checklist")}
@@ -870,7 +714,25 @@ export default function App() {
             }`}
           >
             <Wrench className="w-5 h-5" />
-            <span className="text-[11px] whitespace-nowrap">Serviços Selos</span>
+            <span className="text-[11px] whitespace-nowrap">Serviços</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("sync")}
+            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 relative ${
+              activeTab === "sync" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
+            }`}
+          >
+            <div className="relative">
+              <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
+              {(totalPendingAttention > 0 || conflicts.length > 0) && (
+                <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
+                  {totalPendingAttention + conflicts.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] whitespace-nowrap">Sync</span>
           </button>
         </div>
       </nav>

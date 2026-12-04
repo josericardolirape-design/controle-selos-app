@@ -681,6 +681,13 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return { ok: true };
   }
 
+  if (route === "/api/visitorias" && method === "GET") {
+    return {
+      ok: true,
+      visitorias: data.visitorias.map(visitoriaView_),
+    };
+  }
+
   if (route === "/api/visitorias" && method === "POST") {
     const localizacaoInformada = cleanText_(payload.localizacao, "a localização", 120);
     const area = requireArea_(data.areas, localizacaoInformada);

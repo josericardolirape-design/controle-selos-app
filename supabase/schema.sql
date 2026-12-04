@@ -1,0 +1,939 @@
+-- ============================================================================
+-- Checklist de Obras — Esquema Supabase PostgreSQL (Offline-First + RLS)
+-- Script idempotente: pode ser executado com segurança no SQL Editor do Supabase.
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE EXTENSION IF NOT EXISTS unaccent;
+
+-- ----------------------------------------------------------------------------
+-- 1. Funções de normalização (espelham exatamente o frontend)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.normalize_area(input_text text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT trim(
+    regexp_replace(
+      regexp_replace(
+        lower(public.unaccent(coalesce(input_text, ''))),
+        '[^[:alnum:]\s]+',
+        ' ',
+        'g'
+      ),
+      '\s+',
+      ' ',
+      'g'
+    )
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.normalize_text(input_text text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT trim(regexp_replace(lower(coalesce(input_text, '')), '\s+', ' ', 'g'));
+$$;
+
+CREATE OR REPLACE FUNCTION public.normalize_seal(input_text text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT regexp_replace(
+    regexp_replace(lower(coalesce(input_text, '')), '[^[:alnum:]]+', '', 'g'),
+    '(^|[^0-9])0+([0-9]+)',
+    '\1\2',
+    'g'
+  );
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. Perfis de Usuários e Papéis (RBAC: operador | administrador)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.perfis_usuarios (
+  id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  email text NOT NULL DEFAULT '',
+  nome text NOT NULL DEFAULT '',
+  role text NOT NULL DEFAULT 'operador' CHECK (role IN ('operador', 'administrador')),
+  ativo boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION public.current_user_role()
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT role
+  FROM public.perfis_usuarios
+  WHERE id = auth.uid() AND ativo = true
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_active_operator()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.perfis_usuarios
+    WHERE id = auth.uid()
+      AND ativo = true
+      AND role IN ('operador', 'administrador')
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_admin()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.perfis_usuarios
+    WHERE id = auth.uid()
+      AND ativo = true
+      AND role = 'administrador'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.handle_new_user_profile()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_has_admin boolean;
+  v_display_name text;
+BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM public.perfis_usuarios WHERE role = 'administrador'
+  ) INTO v_has_admin;
+
+  v_display_name := coalesce(
+    nullif(trim(NEW.raw_user_meta_data ->> 'nome'), ''),
+    nullif(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
+    split_part(coalesce(NEW.email, 'usuario'), '@', 1)
+  );
+
+  INSERT INTO public.perfis_usuarios (id, email, nome, role, ativo)
+  VALUES (
+    NEW.id,
+    coalesce(NEW.email, ''),
+    v_display_name,
+    CASE WHEN NOT v_has_admin THEN 'administrador' ELSE 'operador' END,
+    true
+  )
+  ON CONFLICT (id) DO UPDATE
+    SET email = EXCLUDED.email,
+        updated_at = now();
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_auth_user_created_profile ON auth.users;
+CREATE TRIGGER trg_auth_user_created_profile
+  AFTER INSERT ON auth.users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.handle_new_user_profile();
+
+-- Garante perfil para usuários já existentes antes da criação do trigger
+INSERT INTO public.perfis_usuarios (id, email, nome, role, ativo)
+SELECT
+  u.id,
+  coalesce(u.email, ''),
+  coalesce(
+    nullif(trim(u.raw_user_meta_data ->> 'nome'), ''),
+    split_part(coalesce(u.email, 'usuario'), '@', 1)
+  ),
+  CASE
+    WHEN row_number() OVER (ORDER BY u.created_at ASC) = 1
+      AND NOT EXISTS (SELECT 1 FROM public.perfis_usuarios WHERE role = 'administrador')
+    THEN 'administrador'
+    ELSE 'operador'
+  END,
+  true
+FROM auth.users u
+WHERE NOT EXISTS (SELECT 1 FROM public.perfis_usuarios p WHERE p.id = u.id);
+
+-- ----------------------------------------------------------------------------
+-- 3. Trigger genérico de versionamento otimista e auditoria
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.bump_version_and_audit()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    NEW.version := coalesce(NEW.version, 1);
+    NEW.created_at := coalesce(NEW.created_at, now());
+    NEW.updated_at := coalesce(NEW.updated_at, now());
+    NEW.updated_by := coalesce(auth.uid(), NEW.updated_by);
+  ELSE
+    NEW.version := OLD.version + 1;
+    NEW.updated_at := now();
+    NEW.updated_by := coalesce(auth.uid(), OLD.updated_by);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 4. Tabelas de Domínio (preservando IDs legados, datas e relacionamentos)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.areas (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  legacy_id text UNIQUE,
+  nome text NOT NULL,
+  construtora text NOT NULL DEFAULT 'Sem construtora',
+  nome_normalizado text GENERATED ALWAYS AS (public.normalize_area(nome)) STORED,
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_areas_nome_normalizado
+  ON public.areas (nome_normalizado);
+
+DROP TRIGGER IF EXISTS trg_areas_audit ON public.areas;
+CREATE TRIGGER trg_areas_audit
+  BEFORE INSERT OR UPDATE ON public.areas
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
+CREATE TABLE IF NOT EXISTS public.poligonais (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  legacy_id text UNIQUE,
+  area_id uuid NOT NULL REFERENCES public.areas(id) ON DELETE CASCADE,
+  localizacao text NOT NULL,
+  poligonal text NOT NULL,
+  poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal)) STORED,
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_poligonais_area_poly
+  ON public.poligonais (area_id, poligonal_normalizada);
+
+DROP TRIGGER IF EXISTS trg_poligonais_audit ON public.poligonais;
+CREATE TRIGGER trg_poligonais_audit
+  BEFORE INSERT OR UPDATE ON public.poligonais
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
+CREATE TABLE IF NOT EXISTS public.selos (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  legacy_id text UNIQUE,
+  area_id uuid REFERENCES public.areas(id) ON DELETE SET NULL,
+  numero_selo text NOT NULL,
+  numero_selo_normalizado text GENERATED ALWAYS AS (public.normalize_seal(numero_selo)) STORED,
+  localizacao text NOT NULL,
+  localizacao_normalizada text GENERATED ALWAYS AS (public.normalize_area(localizacao)) STORED,
+  poligonal text NOT NULL,
+  poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal)) STORED,
+  data_inicio date NOT NULL,
+  data_fim date,
+  status text NOT NULL DEFAULT 'em_andamento' CHECK (status IN ('em_andamento', 'finalizado')),
+  pendencia text NOT NULL DEFAULT '',
+  deleted_at timestamptz,
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_selos_abertos
+  ON public.selos (localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado)
+  WHERE status = 'em_andamento' AND deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_selos_status_data_fim
+  ON public.selos (status, data_fim) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_selos_loc_poly
+  ON public.selos (localizacao_normalizada, poligonal_normalizada) WHERE deleted_at IS NULL;
+
+DROP TRIGGER IF EXISTS trg_selos_audit ON public.selos;
+CREATE TRIGGER trg_selos_audit
+  BEFORE INSERT OR UPDATE ON public.selos
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
+CREATE TABLE IF NOT EXISTS public.visitorias (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  legacy_id text UNIQUE,
+  area_id uuid REFERENCES public.areas(id) ON DELETE SET NULL,
+  localizacao text NOT NULL,
+  localizacao_normalizada text GENERATED ALWAYS AS (public.normalize_area(localizacao)) STORED,
+  poligonal text NOT NULL,
+  poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal)) STORED,
+  efetivo integer NOT NULL CHECK (efetivo BETWEEN 1 AND 999),
+  data_visitoria date NOT NULL,
+  deleted_at timestamptz,
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_visitorias_data
+  ON public.visitorias (data_visitoria) WHERE deleted_at IS NULL;
+
+DROP TRIGGER IF EXISTS trg_visitorias_audit ON public.visitorias;
+CREATE TRIGGER trg_visitorias_audit
+  BEFORE INSERT OR UPDATE ON public.visitorias
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
+CREATE TABLE IF NOT EXISTS public.servicos_selos (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  legacy_row_number integer UNIQUE,
+  selo_id uuid REFERENCES public.selos(id) ON DELETE SET NULL,
+  chave_concatenada text NOT NULL DEFAULT '',
+  coluna_g text NOT NULL DEFAULT '',
+  poligonal_tratada text NOT NULL DEFAULT '',
+  poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal_tratada)) STORED,
+  localizacao_tratada text NOT NULL DEFAULT '',
+  localizacao_normalizada text GENERATED ALWAYS AS (public.normalize_area(localizacao_tratada)) STORED,
+  proprietario text NOT NULL DEFAULT '',
+  proprietario_coluna text NOT NULL DEFAULT '',
+  coluna_i text NOT NULL DEFAULT '',
+  coluna_j text NOT NULL DEFAULT '',
+  selo_concatenado text NOT NULL DEFAULT '',
+  selo_normalizado text GENERATED ALWAYS AS (public.normalize_seal(selo_concatenado)) STORED,
+  col_m_titulo text NOT NULL DEFAULT 'Tipo de serviço',
+  col_m_valor text NOT NULL DEFAULT '',
+  col_o_titulo text NOT NULL DEFAULT 'Serviço',
+  col_o_valor text NOT NULL DEFAULT '',
+  col_p_titulo text NOT NULL DEFAULT 'Qtd',
+  col_p_valor text NOT NULL DEFAULT '',
+  col_q_titulo text NOT NULL DEFAULT 'Total',
+  col_q_valor text NOT NULL DEFAULT '',
+  adicao numeric(12, 2) NOT NULL DEFAULT 0,
+  adicao_titulo text NOT NULL DEFAULT 'Adição',
+  supressao numeric(12, 2) NOT NULL DEFAULT 0,
+  supressao_titulo text NOT NULL DEFAULT 'Supressão',
+  data_registro text NOT NULL DEFAULT '',
+  log_registro text NOT NULL DEFAULT '',
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_servicos_selos_busca
+  ON public.servicos_selos (localizacao_normalizada, poligonal_normalizada, selo_normalizado);
+
+DROP TRIGGER IF EXISTS trg_servicos_selos_audit ON public.servicos_selos;
+CREATE TRIGGER trg_servicos_selos_audit
+  BEFORE INSERT OR UPDATE ON public.servicos_selos
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
+-- ----------------------------------------------------------------------------
+-- 5. Log de idempotência para operações offline (UUID client_op_id)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.sync_operacoes_log (
+  client_op_id uuid PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  op_type text NOT NULL,
+  entity_type text NOT NULL,
+  entity_id uuid,
+  request_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+  response_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_operacoes_user_created
+  ON public.sync_operacoes_log (user_id, created_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 6. Row Level Security (RLS)
+-- ----------------------------------------------------------------------------
+ALTER TABLE public.perfis_usuarios ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.areas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.poligonais ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.selos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.visitorias ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.servicos_selos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.sync_operacoes_log ENABLE ROW LEVEL SECURITY;
+
+-- perfis_usuarios
+DROP POLICY IF EXISTS perfis_select_own_or_admin ON public.perfis_usuarios;
+CREATE POLICY perfis_select_own_or_admin ON public.perfis_usuarios
+  FOR SELECT USING (id = auth.uid() OR public.is_admin());
+
+DROP POLICY IF EXISTS perfis_update_admin ON public.perfis_usuarios;
+CREATE POLICY perfis_update_admin ON public.perfis_usuarios
+  FOR UPDATE USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+-- areas
+DROP POLICY IF EXISTS areas_select_operator ON public.areas;
+CREATE POLICY areas_select_operator ON public.areas
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS areas_insert_operator ON public.areas;
+CREATE POLICY areas_insert_operator ON public.areas
+  FOR INSERT WITH CHECK (public.is_active_operator());
+
+DROP POLICY IF EXISTS areas_update_admin ON public.areas;
+CREATE POLICY areas_update_admin ON public.areas
+  FOR UPDATE USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS areas_delete_admin ON public.areas;
+CREATE POLICY areas_delete_admin ON public.areas
+  FOR DELETE USING (public.is_admin());
+
+-- poligonais
+DROP POLICY IF EXISTS poligonais_select_operator ON public.poligonais;
+CREATE POLICY poligonais_select_operator ON public.poligonais
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS poligonais_insert_operator ON public.poligonais;
+CREATE POLICY poligonais_insert_operator ON public.poligonais
+  FOR INSERT WITH CHECK (public.is_active_operator());
+
+DROP POLICY IF EXISTS poligonais_update_admin ON public.poligonais;
+CREATE POLICY poligonais_update_admin ON public.poligonais
+  FOR UPDATE USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS poligonais_delete_admin ON public.poligonais;
+CREATE POLICY poligonais_delete_admin ON public.poligonais
+  FOR DELETE USING (public.is_admin());
+
+-- selos
+DROP POLICY IF EXISTS selos_select_operator ON public.selos;
+CREATE POLICY selos_select_operator ON public.selos
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS selos_insert_operator ON public.selos;
+CREATE POLICY selos_insert_operator ON public.selos
+  FOR INSERT WITH CHECK (public.is_active_operator());
+
+DROP POLICY IF EXISTS selos_update_operator ON public.selos;
+CREATE POLICY selos_update_operator ON public.selos
+  FOR UPDATE USING (public.is_active_operator())
+  WITH CHECK (
+    public.is_active_operator()
+    AND (deleted_at IS NULL OR public.is_admin())
+  );
+
+DROP POLICY IF EXISTS selos_delete_admin ON public.selos;
+CREATE POLICY selos_delete_admin ON public.selos
+  FOR DELETE USING (public.is_admin());
+
+-- visitorias
+DROP POLICY IF EXISTS visitorias_select_operator ON public.visitorias;
+CREATE POLICY visitorias_select_operator ON public.visitorias
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS visitorias_insert_operator ON public.visitorias;
+CREATE POLICY visitorias_insert_operator ON public.visitorias
+  FOR INSERT WITH CHECK (public.is_active_operator());
+
+DROP POLICY IF EXISTS visitorias_update_operator ON public.visitorias;
+CREATE POLICY visitorias_update_operator ON public.visitorias
+  FOR UPDATE USING (public.is_active_operator())
+  WITH CHECK (
+    public.is_active_operator()
+    AND (deleted_at IS NULL OR public.is_admin())
+  );
+
+DROP POLICY IF EXISTS visitorias_delete_admin ON public.visitorias;
+CREATE POLICY visitorias_delete_admin ON public.visitorias
+  FOR DELETE USING (public.is_admin());
+
+-- servicos_selos
+DROP POLICY IF EXISTS servicos_selos_select_operator ON public.servicos_selos;
+CREATE POLICY servicos_selos_select_operator ON public.servicos_selos
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS servicos_selos_insert_admin ON public.servicos_selos;
+CREATE POLICY servicos_selos_insert_admin ON public.servicos_selos
+  FOR INSERT WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS servicos_selos_update_operator ON public.servicos_selos;
+CREATE POLICY servicos_selos_update_operator ON public.servicos_selos
+  FOR UPDATE USING (public.is_active_operator())
+  WITH CHECK (public.is_active_operator());
+
+DROP POLICY IF EXISTS servicos_selos_delete_admin ON public.servicos_selos;
+CREATE POLICY servicos_selos_delete_admin ON public.servicos_selos
+  FOR DELETE USING (public.is_admin());
+
+-- sync_operacoes_log
+DROP POLICY IF EXISTS sync_log_select_own ON public.sync_operacoes_log;
+CREATE POLICY sync_log_select_own ON public.sync_operacoes_log
+  FOR SELECT USING (user_id = auth.uid() OR public.is_admin());
+
+DROP POLICY IF EXISTS sync_log_insert_own ON public.sync_operacoes_log;
+CREATE POLICY sync_log_insert_own ON public.sync_operacoes_log
+  FOR INSERT WITH CHECK (user_id = auth.uid() AND public.is_active_operator());
+
+-- ----------------------------------------------------------------------------
+-- 7. RPC transacional de sincronização (Idempotência + Controle de Conflitos)
+--    SECURITY INVOKER preserva integralmente todas as políticas RLS acima.
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.sync_aplicar_operacao(
+  p_client_op_id uuid,
+  p_op_type text,
+  p_expected_version integer DEFAULT NULL,
+  p_force_overwrite boolean DEFAULT false,
+  p_payload jsonb DEFAULT '{}'::jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_user_id uuid := auth.uid();
+  v_existing_log public.sync_operacoes_log%ROWTYPE;
+  v_area public.areas%ROWTYPE;
+  v_poly public.poligonais%ROWTYPE;
+  v_selo public.selos%ROWTYPE;
+  v_vistoria public.visitorias%ROWTYPE;
+  v_servico public.servicos_selos%ROWTYPE;
+  v_loc text;
+  v_poly_txt text;
+  v_comp text;
+  v_target_id uuid;
+  v_data_inicio date;
+  v_data_fim date;
+  v_pendencia text;
+  v_modo text;
+  v_new_adicao numeric(12, 2);
+  v_new_supressao numeric(12, 2);
+  v_responsavel text;
+  v_data_br text;
+  v_log_line text;
+  v_response jsonb;
+BEGIN
+  IF v_user_id IS NULL OR NOT public.is_active_operator() THEN
+    RAISE EXCEPTION 'Usuário não autenticado ou sem permissão ativa.' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_client_op_id IS NULL THEN
+    RAISE EXCEPTION 'client_op_id obrigatório para idempotência.' USING ERRCODE = '22023';
+  END IF;
+
+  -- 1. Idempotência: se já processado anteriormente, retorna ACK armazenado sem duplicar
+  SELECT * INTO v_existing_log
+  FROM public.sync_operacoes_log
+  WHERE client_op_id = p_client_op_id;
+
+  IF FOUND THEN
+    RETURN v_existing_log.response_payload || jsonb_build_object('deduplicated', true);
+  END IF;
+
+  -- 2. Despacho por tipo de operação
+  IF p_op_type = 'criar_cadastro' THEN
+    v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
+    v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
+    v_comp := coalesce(nullif(trim(coalesce(p_payload ->> 'construtora', '')), ''), 'Sem construtora');
+
+    IF v_loc = '' OR v_poly_txt = '' THEN
+      RAISE EXCEPTION 'Localização e poligonal são obrigatórias.';
+    END IF;
+
+    SELECT * INTO v_area
+    FROM public.areas
+    WHERE nome_normalizado = public.normalize_area(v_loc)
+    FOR UPDATE;
+
+    IF FOUND THEN
+      IF v_area.construtora <> 'Sem construtora'
+         AND public.normalize_text(v_area.construtora) <> public.normalize_text(v_comp) THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'status', 'conflict',
+          'message', format('A localização %s já está vinculada à construtora %s.', v_area.nome, v_area.construtora),
+          'server_record', to_jsonb(v_area),
+          'server_version', v_area.version
+        );
+      END IF;
+      IF v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora' AND public.is_admin() THEN
+        UPDATE public.areas SET construtora = v_comp WHERE id = v_area.id RETURNING * INTO v_area;
+      END IF;
+    ELSE
+      INSERT INTO public.areas (nome, construtora)
+      VALUES (v_loc, v_comp)
+      RETURNING * INTO v_area;
+    END IF;
+
+    INSERT INTO public.poligonais (area_id, localizacao, poligonal)
+    VALUES (v_area.id, v_area.nome, v_poly_txt)
+    ON CONFLICT (area_id, poligonal_normalizada) DO UPDATE
+      SET poligonal = EXCLUDED.poligonal
+    RETURNING * INTO v_poly;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'area',
+      'entity_id', v_area.id,
+      'area', to_jsonb(v_area),
+      'poligonal', to_jsonb(v_poly),
+      'version', v_area.version
+    );
+
+  ELSIF p_op_type = 'editar_cadastro' THEN
+    IF NOT public.is_admin() THEN
+      RAISE EXCEPTION 'Apenas administradores podem editar cadastros de localização.' USING ERRCODE = '42501';
+    END IF;
+
+    v_target_id := nullif(p_payload ->> 'area_id', '')::uuid;
+    v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
+    v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
+    v_comp := trim(coalesce(p_payload ->> 'construtora', 'Sem construtora'));
+
+    SELECT * INTO v_area FROM public.areas WHERE id = v_target_id FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Cadastro de localização não encontrado.';
+    END IF;
+
+    IF p_expected_version IS NOT NULL AND v_area.version <> p_expected_version AND NOT p_force_overwrite THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', 'Este cadastro foi alterado por outro usuário no servidor.',
+        'server_record', to_jsonb(v_area),
+        'server_version', v_area.version
+      );
+    END IF;
+
+    UPDATE public.areas
+    SET nome = v_loc,
+        construtora = v_comp
+    WHERE id = v_area.id
+    RETURNING * INTO v_area;
+
+    UPDATE public.poligonais
+    SET localizacao = v_area.nome,
+        poligonal = CASE
+          WHEN poligonal_normalizada = public.normalize_text(coalesce(p_payload ->> 'poligonal_original', ''))
+          THEN v_poly_txt
+          ELSE poligonal
+        END
+    WHERE area_id = v_area.id;
+
+    UPDATE public.selos
+    SET localizacao = v_area.nome,
+        poligonal = CASE
+          WHEN poligonal_normalizada = public.normalize_text(coalesce(p_payload ->> 'poligonal_original', ''))
+          THEN v_poly_txt
+          ELSE poligonal
+        END
+    WHERE area_id = v_area.id
+       OR localizacao_normalizada = public.normalize_area(coalesce(p_payload ->> 'localizacao_original', ''));
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'area',
+      'entity_id', v_area.id,
+      'area', to_jsonb(v_area),
+      'version', v_area.version
+    );
+
+  ELSIF p_op_type = 'registrar_vistoria' THEN
+    v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
+    v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
+
+    SELECT * INTO v_area
+    FROM public.areas
+    WHERE nome_normalizado = public.normalize_area(v_loc)
+    LIMIT 1;
+
+    INSERT INTO public.visitorias (
+      id,
+      area_id,
+      localizacao,
+      poligonal,
+      efetivo,
+      data_visitoria
+    )
+    VALUES (
+      coalesce(nullif(p_payload ->> 'id', '')::uuid, gen_random_uuid()),
+      v_area.id,
+      coalesce(v_area.nome, v_loc),
+      v_poly_txt,
+      (p_payload ->> 'efetivo')::integer,
+      (p_payload ->> 'data_visitoria')::date
+    )
+    RETURNING * INTO v_vistoria;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'vistoria',
+      'entity_id', v_vistoria.id,
+      'vistoria', to_jsonb(v_vistoria),
+      'version', v_vistoria.version
+    );
+
+  ELSIF p_op_type = 'criar_selo' THEN
+    v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
+    v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
+
+    SELECT * INTO v_selo
+    FROM public.selos
+    WHERE deleted_at IS NULL
+      AND status = 'em_andamento'
+      AND localizacao_normalizada = public.normalize_area(v_loc)
+      AND poligonal_normalizada = public.normalize_text(v_poly_txt)
+      AND numero_selo_normalizado = public.normalize_seal(coalesce(p_payload ->> 'numero_selo', ''))
+    LIMIT 1;
+
+    IF FOUND THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', format('O selo %s já está em andamento em %s (%s).', v_selo.numero_selo, v_selo.localizacao, v_selo.poligonal),
+        'server_record', to_jsonb(v_selo),
+        'server_version', v_selo.version
+      );
+    END IF;
+
+    SELECT * INTO v_area
+    FROM public.areas
+    WHERE nome_normalizado = public.normalize_area(v_loc)
+    LIMIT 1;
+
+    INSERT INTO public.selos (
+      id,
+      area_id,
+      numero_selo,
+      localizacao,
+      poligonal,
+      data_inicio,
+      data_fim,
+      status,
+      pendencia
+    )
+    VALUES (
+      coalesce(nullif(p_payload ->> 'id', '')::uuid, gen_random_uuid()),
+      v_area.id,
+      trim(coalesce(p_payload ->> 'numero_selo', '')),
+      coalesce(v_area.nome, v_loc),
+      v_poly_txt,
+      (p_payload ->> 'data_inicio')::date,
+      NULL,
+      'em_andamento',
+      ''
+    )
+    RETURNING * INTO v_selo;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'selo',
+      'entity_id', v_selo.id,
+      'selo', to_jsonb(v_selo),
+      'version', v_selo.version
+    );
+
+  ELSIF p_op_type = 'atualizar_selo' THEN
+    v_target_id := (p_payload ->> 'id')::uuid;
+    SELECT * INTO v_selo
+    FROM public.selos
+    WHERE id = v_target_id AND deleted_at IS NULL
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', 'Este selo não existe mais no servidor (pode ter sido excluído).',
+        'server_record', NULL,
+        'server_version', NULL
+      );
+    END IF;
+
+    IF p_expected_version IS NOT NULL AND v_selo.version <> p_expected_version AND NOT p_force_overwrite THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', format('O selo %s foi alterado no servidor (v%s vs sua base v%s).', v_selo.numero_selo, v_selo.version, p_expected_version),
+        'server_record', to_jsonb(v_selo),
+        'server_version', v_selo.version
+      );
+    END IF;
+
+    v_data_inicio := coalesce(nullif(p_payload ->> 'data_inicio', '')::date, v_selo.data_inicio);
+    v_data_fim := nullif(p_payload ->> 'data_fim', '')::date;
+    v_pendencia := coalesce(p_payload ->> 'pendencia', v_selo.pendencia);
+
+    UPDATE public.selos
+    SET data_inicio = v_data_inicio,
+        data_fim = v_data_fim,
+        status = CASE WHEN v_data_fim IS NOT NULL THEN 'finalizado' ELSE 'em_andamento' END,
+        pendencia = v_pendencia
+    WHERE id = v_selo.id
+    RETURNING * INTO v_selo;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'selo',
+      'entity_id', v_selo.id,
+      'selo', to_jsonb(v_selo),
+      'version', v_selo.version
+    );
+
+  ELSIF p_op_type = 'excluir_selo' THEN
+    IF NOT public.is_admin() THEN
+      RAISE EXCEPTION 'Apenas administradores podem excluir selos.' USING ERRCODE = '42501';
+    END IF;
+
+    v_target_id := (p_payload ->> 'id')::uuid;
+    SELECT * INTO v_selo
+    FROM public.selos
+    WHERE id = v_target_id AND deleted_at IS NULL
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      v_response := jsonb_build_object(
+        'ok', true,
+        'status', 'applied',
+        'entity_type', 'selo',
+        'entity_id', v_target_id,
+        'already_deleted', true
+      );
+    ELSE
+      IF p_expected_version IS NOT NULL AND v_selo.version <> p_expected_version AND NOT p_force_overwrite THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'status', 'conflict',
+          'message', format('O selo %s foi alterado no servidor antes da exclusão.', v_selo.numero_selo),
+          'server_record', to_jsonb(v_selo),
+          'server_version', v_selo.version
+        );
+      END IF;
+
+      UPDATE public.selos
+      SET deleted_at = now()
+      WHERE id = v_selo.id
+      RETURNING * INTO v_selo;
+
+      v_response := jsonb_build_object(
+        'ok', true,
+        'status', 'applied',
+        'entity_type', 'selo',
+        'entity_id', v_selo.id,
+        'version', v_selo.version
+      );
+    END IF;
+
+  ELSIF p_op_type = 'atualizar_servico_selo' THEN
+    v_target_id := (p_payload ->> 'id')::uuid;
+    v_modo := coalesce(p_payload ->> 'modo', 'somar');
+    v_responsavel := trim(coalesce(p_payload ->> 'responsavel', ''));
+
+    IF v_responsavel = '' THEN
+      RAISE EXCEPTION 'Responsável obrigatório para registrar o log.';
+    END IF;
+
+    SELECT * INTO v_servico
+    FROM public.servicos_selos
+    WHERE id = v_target_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', 'Registro de serviço não encontrado no servidor.',
+        'server_record', NULL,
+        'server_version', NULL
+      );
+    END IF;
+
+    IF p_expected_version IS NOT NULL AND v_servico.version <> p_expected_version AND NOT p_force_overwrite THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'status', 'conflict',
+        'message', format('Este item de serviço foi alterado no servidor (v%s vs v%s).', v_servico.version, p_expected_version),
+        'server_record', to_jsonb(v_servico),
+        'server_version', v_servico.version
+      );
+    END IF;
+
+    IF v_modo = 'somar' THEN
+      v_new_adicao := round(coalesce(v_servico.adicao, 0) + coalesce((p_payload ->> 'adicaoDelta')::numeric, 0), 2);
+      v_new_supressao := round(coalesce(v_servico.supressao, 0) + coalesce((p_payload ->> 'supressaoDelta')::numeric, 0), 2);
+    ELSE
+      v_new_adicao := coalesce((p_payload ->> 'adicaoValor')::numeric, v_servico.adicao, 0);
+      v_new_supressao := coalesce((p_payload ->> 'supressaoValor')::numeric, v_servico.supressao, 0);
+    END IF;
+
+    v_data_br := to_char(timezone('America/Sao_Paulo', now()), 'DD/MM/YYYY');
+    v_log_line := format(
+      '%s | %s | Adição: %s | Supressão: %s',
+      to_char(timezone('America/Sao_Paulo', now()), 'DD/MM/YYYY HH24:MI'),
+      v_responsavel,
+      v_new_adicao,
+      v_new_supressao
+    );
+
+    UPDATE public.servicos_selos
+    SET adicao = v_new_adicao,
+        supressao = v_new_supressao,
+        data_registro = v_data_br,
+        log_registro = CASE
+          WHEN coalesce(trim(log_registro), '') = '' THEN v_log_line
+          ELSE v_log_line || E'\n' || log_registro
+        END
+    WHERE id = v_servico.id
+    RETURNING * INTO v_servico;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'servico_selo',
+      'entity_id', v_servico.id,
+      'servico_selo', to_jsonb(v_servico),
+      'version', v_servico.version
+    );
+
+  ELSE
+    RAISE EXCEPTION 'Operação desconhecida: %', p_op_type;
+  END IF;
+
+  INSERT INTO public.sync_operacoes_log (
+    client_op_id,
+    user_id,
+    op_type,
+    entity_type,
+    entity_id,
+    request_payload,
+    response_payload
+  )
+  VALUES (
+    p_client_op_id,
+    v_user_id,
+    p_op_type,
+    coalesce(v_response ->> 'entity_type', p_op_type),
+    nullif(v_response ->> 'entity_id', '')::uuid,
+    p_payload,
+    v_response
+  );
+
+  RETURN v_response;
+END;
+$$;

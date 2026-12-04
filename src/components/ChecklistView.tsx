@@ -64,6 +64,7 @@ interface ChecklistViewProps {
   ) => Promise<void>;
   onExcluirSelo: (selo: SeloItem) => Promise<void>;
   onSearchFocusChange?: (active: boolean) => void;
+  canManageCadastrosAndDeletes?: boolean;
 }
 
 export const ChecklistView: React.FC<ChecklistViewProps> = ({
@@ -81,6 +82,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   onAtualizarSelo,
   onExcluirSelo,
   onSearchFocusChange,
+  canManageCadastrosAndDeletes = true,
 }) => {
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
 
@@ -659,7 +661,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       <span>Nova poligonal</span>
                     </button>
 
-                    {selectedArea && selectedPoligonal && (
+                    {canManageCadastrosAndDeletes && selectedArea && selectedPoligonal && (
                       <button
                         type="button"
                         onClick={openEditCadastro}
@@ -868,7 +870,13 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 <span className="text-base font-bold font-mono-tabular text-slate-900">
                                   Selo {selo.numero_selo}
                                 </span>
-                                {selo._pending && (
+                                {selo._conflict && (
+                                  <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    Conflito
+                                  </span>
+                                )}
+                                {selo._pending && !selo._conflict && (
                                   <span className="text-xs font-medium text-amber-700 flex items-center gap-1">
                                     <Clock className="w-3 h-3" />
                                     Na fila
@@ -912,27 +920,28 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                               >
                                 <Edit3 className="w-4 h-4" />
                               </button>
-                              {confirmDeleteId === selo.id ? (
-                                <button
-                                  type="button"
-                                  onClick={async () => {
-                                    await onExcluirSelo(selo);
-                                    setConfirmDeleteId(null);
-                                  }}
-                                  className="min-h-[44px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold whitespace-nowrap"
-                                >
-                                  Confirmar
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  aria-label={`Excluir selo ${selo.numero_selo}`}
-                                  onClick={() => setConfirmDeleteId(selo.id)}
-                                  className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center transition-colors"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              )}
+                              {canManageCadastrosAndDeletes &&
+                                (confirmDeleteId === selo.id ? (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await onExcluirSelo(selo);
+                                      setConfirmDeleteId(null);
+                                    }}
+                                    className="min-h-[44px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold whitespace-nowrap"
+                                  >
+                                    Confirmar
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    aria-label={`Excluir selo ${selo.numero_selo}`}
+                                    onClick={() => setConfirmDeleteId(selo.id)}
+                                    className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center transition-colors"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                ))}
                             </div>
                           </div>
                         </div>

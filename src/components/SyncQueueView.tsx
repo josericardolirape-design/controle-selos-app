@@ -1,119 +1,267 @@
-import React from "react";
-import { AlertTriangle, CheckCircle2, Clock, RefreshCw, Trash2, UploadCloud } from "lucide-react";
-import type { QueuedOperation } from "../types/checklist";
+import React, { useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  CloudOff,
+  Database,
+  FileSpreadsheet,
+  GitMerge,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  UploadCloud,
+  Wifi,
+} from "lucide-react";
+import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
+import { DEFAULT_GAS_URL, isValidGasUrl } from "../services/checklistClient";
+import {
+  importFromGoogleSheetsBackup,
+  type SheetsMigrationProgress,
+  type SheetsMigrationSummary,
+} from "../services/sheetsImporter";
+import type { SyncOutboxItem, SyncStatusState, UserProfile } from "../types/checklist";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface SyncQueueViewProps {
-  queue: QueuedOperation[];
-  isConnected: boolean;
-  isSyncing: boolean;
-  onFlushQueue: () => Promise<void>;
-  onRemoveItem: (localId: string) => void;
-  onClearErrors: () => void;
-  onOpenSetup: () => void;
+  outbox: SyncOutboxItem[];
+  syncStatus: SyncStatusState;
+  userProfile: UserProfile | null;
+  gasBackupUrl: string;
+  onSyncNow: () => Promise<void>;
+  onRemoveItem: (clientOpId: string) => Promise<void>;
+  onOpenConflictModal: () => void;
+  onUpdateGasBackupUrl: (nextUrl: string) => void;
+  onMigrationComplete: () => Promise<void>;
+  onSignOut: () => Promise<void>;
 }
 
 export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
-  queue,
-  isConnected,
-  isSyncing,
-  onFlushQueue,
+  outbox,
+  syncStatus,
+  userProfile,
+  gasBackupUrl,
+  onSyncNow,
   onRemoveItem,
-  onClearErrors,
-  onOpenSetup,
+  onOpenConflictModal,
+  onUpdateGasBackupUrl,
+  onMigrationComplete,
+  onSignOut,
 }) => {
-  const errorCount = queue.filter((q) => q.status === "erro").length;
+  const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
+  const [migrationSummary, setMigrationSummary] = useState<SheetsMigrationSummary | null>(null);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
+
+  const supabaseReady = isSupabaseConfigured();
+  const isAdmin = !supabaseReady || userProfile?.role === "administrador";
+  const conflictItems = outbox.filter((o) => o.status === "conflito");
+  const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  const handleRunMigration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMigrationError(null);
+    setMigrationSummary(null);
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setMigrationError("Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY para importar para o PostgreSQL.");
+      return;
+    }
+
+    const url = backupUrlInput.trim();
+    if (!isValidGasUrl(url)) {
+      setMigrationError("Informe uma URL válida do Google Apps Script terminando em /exec.");
+      return;
+    }
+
+    if (!syncStatus.online) {
+      setMigrationError("Conecte-se à internet para ler o Google Sheets e gravar no Supabase.");
+      return;
+    }
+
+    onUpdateGasBackupUrl(url);
+    setMigrating(true);
+    try {
+      const summary = await importFromGoogleSheetsBackup({
+        supabase,
+        gasUrl: url,
+        onProgress: setMigrationProgress,
+      });
+      setMigrationSummary(summary);
+      await onMigrationComplete();
+    } catch (err) {
+      setMigrationError(
+        err instanceof Error ? err.message : "Erro ao importar dados da planilha de backup.",
+      );
+    } finally {
+      setMigrating(false);
+      setMigrationProgress(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
-      <div className="space-y-1.5">
-        <p className="text-xs font-semibold tracking-wider text-[#176b4d] uppercase">
-          Sincronização rápida
-        </p>
-        <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-          Fila de envio
-        </h1>
-        <p className="text-sm text-slate-600 max-w-2xl">
-          Todos os lançamentos feitos no celular são salvos localmente primeiro e enviados em
-          segundo plano para o Google Planilhas sem travar a tela.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div className="space-y-1">
+          <p className="text-xs font-semibold tracking-wider text-[#176b4d] uppercase">
+            Arquitetura Offline-First
+          </p>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
+            Sincronização e Fila
+          </h1>
+          <p className="text-sm text-slate-600 max-w-2xl">
+            Todos os registros são gravados primeiro no IndexedDB (Dexie) do dispositivo com UUID único e enviados ao Supabase PostgreSQL sem perda ou duplicidade.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <PWAInstallButton />
+          {userProfile && (
+            <button
+              type="button"
+              onClick={() => void onSignOut()}
+              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sair</span>
+            </button>
+          )}
+        </div>
       </div>
 
-      {!isConnected && (
-        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="text-sm font-bold text-amber-950">
-              Modo local ativo (aguardando URL da planilha)
-            </h2>
-            <p className="text-xs text-amber-800">
-              Seus registros ficam guardados com segurança neste aparelho até você conectar o link
-              do Google Apps Script.
-            </p>
+      {/* Resumo de Status + Conta */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Conectividade</span>
+            {syncStatus.online ? (
+              <Wifi className="w-4 h-4 text-[#176b4d]" />
+            ) : (
+              <CloudOff className="w-4 h-4 text-amber-600" />
+            )}
+          </div>
+          <div className="text-base font-bold text-slate-900">
+            {syncStatus.online ? "Online" : "Offline (Modo local ativo)"}
+          </div>
+          <div className="text-xs text-slate-500 font-mono-tabular">
+            {syncStatus.lastSyncedAt
+              ? `Última sync: ${new Date(syncStatus.lastSyncedAt).toLocaleString("pt-BR")}`
+              : "Aguardando primeira sincronização"}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Fila persistente (Outbox)</span>
+            <Database className="w-4 h-4 text-slate-400" />
+          </div>
+          <div className="text-base font-bold text-slate-900 font-mono-tabular">
+            {syncStatus.pendingCount} pendente(s) · {syncStatus.errorCount} erro(s)
+          </div>
+          <div className="text-xs text-amber-700 font-semibold font-mono-tabular">
+            {syncStatus.conflictCount} conflito(s) aguardando decisão
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Sessão e Permissão (RLS)</span>
+            <ShieldCheck className="w-4 h-4 text-[#176b4d]" />
+          </div>
+          <div className="text-base font-bold text-slate-900 truncate">
+            {userProfile ? userProfile.nome : "Modo Local (Sem login)"}
+          </div>
+          <div className="text-xs text-slate-500 truncate">
+            {userProfile
+              ? `${userProfile.email} · ${
+                  userProfile.role === "administrador" ? "Administrador" : "Operador de campo"
+                }`
+              : "Defina VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY para RLS"}
+          </div>
+        </div>
+      </div>
+
+      {/* Alerta de conflitos */}
+      {conflictItems.length > 0 && (
+        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <GitMerge className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="text-sm font-bold text-amber-950">
+                {conflictItems.length}{" "}
+                {conflictItems.length === 1
+                  ? "conflito de edição simultânea"
+                  : "conflitos de edição simultânea"}
+              </h2>
+              <p className="text-xs text-amber-900">
+                Nenhum dado foi sobrescrito silenciosamente. Compare sua alteração com a do servidor e escolha qual manter.
+              </p>
+            </div>
           </div>
           <button
             type="button"
-            onClick={onOpenSetup}
-            className="h-11 px-4 rounded-xl bg-amber-900 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+            onClick={onOpenConflictModal}
+            className="min-h-[44px] px-4 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold whitespace-nowrap shrink-0"
           >
-            Conectar planilha
+            Resolver conflitos
           </button>
-        </div>
+        </section>
       )}
 
+      {/* Lista de Operações na Fila */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900">
-              Operações pendentes ({queue.length})
+              Operações na fila ({outbox.length})
             </h2>
             <p className="text-xs text-slate-500">
-              {queue.length === 0
-                ? "Tudo sincronizado com a planilha."
-                : "Clique em enviar para sincronizar agora."}
+              Sincroniza automaticamente ao abrir, recuperar internet e voltar ao primeiro plano.
             </p>
           </div>
-          <div className="flex items-center gap-2">
-            {errorCount > 0 && (
-              <button
-                type="button"
-                onClick={onClearErrors}
-                className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                Limpar erros
-              </button>
+          <button
+            type="button"
+            disabled={!syncStatus.online || syncStatus.syncing || !supabaseReady}
+            onClick={() => void onSyncNow()}
+            className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+          >
+            {syncStatus.syncing ? (
+              <RefreshCw className="w-4 h-4 animate-spin" />
+            ) : (
+              <UploadCloud className="w-4 h-4" />
             )}
-            <button
-              type="button"
-              disabled={!isConnected || isSyncing || queue.length === 0}
-              onClick={() => void onFlushQueue()}
-              className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
-            >
-              {isSyncing ? (
-                <RefreshCw className="w-4 h-4 animate-spin" />
-              ) : (
-                <UploadCloud className="w-4 h-4" />
-              )}
-              <span>{isSyncing ? "Enviando..." : "Enviar agora"}</span>
-            </button>
-          </div>
+            <span>
+              {syncStatus.syncing
+                ? "Sincronizando..."
+                : pendingOrErrorItems.length > 0
+                  ? `Sincronizar agora (${pendingOrErrorItems.length})`
+                  : "Sincronizar agora"}
+            </span>
+          </button>
         </div>
 
-        {queue.length === 0 ? (
+        {outbox.length === 0 ? (
           <div className="py-8 text-center space-y-2">
             <CheckCircle2 className="w-8 h-8 text-[#176b4d] mx-auto" />
             <p className="text-sm font-medium text-slate-700">
-              Nenhuma operação aguardando envio.
+              Tudo sincronizado. Nenhuma operação pendente no dispositivo.
             </p>
           </div>
         ) : (
           <div className="divide-y divide-slate-100">
-            {queue.map((item) => (
+            {outbox.map((item) => (
               <div
-                key={item.localId}
+                key={item.client_op_id}
                 className="py-3.5 flex items-start justify-between gap-3"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="flex items-center gap-2">
-                    {item.status === "erro" ? (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {item.status === "conflito" ? (
+                      <GitMerge className="w-4 h-4 text-amber-700 shrink-0" />
+                    ) : item.status === "erro" ? (
                       <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
                     ) : item.status === "enviando" ? (
                       <RefreshCw className="w-4 h-4 text-[#176b4d] animate-spin shrink-0" />
@@ -123,29 +271,133 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     <span className="text-sm font-semibold text-slate-900 truncate">
                       {item.label}
                     </span>
+                    <span
+                      className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                        item.status === "conflito"
+                          ? "bg-amber-50 border-amber-200 text-amber-800"
+                          : item.status === "erro"
+                            ? "bg-red-50 border-red-200 text-red-800"
+                            : "bg-slate-50 border-slate-200 text-slate-600"
+                      }`}
+                    >
+                      {item.status}
+                    </span>
                   </div>
                   <div className="text-xs text-slate-500 font-mono-tabular">
-                    {item.method} {item.route} <span aria-hidden="true">·</span>{" "}
-                    {new Date(item.createdAt).toLocaleTimeString("pt-BR")}
+                    UUID {item.client_op_id.slice(0, 8)} · {item.attempts} tentativa(s) ·{" "}
+                    {new Date(item.created_at).toLocaleTimeString("pt-BR")}
                   </div>
-                  {item.errorMessage && (
-                    <div className="text-xs text-red-700 font-medium">{item.errorMessage}</div>
+                  {item.error_message && (
+                    <div className="text-xs text-red-700 font-medium">{item.error_message}</div>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  aria-label="Remover da fila"
-                  onClick={() => onRemoveItem(item.localId)}
-                  className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center shrink-0"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {item.status === "conflito" ? (
+                  <button
+                    type="button"
+                    onClick={onOpenConflictModal}
+                    className="min-h-[40px] px-3 rounded-xl bg-amber-100 text-amber-900 text-xs font-semibold shrink-0"
+                  >
+                    Resolver
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label="Remover da fila"
+                    onClick={() => void onRemoveItem(item.client_op_id)}
+                    className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center shrink-0"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             ))}
           </div>
         )}
       </section>
+
+      {/* Migração Assistida do Google Sheets (Somente leitura — mantém planilha intacta como backup) */}
+      {isAdmin && (
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-slate-900">
+                Migrar dados do Google Sheets para o Supabase (Backup intacto)
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Importa localizações, poligonais, selos, visitorias e itens de{" "}
+                <strong>serviços selos</strong> preservando IDs legados, datas e relacionamentos. Nenhuma linha é alterada ou removida na planilha original.
+              </p>
+            </div>
+            <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0" />
+          </div>
+
+          <form onSubmit={(e) => void handleRunMigration(e)} className="space-y-3">
+            <div>
+              <label
+                htmlFor="backup-gas-url"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                URL do Web App do Google Apps Script (/exec — usada apenas para leitura)
+              </label>
+              <input
+                id="backup-gas-url"
+                type="url"
+                value={backupUrlInput}
+                onChange={(e) => setBackupUrlInput(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+              />
+            </div>
+
+            {migrationProgress && (
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
+                <span>
+                  <strong>{migrationProgress.stage}:</strong> {migrationProgress.detail}
+                </span>
+              </div>
+            )}
+
+            {migrationError && (
+              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+                {migrationError}
+              </div>
+            )}
+
+            {migrationSummary && (
+              <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+                <div className="font-bold">Migração concluída com a planilha original intacta:</div>
+                <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
+                  <div>Localizações: {migrationSummary.areasImported}</div>
+                  <div>Poligonais: {migrationSummary.poligonaisImported}</div>
+                  <div>Selos: {migrationSummary.selosImported}</div>
+                  <div>Visitorias: {migrationSummary.visitoriasImported}</div>
+                  <div>Serviços: {migrationSummary.servicosSelosImported}</div>
+                </div>
+                {migrationSummary.warnings.length > 0 && (
+                  <ul className="list-disc pl-4 text-amber-900 space-y-0.5 pt-1">
+                    {migrationSummary.warnings.slice(0, 6).map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={migrating || !supabaseReady || !syncStatus.online}
+              className="min-h-[46px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+            >
+              <Database className="w-4 h-4" />
+              <span>
+                {migrating ? "Importando dados..." : "Importar do Google Sheets (Somente leitura)"}
+              </span>
+            </button>
+          </form>
+        </section>
+      )}
     </div>
   );
 };
