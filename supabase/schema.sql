@@ -937,3 +937,31 @@ BEGIN
   RETURN v_response;
 END;
 $$;
+
+-- ----------------------------------------------------------------------------
+-- 8. Permissões de acesso para usuários autenticados (necessário além das RLS)
+-- ----------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA public TO authenticated;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.perfis_usuarios,
+  public.areas,
+  public.poligonais,
+  public.selos,
+  public.visitorias,
+  public.servicos_selos,
+  public.sync_operacoes_log
+TO authenticated;
+
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+
+GRANT EXECUTE ON FUNCTION
+  public.normalize_area(text),
+  public.normalize_text(text),
+  public.normalize_seal(text),
+  public.current_user_role(),
+  public.is_active_operator(),
+  public.is_admin(),
+  public.sync_aplicar_operacao(uuid, text, integer, boolean, jsonb)
+TO authenticated;
+
