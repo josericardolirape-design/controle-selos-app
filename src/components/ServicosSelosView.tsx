@@ -1025,67 +1025,28 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             <div className="space-y-3">
               {filteredResults.map((item) => {
                 const campos = [item.colM, item.colO, item.colP, item.colQ];
-                const seloDisplay =
-                  item.seloConcatenado || item.chaveConcatenada || "—";
                 return (
                   <article
                     key={item.rowNumber}
                     className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3.5"
                   >
-                    {/* Cabeçalho da linha, status do cruzamento e dados tratados */}
-                    <div className="space-y-2 border-b border-slate-100 pb-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-[#176b4d] font-mono-tabular">
-                          Linha {item.rowNumber}
+                    {/* Status do cruzamento com a aba Selos */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {item.cruzadoComSelos ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                          <span>
+                            Cruzado com aba Selos
+                            {item.seloAbaSelos?.status === "finalizado"
+                              ? " · Finalizado"
+                              : " · Em andamento"}
+                          </span>
                         </span>
-                        {item.cruzadoComSelos ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
-                            <span>
-                              Cruzado com aba Selos
-                              {item.seloAbaSelos?.status === "finalizado"
-                                ? " · Finalizado"
-                                : " · Em andamento"}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
-                            Não cadastrado na aba Selos
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs bg-slate-50 rounded-xl p-2.5 border border-slate-200/70">
-                        <div className="min-w-0">
-                          <span className="text-[11px] text-slate-500 block">
-                            Poligonal (Col G)
-                          </span>
-                          <span className="font-bold text-slate-900 break-words">
-                            {item.poligonalTratada || "—"}
-                          </span>
-                        </div>
-                        <div className="min-w-0">
-                          <span className="text-[11px] text-slate-500 block">
-                            Localização (Col G)
-                          </span>
-                          <span className="font-bold text-slate-900 break-words">
-                            {item.localizacaoTratada || "—"}
-                          </span>
-                        </div>
-                        <div className="min-w-0">
-                          <span className="text-[11px] text-slate-500 block">
-                            Selo (Col I + J)
-                          </span>
-                          <span className="font-bold text-[#176b4d] font-mono-tabular break-words">
-                            {seloDisplay}
-                          </span>
-                          {(item.colunaI || item.colunaJ) && (
-                            <span className="text-[10px] text-slate-400 block font-mono-tabular">
-                              I: {item.colunaI || "∅"} · J: {item.colunaJ || "∅"}
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                      ) : (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+                          Não cadastrado na aba Selos
+                        </span>
+                      )}
                     </div>
 
                     {/* Grid 2x2 com colunas M, O, P, Q */}
@@ -1178,21 +1139,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-bold text-[#176b4d] font-mono-tabular">
-                  Linha {activeItem.rowNumber} · aba &quot;{sheetNameFound}&quot;
-                </p>
-                <h3 className="text-base font-bold text-slate-900 mt-0.5">
+                <h3 className="text-base font-bold text-slate-900">
                   Lançar Adição e Supressão
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5 break-words">
-                  {[
-                    activeItem.poligonalTratada,
-                    activeItem.localizacaoTratada,
-                    activeItem.seloConcatenado || activeItem.chaveConcatenada,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </p>
+                {(activeItem.colO.valorFormatado || activeItem.colM.valorFormatado) && (
+                  <p className="text-xs text-slate-500 mt-0.5 break-words">
+                    {[activeItem.colM.valorFormatado, activeItem.colO.valorFormatado]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                )}
               </div>
               <button
                 type="button"
