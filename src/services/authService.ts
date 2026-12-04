@@ -86,6 +86,28 @@ export async function restorePersistedAuth(): Promise<{
   return { session: data.session, profile };
 }
 
+function translateAuthError(message: string | undefined, fallback: string): string {
+  const msg = (message || "").trim();
+  const lower = msg.toLowerCase();
+  if (!lower) return fallback;
+  if (lower.includes("invalid login credentials")) {
+    return "E-mail ou senha inválidos.";
+  }
+  if (lower.includes("email not confirmed")) {
+    return "E-mail ainda não confirmado. Confira sua caixa de entrada ou desative 'Confirm email' em Authentication > Providers > Email no Supabase.";
+  }
+  if (lower.includes("email rate limit exceeded") || lower.includes("rate limit")) {
+    return "Limite de envio de e-mails do Supabase atingido. Aguarde alguns minutos ou desative 'Confirm email' em Authentication > Providers > Email no Supabase.";
+  }
+  if (lower.includes("user already registered")) {
+    return "Este e-mail já tem conta cadastrada. Acesse pela aba Entrar.";
+  }
+  if (lower.includes("invalid format") || lower.includes("invalid email")) {
+    return "E-mail inválido. Confira se digitou corretamente (ex.: .com sem letras extras).";
+  }
+  return msg;
+}
+
 export async function signInWithEmailPassword(
   email: string,
   password: string,
@@ -99,11 +121,7 @@ export async function signInWithEmailPassword(
     password,
   });
   if (error || !data.session) {
-    throw new Error(
-      error?.message === "Invalid login credentials"
-        ? "E-mail ou senha inválidos."
-        : error?.message || "Não foi possível entrar.",
-    );
+    throw new Error(translateAuthError(error?.message, "Não foi possível entrar."));
   }
   const profile = await fetchAndCacheProfile(data.session);
   if (!profile.ativo) {
@@ -132,7 +150,7 @@ export async function signUpWithEmailPassword(params: {
     },
   });
   if (error) {
-    throw new Error(error.message || "Não foi possível criar a conta.");
+    throw new Error(translateAuthError(error.message, "Não foi possível criar a conta."));
   }
   if (!data.session) {
     return { session: null, profile: null, needsConfirmation: true };

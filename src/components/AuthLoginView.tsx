@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { AlertTriangle, CheckSquare, Database, Lock, Mail, User, WifiOff } from "lucide-react";
+import { AlertTriangle, CheckSquare, Database, Eye, EyeOff, Lock, Mail, User, WifiOff } from "lucide-react";
 import { signInWithEmailPassword, signUpWithEmailPassword } from "../services/authService";
 import type { UserProfile } from "../types/checklist";
 import { PWAInstallButton } from "./PWAInstallButton";
@@ -20,6 +20,7 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [nome, setNome] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -209,14 +210,23 @@ export const AuthLoginView: React.FC<AuthLoginViewProps> = ({
                   <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
                     id="auth-password"
-                    type="password"
+                    type={showPassword ? "text" : "password"}
                     autoComplete={mode === "login" ? "current-password" : "new-password"}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="Mínimo 6 caracteres"
                     required
-                    className="w-full min-h-[48px] pl-10 pr-3.5 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                    className="w-full min-h-[48px] pl-10 pr-12 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
                   />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? "Ocultar senha" : "Visualizar senha"}
+                    title={showPassword ? "Ocultar senha" : "Visualizar senha"}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 flex items-center justify-center transition-colors"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
 
