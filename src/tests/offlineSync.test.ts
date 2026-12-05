@@ -17,10 +17,12 @@ import {
   type SyncTransport,
   createLocalCadastroAndEnqueue,
   createLocalSeloAndEnqueue,
+  createLocalServicoSeloAndEnqueue,
   createLocalVistoriaAndEnqueue,
   updateLocalSeloAndEnqueue,
   updateLocalServicoSeloAndEnqueue,
 } from "../services/syncEngine";
+import { groupServicosComAlteracao } from "../utils/servicosReportPdf";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -279,6 +281,79 @@ class InMemoryServerMock implements SyncTransport {
         },
         version: next.version,
       };
+    } else if (params.op_type === "criar_servico_selo") {
+      const id = String(params.payload.id || `srv-ss-${this.servicos_selos.length + 1}`);
+      const loc = String(params.payload.localizacao || "").trim();
+      const poly = String(params.payload.poligonal || "").trim();
+      const seloNum = String(params.payload.numero_selo || "").trim();
+      const prop = String(params.payload.proprietario || "").trim();
+      const tipo = String(params.payload.tipo_servico || "SERVIÇO EXTRA").trim();
+      const servico = String(params.payload.servico || "").trim();
+      const qtd = String(params.payload.quantidade || "0").trim();
+      const total = String(params.payload.total || "0").trim();
+      const adicao = Number(params.payload.adicao ?? 0);
+      const supressao = Number(params.payload.supressao ?? 0);
+      const responsavel = String(params.payload.responsavel || "App").trim();
+
+      const item: ServicoSeloItem = {
+        id,
+        rowNumber: 0,
+        colunaG: `${poly} - ${loc}`,
+        poligonalTratada: poly,
+        localizacaoTratada: loc,
+        proprietario: prop,
+        proprietarioColuna: "APP",
+        colunaI: seloNum,
+        colunaJ: "",
+        seloConcatenado: seloNum,
+        chaveConcatenada: `${loc}|${poly}|${seloNum}`,
+        colM: { coluna: "M", titulo: "Tipo de serviço", valor: tipo, valorFormatado: tipo },
+        colO: { coluna: "O", titulo: "Serviço", valor: servico, valorFormatado: servico },
+        colP: { coluna: "P", titulo: "Qtd", valor: qtd, valorFormatado: qtd },
+        colQ: { coluna: "Q", titulo: "Total", valor: total, valorFormatado: total },
+        adicao,
+        adicaoTitulo: "Adição",
+        supressao,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "04/12/2026",
+        logRegistro: `04/12/2026 | ${responsavel} | Serviço incluído no app`,
+        version: 1,
+      };
+      this.servicos_selos.push(item);
+
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "servico_selo",
+        entity_id: item.id,
+        servico_selo: {
+          id: item.id,
+          legacy_row_number: null,
+          adicao: item.adicao,
+          supressao: item.supressao,
+          data_registro: item.dataRegistro,
+          log_registro: item.logRegistro,
+          version: 1,
+          coluna_g: item.colunaG,
+          poligonal_tratada: item.poligonalTratada,
+          localizacao_tratada: item.localizacaoTratada,
+          proprietario: item.proprietario,
+          proprietario_coluna: item.proprietarioColuna,
+          coluna_i: item.colunaI,
+          coluna_j: item.colunaJ,
+          selo_concatenado: item.seloConcatenado,
+          chave_concatenada: item.chaveConcatenada,
+          col_m_titulo: item.colM.titulo,
+          col_m_valor: item.colM.valorFormatado,
+          col_o_titulo: item.colO.titulo,
+          col_o_valor: item.colO.valorFormatado,
+          col_p_titulo: item.colP.titulo,
+          col_p_valor: item.colP.valorFormatado,
+          col_q_titulo: item.colQ.titulo,
+          col_q_valor: item.colQ.valorFormatado,
+        },
+        version: 1,
+      };
     } else {
       throw new Error(`Operação não suportada no mock: ${params.op_type}`);
     }
@@ -301,6 +376,13 @@ class InMemoryServerMock implements SyncTransport {
       visitorias: [...this.visitorias],
       servicos_selos: [...this.servicos_selos],
     };
+  }
+
+  async updateServicoLegacyRowNumber(id: string, rowNumber: number): Promise<void> {
+    const idx = this.servicos_selos.findIndex((s) => s.id === id);
+    if (idx >= 0 && !this.servicos_selos[idx].rowNumber) {
+      this.servicos_selos[idx] = { ...this.servicos_selos[idx], rowNumber };
+    }
   }
 }
 
@@ -560,5 +642,95 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const syncedLocal = await db.selos.get("selo-conflito-1");
     expect(syncedLocal?.pendencia).toBe("Versão oficial do servidor v4");
     expect(syncedLocal?._conflict).toBeFalsy();
+  });
+
+  it("5. Inclusão de novo serviço no selo, relatório agrupado e espelho automático no Google Sheets", async () => {
+    testDbCounter += 1;
+    const testDb = createChecklistDb(`test_checklist_${testDbCounter}`);
+    const server = new InMemoryServerMock();
+    const createdInSheetsCalls: Array<{ payload: Record<string, unknown>; gasUrl?: string }> = [];
+    const updatedInSheetsCalls: Array<{ rowNumber: number; payload: Record<string, unknown> }> = [];
+
+    const engine = new OfflineFirstSyncEngine({
+      db: testDb,
+      getTransport: () => server,
+      isOnline: () => true,
+      getGasUrl: () => "https://script.google.com/macros/s/AKfycbTestScript/exec",
+      mirrorCreateServicoToSheets: async (payload, gasUrl) => {
+        createdInSheetsCalls.push({ payload, gasUrl });
+        return {
+          id: "sheet-row-350",
+          rowNumber: 350,
+          colunaI: "J",
+          colunaJ: "2",
+          seloConcatenado: "J2",
+          chaveConcatenada: "Mustardinha|1|J2",
+          colM: { coluna: "M", titulo: "Tipo de serviço", valor: payload.tipo_servico, valorFormatado: payload.tipo_servico },
+          colO: { coluna: "O", titulo: "Serviço", valor: payload.servico, valorFormatado: payload.servico },
+          colP: { coluna: "P", titulo: "Qtd", valor: payload.quantidade || "0", valorFormatado: payload.quantidade || "0" },
+          colQ: { coluna: "Q", titulo: "Total", valor: payload.total || "0", valorFormatado: payload.total || "0" },
+          adicao: payload.adicao,
+          adicaoTitulo: "Adição",
+          supressao: payload.supressao,
+          supressaoTitulo: "Supressão",
+          dataRegistro: "05/12/2026",
+          logRegistro: "ok",
+        };
+      },
+      mirrorUpdateServicoToSheets: async (rowNumber, payload) => {
+        updatedInSheetsCalls.push({ rowNumber, payload });
+        return server.servicos_selos[0];
+      },
+    });
+
+    const created = await createLocalServicoSeloAndEnqueue(testDb, engine, {
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      numero_selo: "J2",
+      proprietario: "Maria das Graças",
+      tipo_servico: "SERVIÇO EXTRA",
+      servico: "PINTURA EXTERNA",
+      quantidade: "12",
+      total: "360",
+      adicao: 4.5,
+      supressao: 0,
+      responsavel: "Alécio",
+    });
+
+    expect(created.adicao).toBe(4.5);
+    expect(created.colO.valorFormatado).toBe("PINTURA EXTERNA");
+
+    const syncRes1 = await engine.syncNow();
+    expect(syncRes1.pendingCount).toBe(0);
+    expect(syncRes1.sheetsMirrorWarning).toBeNull();
+    expect(createdInSheetsCalls).toHaveLength(1);
+    expect(server.servicos_selos[0].rowNumber).toBe(350);
+
+    // Edita adição/supressão do mesmo serviço e verifica PATCH automático para a linha 350 do Google Sheets
+    const savedRow = (await testDb.servicos_selos.get(created.id!))!;
+    await updateLocalServicoSeloAndEnqueue(testDb, engine, savedRow, {
+      modo: "somar",
+      adicaoDelta: 1.5,
+      supressaoDelta: 2,
+      responsavel: "Alécio",
+    });
+
+    const syncRes2 = await engine.syncNow();
+    expect(syncRes2.pendingCount).toBe(0);
+    expect(updatedInSheetsCalls).toHaveLength(1);
+    expect(updatedInSheetsCalls[0].rowNumber).toBe(350);
+    expect(updatedInSheetsCalls[0].payload.modo).toBe("definir");
+    expect(updatedInSheetsCalls[0].payload.adicaoValor).toBe(6);
+    expect(updatedInSheetsCalls[0].payload.supressaoValor).toBe(2);
+
+    // Verifica agrupamento do relatório por selo
+    const allChanged = (await testDb.servicos_selos.toArray()).filter(
+      (i) => (i.adicao ?? 0) !== 0 || (i.supressao ?? 0) !== 0,
+    );
+    const groups = groupServicosComAlteracao(allChanged);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].numeroSelo).toBe("J2");
+    expect(groups[0].totalAdicao).toBe(6);
+    expect(groups[0].totalSupressao).toBe(2);
   });
 });

@@ -35,10 +35,12 @@ import {
   OfflineFirstSyncEngine,
   createLocalCadastroAndEnqueue,
   createLocalSeloAndEnqueue,
+  createLocalServicoSeloAndEnqueue,
   createLocalVistoriaAndEnqueue,
   createSupabaseSyncTransport,
   deleteLocalSeloAndEnqueue,
   editLocalCadastroAndEnqueue,
+  saveSharedGasUrlToSupabase,
   updateLocalSeloAndEnqueue,
   updateLocalServicoSeloAndEnqueue,
 } from "./services/syncEngine";
@@ -61,7 +63,7 @@ const INITIAL_CACHE: LocalCacheState = {
   selosEmAndamento: [],
   selosTodos: [],
   supportsServicosSelos: true,
-  servicosSelosParserVersion: 3,
+  servicosSelosParserVersion: 4,
   lastSyncedAt: null,
   supportsBatch: true,
 };
@@ -102,6 +104,16 @@ export default function App() {
 
   const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
 
+  const gasUrlRef = useRef(gasUrl);
+  useEffect(() => {
+    gasUrlRef.current = gasUrl;
+  }, [gasUrl]);
+
+  const userProfileRef = useRef(userProfile);
+  useEffect(() => {
+    userProfileRef.current = userProfile;
+  }, [userProfile]);
+
   const syncEngine = useMemo(
     () =>
       new OfflineFirstSyncEngine({
@@ -111,6 +123,20 @@ export default function App() {
           return client ? createSupabaseSyncTransport(client) : null;
         },
         isOnline: () => (typeof navigator !== "undefined" ? navigator.onLine : true),
+        getGasUrl: () => gasUrlRef.current,
+        onGasUrlPulled: (pulledUrl) => {
+          const cleaned = pulledUrl.trim();
+          if (cleaned && cleaned !== gasUrlRef.current) {
+            setStoredGasUrl(cleaned);
+            setGasUrl(cleaned);
+          }
+        },
+        onMissingRemoteGasUrl: () => {
+          const client = getSupabaseClient();
+          if (client && userProfileRef.current?.role === "administrador" && gasUrlRef.current) {
+            void saveSharedGasUrlToSupabase(client, gasUrlRef.current);
+          }
+        },
       }),
     [],
   );
@@ -280,11 +306,18 @@ export default function App() {
     [syncEngine, refreshFromDexie],
   );
 
-  const handleUpdateGasBackupUrl = useCallback((nextUrl: string) => {
-    const cleaned = nextUrl.trim();
-    setStoredGasUrl(cleaned);
-    setGasUrl(cleaned);
-  }, []);
+  const handleUpdateGasBackupUrl = useCallback(
+    (nextUrl: string) => {
+      const cleaned = nextUrl.trim();
+      setStoredGasUrl(cleaned);
+      setGasUrl(cleaned);
+      const client = getSupabaseClient();
+      if (client && (!userProfile || userProfile.role === "administrador")) {
+        void saveSharedGasUrlToSupabase(client, cleaned);
+      }
+    },
+    [userProfile],
+  );
 
   // Handlers CRUD offline-first (Dexie + Fila Outbox + Sync em segundo plano)
   const handleCreateCadastro = async (payload: {
@@ -376,6 +409,27 @@ export default function App() {
       void triggerSync();
     }
     return updated;
+  };
+
+  const handleCreateServicoSelo = async (payload: {
+    localizacao: string;
+    poligonal: string;
+    numero_selo: string;
+    proprietario: string;
+    tipo_servico: string;
+    servico: string;
+    quantidade?: string;
+    total?: string;
+    adicao: number;
+    supressao: number;
+    responsavel: string;
+  }): Promise<ServicoSeloItem> => {
+    const created = await createLocalServicoSeloAndEnqueue(db, syncEngine, payload);
+    await refreshFromDexie();
+    if (navigator.onLine && supabaseReady) {
+      void triggerSync();
+    }
+    return created;
   };
 
   const handleSignOut = async () => {
@@ -575,6 +629,24 @@ export default function App() {
         </div>
       )}
 
+      {syncStatus.sheetsMirrorWarning && (
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950">
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>{syncStatus.sheetsMirrorWarning}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab("servicos_selos")}
+              className="px-2.5 py-1 rounded-lg border border-amber-300 text-amber-900 font-semibold"
+            >
+              Verificar Apps Script
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Conteúdo Principal */}
       <main
         className={`flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 md:pb-10 ${
@@ -634,6 +706,8 @@ export default function App() {
             }
             onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
             onUpdateServicoSelo={handleUpdateServicoSelo}
+            onCreateServicoSelo={handleCreateServicoSelo}
+            syncVersion={syncVersion}
             onSearchFocusChange={setIsLocationSearching}
           />
         )}

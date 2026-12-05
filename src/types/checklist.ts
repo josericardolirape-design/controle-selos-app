@@ -164,7 +164,8 @@ export type QueuedOpType =
   | "criar_selo"
   | "atualizar_selo"
   | "excluir_selo"
-  | "atualizar_servico_selo";
+  | "atualizar_servico_selo"
+  | "criar_servico_selo";
 
 export type SyncEntityType =
   | "area"
@@ -229,4 +230,5 @@ export interface SyncStatusState {
   errorCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
+  sheetsMirrorWarning?: string | null;
 }

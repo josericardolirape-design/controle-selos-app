@@ -50,6 +50,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   onSignOut,
 }) => {
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
+  const [showSheetsConfig, setShowSheetsConfig] = useState(false);
+  const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
   const [migrationSummary, setMigrationSummary] = useState<SheetsMigrationSummary | null>(null);
@@ -59,6 +61,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  const handleSaveGasUrlOnly = () => {
+    setMigrationError(null);
+    setUrlSavedNotice(null);
+    const url = backupUrlInput.trim();
+    if (!isValidGasUrl(url)) {
+      setMigrationError("Informe uma URL válida do Google Apps Script terminando em /exec.");
+      return;
+    }
+    onUpdateGasBackupUrl(url);
+    setUrlSavedNotice("URL salva e compartilhada com toda a equipe via Supabase.");
+    window.setTimeout(() => setUrlSavedNotice(null), 5000);
+  };
 
   const handleRunMigration = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -183,6 +198,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
         </div>
       </div>
+
+      {syncStatus.sheetsMirrorWarning && (
+        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-2.5 text-xs text-amber-950">
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold">Aviso do espelho automático no Google Sheets</p>
+            <p className="mt-0.5 text-amber-900">{syncStatus.sheetsMirrorWarning}</p>
+          </div>
+        </section>
+      )}
 
       {/* Alerta de conflitos */}
       {conflictItems.length > 0 && (
@@ -316,86 +341,117 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         )}
       </section>
 
-      {/* Migração Assistida do Google Sheets (Somente leitura — mantém planilha intacta como backup) */}
+      {/* Integração / Migração do Google Sheets (recolhível para manter a tela limpa; visível apenas para Administrador) */}
       {isAdmin && (
         <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="space-y-1">
-              <h2 className="text-base font-bold text-slate-900">
-                Migrar dados do Google Sheets para o Supabase (Backup intacto)
-              </h2>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Importa localizações, poligonais, selos, visitorias e itens de{" "}
-                <strong>serviços selos</strong> preservando IDs legados, datas e relacionamentos. Nenhuma linha é alterada ou removida na planilha original.
-              </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                  Conexão com Google Sheets (Administrador)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {isValidGasUrl(gasBackupUrl)
+                    ? "Link /exec já conectado e compartilhado automaticamente com toda a equipe."
+                    : "Configure o link /exec uma única vez para espelhar serviços automaticamente."}
+                </p>
+              </div>
             </div>
-            <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0" />
+            <button
+              type="button"
+              onClick={() => setShowSheetsConfig((prev) => !prev)}
+              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
+            >
+              {showSheetsConfig ? "Ocultar configurações" : "Configurar / Importar planilha"}
+            </button>
           </div>
 
-          <form onSubmit={(e) => void handleRunMigration(e)} className="space-y-3">
-            <div>
-              <label
-                htmlFor="backup-gas-url"
-                className="block text-xs font-semibold text-slate-700 mb-1.5"
-              >
-                URL do Web App do Google Apps Script (/exec — usada apenas para leitura)
-              </label>
-              <input
-                id="backup-gas-url"
-                type="url"
-                value={backupUrlInput}
-                onChange={(e) => setBackupUrlInput(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
-                className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-              />
-            </div>
-
-            {migrationProgress && (
-              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
-                <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
-                <span>
-                  <strong>{migrationProgress.stage}:</strong> {migrationProgress.detail}
-                </span>
+          {showSheetsConfig && (
+            <form onSubmit={(e) => void handleRunMigration(e)} className="space-y-3 pt-2 border-t border-slate-100">
+              <div>
+                <label
+                  htmlFor="backup-gas-url"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  URL do Web App do Google Apps Script (/exec)
+                </label>
+                <input
+                  id="backup-gas-url"
+                  type="url"
+                  value={backupUrlInput}
+                  onChange={(e) => setBackupUrlInput(e.target.value)}
+                  placeholder="https://script.google.com/macros/s/.../exec"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Se você atualizar o código no Apps Script usando <strong>Gerenciar implantações &gt; Editar &gt; Nova versão</strong>, essa URL não muda.
+                </p>
               </div>
-            )}
 
-            {migrationError && (
-              <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
-                {migrationError}
-              </div>
-            )}
-
-            {migrationSummary && (
-              <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-                <div className="font-bold">Migração concluída com a planilha original intacta:</div>
-                <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
-                  <div>Localizações: {migrationSummary.areasImported}</div>
-                  <div>Poligonais: {migrationSummary.poligonaisImported}</div>
-                  <div>Selos: {migrationSummary.selosImported}</div>
-                  <div>Visitorias: {migrationSummary.visitoriasImported}</div>
-                  <div>Serviços: {migrationSummary.servicosSelosImported}</div>
+              {urlSavedNotice && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 font-medium">
+                  {urlSavedNotice}
                 </div>
-                {migrationSummary.warnings.length > 0 && (
-                  <ul className="list-disc pl-4 text-amber-900 space-y-0.5 pt-1">
-                    {migrationSummary.warnings.slice(0, 6).map((w, idx) => (
-                      <li key={idx}>{w}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
+              )}
 
-            <button
-              type="submit"
-              disabled={migrating || !supabaseReady || !syncStatus.online}
-              className="min-h-[46px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
-            >
-              <Database className="w-4 h-4" />
-              <span>
-                {migrating ? "Importando dados..." : "Importar do Google Sheets (Somente leitura)"}
-              </span>
-            </button>
-          </form>
+              {migrationProgress && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
+                  <span>
+                    <strong>{migrationProgress.stage}:</strong> {migrationProgress.detail}
+                  </span>
+                </div>
+              )}
+
+              {migrationError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+                  {migrationError}
+                </div>
+              )}
+
+              {migrationSummary && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+                  <div className="font-bold">Migração concluída com a planilha original intacta:</div>
+                  <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <div>Localizações: {migrationSummary.areasImported}</div>
+                    <div>Poligonais: {migrationSummary.poligonaisImported}</div>
+                    <div>Selos: {migrationSummary.selosImported}</div>
+                    <div>Visitorias: {migrationSummary.visitoriasImported}</div>
+                    <div>Serviços: {migrationSummary.servicosSelosImported}</div>
+                  </div>
+                  {migrationSummary.warnings.length > 0 && (
+                    <ul className="list-disc pl-4 text-amber-900 space-y-0.5 pt-1">
+                      {migrationSummary.warnings.slice(0, 6).map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleSaveGasUrlOnly}
+                  disabled={migrating}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold"
+                >
+                  Salvar URL compartilhada
+                </button>
+                <button
+                  type="submit"
+                  disabled={migrating || !supabaseReady || !syncStatus.online}
+                  className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
+                >
+                  <Database className="w-4 h-4" />
+                  <span>
+                    {migrating ? "Importando dados..." : "Importar do Google Sheets"}
+                  </span>
+                </button>
+              </div>
+            </form>
+          )}
         </section>
       )}
     </div>

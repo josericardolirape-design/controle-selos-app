@@ -360,6 +360,34 @@ CREATE INDEX IF NOT EXISTS idx_sync_operacoes_user_created
   ON public.sync_operacoes_log (user_id, created_at DESC);
 
 -- ----------------------------------------------------------------------------
+-- 5b. Configurações compartilhadas do app (ex.: URL /exec do Google Sheets)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.configuracoes_app (
+  key text PRIMARY KEY,
+  value text NOT NULL DEFAULT '',
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE OR REPLACE FUNCTION public.touch_configuracoes_app()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  NEW.updated_at := now();
+  NEW.updated_by := coalesce(auth.uid(), NEW.updated_by);
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_configuracoes_app_audit ON public.configuracoes_app;
+CREATE TRIGGER trg_configuracoes_app_audit
+  BEFORE INSERT OR UPDATE ON public.configuracoes_app
+  FOR EACH ROW EXECUTE FUNCTION public.touch_configuracoes_app();
+
+-- ----------------------------------------------------------------------------
 -- 6. Row Level Security (RLS)
 -- ----------------------------------------------------------------------------
 ALTER TABLE public.perfis_usuarios ENABLE ROW LEVEL SECURITY;
@@ -369,6 +397,7 @@ ALTER TABLE public.selos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.visitorias ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.servicos_selos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sync_operacoes_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.configuracoes_app ENABLE ROW LEVEL SECURITY;
 
 -- perfis_usuarios
 DROP POLICY IF EXISTS perfis_select_own_or_admin ON public.perfis_usuarios;
@@ -464,8 +493,9 @@ CREATE POLICY servicos_selos_select_operator ON public.servicos_selos
   FOR SELECT USING (public.is_active_operator());
 
 DROP POLICY IF EXISTS servicos_selos_insert_admin ON public.servicos_selos;
-CREATE POLICY servicos_selos_insert_admin ON public.servicos_selos
-  FOR INSERT WITH CHECK (public.is_admin());
+DROP POLICY IF EXISTS servicos_selos_insert_operator ON public.servicos_selos;
+CREATE POLICY servicos_selos_insert_operator ON public.servicos_selos
+  FOR INSERT WITH CHECK (public.is_active_operator());
 
 DROP POLICY IF EXISTS servicos_selos_update_operator ON public.servicos_selos;
 CREATE POLICY servicos_selos_update_operator ON public.servicos_selos
@@ -484,6 +514,24 @@ CREATE POLICY sync_log_select_own ON public.sync_operacoes_log
 DROP POLICY IF EXISTS sync_log_insert_own ON public.sync_operacoes_log;
 CREATE POLICY sync_log_insert_own ON public.sync_operacoes_log
   FOR INSERT WITH CHECK (user_id = auth.uid() AND public.is_active_operator());
+
+-- configuracoes_app
+DROP POLICY IF EXISTS config_select_operator ON public.configuracoes_app;
+CREATE POLICY config_select_operator ON public.configuracoes_app
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS config_insert_admin ON public.configuracoes_app;
+CREATE POLICY config_insert_admin ON public.configuracoes_app
+  FOR INSERT WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS config_update_admin ON public.configuracoes_app;
+CREATE POLICY config_update_admin ON public.configuracoes_app
+  FOR UPDATE USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS config_delete_admin ON public.configuracoes_app;
+CREATE POLICY config_delete_admin ON public.configuracoes_app
+  FOR DELETE USING (public.is_admin());
 
 -- ----------------------------------------------------------------------------
 -- 7. RPC transacional de sincronização (Idempotência + Controle de Conflitos)
@@ -522,6 +570,12 @@ DECLARE
   v_responsavel text;
   v_data_br text;
   v_log_line text;
+  v_numero_selo text;
+  v_proprietario text;
+  v_tipo_servico text;
+  v_desc_servico text;
+  v_col_p text;
+  v_col_q text;
   v_response jsonb;
 BEGIN
   IF v_user_id IS NULL OR NOT public.is_active_operator() THEN
@@ -911,6 +965,111 @@ BEGIN
       'version', v_servico.version
     );
 
+  ELSIF p_op_type = 'criar_servico_selo' THEN
+    v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
+    v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
+    v_numero_selo := trim(coalesce(p_payload ->> 'numero_selo', ''));
+    v_proprietario := trim(coalesce(p_payload ->> 'proprietario', ''));
+    v_tipo_servico := coalesce(nullif(trim(coalesce(p_payload ->> 'tipo_servico', '')), ''), 'SERVIÇO EXTRA');
+    v_desc_servico := trim(coalesce(p_payload ->> 'servico', ''));
+    v_col_p := trim(coalesce(p_payload ->> 'quantidade', ''));
+    v_col_q := trim(coalesce(p_payload ->> 'total', ''));
+    v_responsavel := trim(coalesce(p_payload ->> 'responsavel', ''));
+    v_new_adicao := round(coalesce((p_payload ->> 'adicao')::numeric, 0), 2);
+    v_new_supressao := round(coalesce((p_payload ->> 'supressao')::numeric, 0), 2);
+
+    IF v_loc = '' OR v_poly_txt = '' OR v_numero_selo = '' OR v_desc_servico = '' THEN
+      RAISE EXCEPTION 'Localização, poligonal, selo e descrição do serviço são obrigatórios.';
+    END IF;
+    IF v_responsavel = '' THEN
+      RAISE EXCEPTION 'Responsável obrigatório para registrar o log.';
+    END IF;
+
+    SELECT * INTO v_selo
+    FROM public.selos
+    WHERE deleted_at IS NULL
+      AND localizacao_normalizada = public.normalize_area(v_loc)
+      AND poligonal_normalizada = public.normalize_text(v_poly_txt)
+      AND numero_selo_normalizado = public.normalize_seal(v_numero_selo)
+    ORDER BY created_at DESC
+    LIMIT 1;
+
+    v_data_br := to_char(timezone('America/Sao_Paulo', now()), 'DD/MM/YYYY');
+    v_log_line := format(
+      '%s | %s | Serviço incluído no app | Adição: %s | Supressão: %s',
+      to_char(timezone('America/Sao_Paulo', now()), 'DD/MM/YYYY HH24:MI'),
+      v_responsavel,
+      v_new_adicao,
+      v_new_supressao
+    );
+
+    INSERT INTO public.servicos_selos (
+      id,
+      legacy_row_number,
+      selo_id,
+      chave_concatenada,
+      coluna_g,
+      poligonal_tratada,
+      localizacao_tratada,
+      proprietario,
+      proprietario_coluna,
+      coluna_i,
+      coluna_j,
+      selo_concatenado,
+      col_m_titulo,
+      col_m_valor,
+      col_o_titulo,
+      col_o_valor,
+      col_p_titulo,
+      col_p_valor,
+      col_q_titulo,
+      col_q_valor,
+      adicao,
+      adicao_titulo,
+      supressao,
+      supressao_titulo,
+      data_registro,
+      log_registro
+    )
+    VALUES (
+      coalesce(nullif(p_payload ->> 'id', '')::uuid, gen_random_uuid()),
+      NULL,
+      v_selo.id,
+      format('%s|%s|%s', v_loc, v_poly_txt, v_numero_selo),
+      format('%s - %s', v_poly_txt, v_loc),
+      v_poly_txt,
+      v_loc,
+      v_proprietario,
+      'APP',
+      v_numero_selo,
+      '',
+      v_numero_selo,
+      'Tipo de serviço',
+      v_tipo_servico,
+      'Serviço',
+      v_desc_servico,
+      'Qtd',
+      coalesce(nullif(v_col_p, ''), '0'),
+      'Total',
+      coalesce(nullif(v_col_q, ''), '0'),
+      v_new_adicao,
+      'Adição',
+      v_new_supressao,
+      'Supressão',
+      v_data_br,
+      v_log_line
+    )
+    RETURNING * INTO v_servico;
+
+    v_response := jsonb_build_object(
+      'ok', true,
+      'status', 'applied',
+      'entity_type', 'servico_selo',
+      'entity_id', v_servico.id,
+      'servico_selo', to_jsonb(v_servico),
+      'version', v_servico.version
+    );
+
   ELSE
     RAISE EXCEPTION 'Operação desconhecida: %', p_op_type;
   END IF;
@@ -950,7 +1109,8 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.selos,
   public.visitorias,
   public.servicos_selos,
-  public.sync_operacoes_log
+  public.sync_operacoes_log,
+  public.configuracoes_app
 TO authenticated;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;

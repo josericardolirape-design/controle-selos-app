@@ -14,7 +14,14 @@ import {
   toServicoSeloRecord,
   toVistoriaRecord,
 } from "../db/dexieDb";
-import { normalizeArea, normalizeSeal, normalizeText } from "./checklistClient";
+import {
+  createServicoSeloRow,
+  isValidGasUrl,
+  normalizeArea,
+  normalizeSeal,
+  normalizeText,
+  updateServicoSeloRow,
+} from "./checklistClient";
 import type {
   AreaItem,
   QueuedOpType,
@@ -67,6 +74,7 @@ export interface RemotePullPayload {
     updated_at?: string;
   }>;
   servicos_selos: ServicoSeloItem[];
+  gas_webapp_url?: string | null;
 }
 
 export interface SyncTransport {
@@ -78,6 +86,7 @@ export interface SyncTransport {
     payload: Record<string, unknown>;
   }): Promise<SyncRpcResponse>;
   pullAll(): Promise<RemotePullPayload>;
+  updateServicoLegacyRowNumber?(id: string, rowNumber: number): Promise<void>;
 }
 
 function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem {
@@ -172,22 +181,39 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
         return rows;
       };
 
-      const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw] = await Promise.all([
-        fetchTable("areas", "id, legacy_id, nome, construtora, version, updated_at"),
-        fetchTable("poligonais", "id, legacy_id, area_id, localizacao, poligonal, version, updated_at"),
-        fetchTable(
-          "selos",
-          "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
-        ),
-        fetchTable(
-          "visitorias",
-          "id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at, version, updated_at",
-        ),
-        fetchTable(
-          "servicos_selos",
-          "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
-        ),
-      ]);
+      const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw, gasUrlValue] =
+        await Promise.all([
+          fetchTable("areas", "id, legacy_id, nome, construtora, version, updated_at"),
+          fetchTable(
+            "poligonais",
+            "id, legacy_id, area_id, localizacao, poligonal, version, updated_at",
+          ),
+          fetchTable(
+            "selos",
+            "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
+          ),
+          fetchTable(
+            "visitorias",
+            "id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at, version, updated_at",
+          ),
+          fetchTable(
+            "servicos_selos",
+            "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+          ),
+          (async (): Promise<string | null> => {
+            try {
+              const { data, error } = await client
+                .from("configuracoes_app")
+                .select("value")
+                .eq("key", "gas_webapp_url")
+                .maybeSingle();
+              if (error || !data?.value) return null;
+              return String(data.value).trim() || null;
+            } catch {
+              return null;
+            }
+          })(),
+        ]);
 
       return {
         areas: areasRaw.map((r) => ({
@@ -235,31 +261,84 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           updated_at: String(r.updated_at || ""),
         })),
         servicos_selos: servicosRaw.map(mapServerServicoSeloRow),
+        gas_webapp_url: gasUrlValue,
       };
+    },
+
+    async updateServicoLegacyRowNumber(id: string, rowNumber: number) {
+      if (!rowNumber || rowNumber <= 0) return;
+      try {
+        await client
+          .from("servicos_selos")
+          .update({ legacy_row_number: rowNumber })
+          .eq("id", id)
+          .is("legacy_row_number", null);
+      } catch {
+        // não bloqueia caso ocorra conflito de concorrência no link da linha
+      }
     },
   };
 }
+
+export async function saveSharedGasUrlToSupabase(
+  client: SupabaseClient | null,
+  gasUrl: string,
+): Promise<void> {
+  if (!client) return;
+  const trimmed = gasUrl.trim();
+  if (!isValidGasUrl(trimmed)) return;
+  try {
+    await client.from("configuracoes_app").upsert(
+      {
+        key: "gas_webapp_url",
+        value: trimmed,
+      },
+      { onConflict: "key" },
+    );
+  } catch {
+    // somente administrador possui RLS de escrita em configuracoes_app
+  }
+}
+
+export type MirrorCreateServicoFn = typeof createServicoSeloRow;
+export type MirrorUpdateServicoFn = typeof updateServicoSeloRow;
 
 export class OfflineFirstSyncEngine {
   private readonly targetDb: ChecklistDexieDB;
   private readonly getTransport: () => SyncTransport | null;
   private readonly isOnlineFn: () => boolean;
+  private readonly getGasUrl?: () => string;
+  private readonly onGasUrlPulled?: (url: string) => void;
+  private readonly onMissingRemoteGasUrl?: () => void;
+  private readonly mirrorCreateServicoFn: MirrorCreateServicoFn;
+  private readonly mirrorUpdateServicoFn: MirrorUpdateServicoFn;
   private readonly listeners = new Set<() => void>();
   private isSyncing = false;
   private lastError: string | null = null;
   private lastSyncedAt: string | null = null;
+  private sheetsMirrorWarning: string | null = null;
   private syncPromise: Promise<SyncStatusState> | null = null;
 
   constructor(options: {
     db: ChecklistDexieDB;
     getTransport: () => SyncTransport | null;
     isOnline?: () => boolean;
+    getGasUrl?: () => string;
+    onGasUrlPulled?: (url: string) => void;
+    onMissingRemoteGasUrl?: () => void;
+    mirrorCreateServicoToSheets?: MirrorCreateServicoFn;
+    mirrorUpdateServicoToSheets?: MirrorUpdateServicoFn;
   }) {
     this.targetDb = options.db;
     this.getTransport = options.getTransport;
     this.isOnlineFn =
       options.isOnline ||
       (() => (typeof navigator !== "undefined" ? navigator.onLine : true));
+    this.getGasUrl = options.getGasUrl;
+    this.onGasUrlPulled = options.onGasUrlPulled;
+    this.onMissingRemoteGasUrl = options.onMissingRemoteGasUrl;
+    this.mirrorCreateServicoFn = options.mirrorCreateServicoToSheets || createServicoSeloRow;
+    this.mirrorUpdateServicoFn = options.mirrorUpdateServicoToSheets || updateServicoSeloRow;
   }
 
   subscribe(listener: () => void): () => void {
@@ -296,6 +375,7 @@ export class OfflineFirstSyncEngine {
       errorCount,
       lastSyncedAt: this.lastSyncedAt,
       lastError: this.lastError,
+      sheetsMirrorWarning: this.sheetsMirrorWarning,
     };
   }
 
@@ -580,6 +660,7 @@ export class OfflineFirstSyncEngine {
 
     this.isSyncing = true;
     this.lastError = null;
+    this.sheetsMirrorWarning = null;
     this.emit();
 
     try {
@@ -630,6 +711,7 @@ export class OfflineFirstSyncEngine {
             }
           } else {
             await this.reconcileServerEntity(op, res);
+            await this.mirrorServicoToGoogleSheets(op, res, transport);
             await this.targetDb.fila_operacoes.delete(op.client_op_id);
           }
         } catch (err) {
@@ -648,6 +730,11 @@ export class OfflineFirstSyncEngine {
 
       if (!options.skipPull) {
         const pulled = await transport.pullAll();
+        if (pulled.gas_webapp_url && isValidGasUrl(pulled.gas_webapp_url)) {
+          this.onGasUrlPulled?.(pulled.gas_webapp_url);
+        } else if (!pulled.gas_webapp_url) {
+          this.onMissingRemoteGasUrl?.();
+        }
         await this.applyPulledData(pulled);
       }
     } catch (err) {
@@ -658,6 +745,78 @@ export class OfflineFirstSyncEngine {
     }
 
     return this.getStatus();
+  }
+
+  private async mirrorServicoToGoogleSheets(
+    op: SyncOutboxItem,
+    res: SyncRpcResponse,
+    transport: SyncTransport,
+  ): Promise<void> {
+    if (op.op_type !== "criar_servico_selo" && op.op_type !== "atualizar_servico_selo") {
+      return;
+    }
+    if (!res.ok || res.status !== "applied" || res.deduplicated || !res.servico_selo) {
+      return;
+    }
+    if (!this.getGasUrl) return;
+
+    const gasUrl = (this.getGasUrl() || "").trim();
+    if (!gasUrl || !isValidGasUrl(gasUrl)) {
+      this.sheetsMirrorWarning =
+        "Gravado no Supabase, mas o link /exec do Google Sheets não está configurado para atualização automática.";
+      return;
+    }
+
+    const rawServer = res.servico_selo;
+    const serverId = String(rawServer.id || op.entity_id);
+    const localRecord = await this.targetDb.servicos_selos.get(serverId);
+    const rowNumber = Number(rawServer.legacy_row_number ?? localRecord?.rowNumber ?? 0) || 0;
+    const responsavel = String(op.payload.responsavel || "App").trim() || "App";
+
+    try {
+      if (op.op_type === "criar_servico_selo" || rowNumber <= 0) {
+        const createdInSheet = await this.mirrorCreateServicoFn(
+          {
+            localizacao: String(rawServer.localizacao_tratada || op.payload.localizacao || ""),
+            poligonal: String(rawServer.poligonal_tratada || op.payload.poligonal || ""),
+            numero_selo: String(rawServer.selo_concatenado || op.payload.numero_selo || ""),
+            proprietario: String(rawServer.proprietario || op.payload.proprietario || ""),
+            tipo_servico: String(rawServer.col_m_valor || op.payload.tipo_servico || "SERVIÇO EXTRA"),
+            servico: String(rawServer.col_o_valor || op.payload.servico || ""),
+            quantidade: String(rawServer.col_p_valor || op.payload.quantidade || "0"),
+            total: String(rawServer.col_q_valor || op.payload.total || "0"),
+            adicao: Number(rawServer.adicao ?? op.payload.adicao ?? 0),
+            supressao: Number(rawServer.supressao ?? op.payload.supressao ?? 0),
+            responsavel,
+          },
+          gasUrl,
+        );
+
+        const assignedRow = Number(createdInSheet?.rowNumber || 0);
+        if (assignedRow > 0) {
+          await this.targetDb.servicos_selos.update(serverId, { rowNumber: assignedRow });
+          await transport.updateServicoLegacyRowNumber?.(serverId, assignedRow);
+        }
+      } else {
+        await this.mirrorUpdateServicoFn(
+          rowNumber,
+          {
+            modo: "definir",
+            adicaoValor: Number(rawServer.adicao ?? 0),
+            supressaoValor: Number(rawServer.supressao ?? 0),
+            responsavel,
+          },
+          gasUrl,
+        );
+      }
+      this.sheetsMirrorWarning = null;
+    } catch (mirrorErr) {
+      const msg =
+        mirrorErr instanceof Error
+          ? mirrorErr.message
+          : "Não foi possível atualizar o Google Sheets automaticamente.";
+      this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+    }
   }
 }
 
@@ -1052,3 +1211,141 @@ export async function updateLocalServicoSeloAndEnqueue(
 
   return updated;
 }
+
+export async function createLocalServicoSeloAndEnqueue(
+  targetDb: ChecklistDexieDB,
+  engine: OfflineFirstSyncEngine,
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    numero_selo: string;
+    proprietario: string;
+    tipo_servico: string;
+    servico: string;
+    quantidade?: string;
+    total?: string;
+    adicao: number;
+    supressao: number;
+    responsavel: string;
+  },
+): Promise<ServicoSeloItem> {
+  const loc = payload.localizacao.trim();
+  const poly = payload.poligonal.trim();
+  const numeroSelo = payload.numero_selo.trim();
+  const servico = payload.servico.trim();
+  const tipoServico = payload.tipo_servico.trim() || "SERVIÇO EXTRA";
+  const proprietario = payload.proprietario.trim();
+  const responsavel = payload.responsavel.trim();
+  const quantidade = (payload.quantidade || "").trim() || "0";
+  const total = (payload.total || "").trim() || "0";
+  const adicao = Math.round((Number(payload.adicao) || 0) * 100) / 100;
+  const supressao = Math.round((Number(payload.supressao) || 0) * 100) / 100;
+
+  if (!loc || !poly || !numeroSelo || !servico || !responsavel) {
+    throw new Error("Preencha localização, poligonal, selo, serviço e responsável.");
+  }
+
+  const areaKey = normalizeArea(loc);
+  const polyKey = normalizeText(poly);
+  const sealKey = normalizeSeal(numeroSelo);
+
+  const matchedSelo = await targetDb.selos
+    .where("localizacao_normalizada")
+    .equals(areaKey)
+    .filter(
+      (s) =>
+        !s.deleted_at &&
+        s.poligonal_normalizada === polyKey &&
+        s.numero_selo_normalizado === sealKey,
+    )
+    .first();
+
+  const now = new Date();
+  const dateBr = `${String(now.getDate()).padStart(2, "0")}/${String(now.getMonth() + 1).padStart(
+    2,
+    "0",
+  )}/${now.getFullYear()}`;
+  const timeBr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(
+    2,
+    "0",
+  )}`;
+  const logLine = `${dateBr} ${timeBr} | ${responsavel} | Serviço incluído no app | Adição: ${adicao} | Supressão: ${supressao}`;
+
+  const id = generateUuid();
+  const record = toServicoSeloRecord({
+    id,
+    selo_id: matchedSelo?.id ?? null,
+    rowNumber: 0,
+    colunaG: `${poly} - ${loc}`,
+    poligonalTratada: poly,
+    localizacaoTratada: loc,
+    proprietario,
+    proprietarioColuna: "APP",
+    colunaI: numeroSelo,
+    colunaJ: "",
+    seloConcatenado: numeroSelo,
+    chaveConcatenada: `${loc}|${poly}|${numeroSelo}`,
+    cruzadoComSelos: Boolean(matchedSelo),
+    seloAbaSelos: matchedSelo ?? null,
+    colM: {
+      coluna: "M",
+      titulo: "Tipo de serviço",
+      valor: tipoServico,
+      valorFormatado: tipoServico,
+    },
+    colO: {
+      coluna: "O",
+      titulo: "Serviço",
+      valor: servico,
+      valorFormatado: servico,
+    },
+    colP: {
+      coluna: "P",
+      titulo: "Qtd",
+      valor: quantidade,
+      valorFormatado: quantidade,
+    },
+    colQ: {
+      coluna: "Q",
+      titulo: "Total",
+      valor: total,
+      valorFormatado: total,
+    },
+    adicao,
+    adicaoTitulo: "Adição",
+    supressao,
+    supressaoTitulo: "Supressão",
+    dataRegistro: dateBr,
+    logRegistro: logLine,
+    version: 1,
+    updated_at: now.toISOString(),
+    _pending: true,
+  });
+
+  await targetDb.servicos_selos.put(record);
+
+  await engine.enqueueOperation({
+    op_type: "criar_servico_selo",
+    entity_type: "servico_selo",
+    entity_id: id,
+    label: `Novo serviço selo ${numeroSelo} · ${loc}`,
+    payload: {
+      id,
+      localizacao: loc,
+      poligonal: poly,
+      numero_selo: numeroSelo,
+      proprietario,
+      tipo_servico: tipoServico,
+      servico,
+      quantidade,
+      total,
+      adicao,
+      supressao,
+      responsavel,
+    },
+    expected_version: null,
+  });
+
+  return record;
+}
+

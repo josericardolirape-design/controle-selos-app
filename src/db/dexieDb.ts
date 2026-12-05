@@ -243,7 +243,7 @@ export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<Loc
     selosEmAndamento,
     selosTodos: selos,
     supportsServicosSelos: true,
-    servicosSelosParserVersion: 3,
+    servicosSelosParserVersion: 4,
     lastSyncedAt: lastSyncedAt ?? null,
     supportsBatch: true,
   };
@@ -435,7 +435,13 @@ export async function queryOfflineServicosSelos(
     });
   }
 
-  matchedItems.sort((a, b) => a.rowNumber - b.rowNumber);
+  matchedItems.sort((a, b) => {
+    const aHasRow = a.rowNumber > 0;
+    const bHasRow = b.rowNumber > 0;
+    if (aHasRow && bHasRow) return a.rowNumber - b.rowNumber;
+    if (aHasRow !== bHasRow) return aHasRow ? -1 : 1;
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  });
 
   return {
     ok: true,
@@ -443,7 +449,7 @@ export async function queryOfflineServicosSelos(
     itens: matchedItems.slice(0, 150),
     totalEncontrados: matchedItems.length,
     selosEncontradosNaAbaSelos: matchedSelosAba,
-    servicosSelosParserVersion: 3,
+    servicosSelosParserVersion: 4,
     versaoScript: "supabase-offline-v1",
     colunasDetectadas: {
       adicaoCol: "R",

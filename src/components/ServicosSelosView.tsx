@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Calculator,
@@ -6,14 +6,19 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  FileBarChart2,
+  FileDown,
   FileSpreadsheet,
   GitCompareArrows,
   History,
   Link2,
   MapPin,
+  Pencil,
+  Plus,
   PlusCircle,
   RefreshCw,
   Search,
+  Share2,
   Tag,
   User,
   UserCheck,
@@ -23,6 +28,7 @@ import { queryOfflineServicosSelos, db } from "../db/dexieDb";
 import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import {
   GasApiError,
+  createServicoSeloRow,
   getStoredResponsavelLog,
   isValidGasUrl,
   normalizeArea,
@@ -33,6 +39,11 @@ import {
   testGasConnection,
   updateServicoSeloRow,
 } from "../services/checklistClient";
+import {
+  downloadServicosReportCsv,
+  groupServicosComAlteracao,
+  shareOrDownloadServicosReportPdf,
+} from "../utils/servicosReportPdf";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 
 interface ServicosSelosViewProps {
@@ -59,6 +70,20 @@ interface ServicosSelosViewProps {
       responsavel: string;
     },
   ) => Promise<ServicoSeloItem>;
+  onCreateServicoSelo?: (payload: {
+    localizacao: string;
+    poligonal: string;
+    numero_selo: string;
+    proprietario: string;
+    tipo_servico: string;
+    servico: string;
+    quantidade?: string;
+    total?: string;
+    adicao: number;
+    supressao: number;
+    responsavel: string;
+  }) => Promise<ServicoSeloItem>;
+  syncVersion?: number;
   onSearchFocusChange?: (focused: boolean) => void;
 }
 
@@ -91,8 +116,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   onMarkSupportsServicosSelos,
   onUpdateGasUrl,
   onUpdateServicoSelo,
+  onCreateServicoSelo,
+  syncVersion = 0,
   onSearchFocusChange,
 }) => {
+  const [viewTab, setViewTab] = useState<"pesquisa" | "relatorio">("pesquisa");
   const [responsavel, setResponsavel] = useState<string>(
     () => getStoredResponsavelLog() || defaultResponsavel,
   );
@@ -119,7 +147,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
   const scriptOutdated =
     supportsServicosSelos === false ||
-    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 3);
+    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 4);
   const [needsScriptUpdate, setNeedsScriptUpdate] = useState(scriptOutdated);
   const [showScriptHelper, setShowScriptHelper] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
@@ -141,12 +169,53 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [modalError, setModalError] = useState<string | null>(null);
   const [savingRow, setSavingRow] = useState(false);
 
+  // Modal para incluir novo serviço não listado inicialmente na planilha
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [newLocalizacao, setNewLocalizacao] = useState("");
+  const [newPoligonal, setNewPoligonal] = useState("");
+  const [newNumeroSelo, setNewNumeroSelo] = useState("");
+  const [newProprietario, setNewProprietario] = useState("");
+  const [newTipoServico, setNewTipoServico] = useState("SERVIÇO EXTRA");
+  const [newServico, setNewServico] = useState("");
+  const [newQuantidade, setNewQuantidade] = useState("0");
+  const [newTotal, setNewTotal] = useState("0");
+  const [newAdicao, setNewAdicao] = useState("");
+  const [newSupressao, setNewSupressao] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [creatingService, setCreatingService] = useState(false);
+
+  // Relatório Adição / Supressão por selo (offline-first Dexie)
+  const [reportItems, setReportItems] = useState<ServicoSeloItem[]>([]);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportSearch, setReportSearch] = useState("");
+  const [reportTypeFilter, setReportTypeFilter] = useState<"todos" | "adicao" | "supressao">("todos");
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [reportActionMsg, setReportActionMsg] = useState<string | null>(null);
+
   const locBoxRef = useRef<HTMLDivElement>(null);
 
   const selosBase = useMemo(
     () => (selosTodos.length > 0 ? selosTodos : selosEmAndamento),
     [selosTodos, selosEmAndamento],
   );
+
+  const loadReportItems = useCallback(async () => {
+    setReportLoading(true);
+    try {
+      const all = await db.servicos_selos.toArray();
+      const changed = all.filter(
+        (item) =>
+          Math.abs(Number(item.adicao ?? 0)) > 0 || Math.abs(Number(item.supressao ?? 0)) > 0,
+      );
+      setReportItems(changed);
+    } finally {
+      setReportLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadReportItems();
+  }, [loadReportItems, syncVersion, viewTab]);
 
   useEffect(() => {
     setStoredResponsavelLog(responsavel);
@@ -435,8 +504,38 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 2500);
     } catch {
-      setCopiedCode(false);
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = OPTIMIZED_APPS_SCRIPT_CODE;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+        setCopiedCode(copied);
+        if (copied) {
+          window.setTimeout(() => setCopiedCode(false), 2500);
+        }
+      } catch {
+        setCopiedCode(false);
+      }
     }
+  };
+
+  const handleDownloadScript = () => {
+    const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "checklist-obras-apps-script-v2.5.gs";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handleTestOrSwitchUrl = async (overrideTarget?: string) => {
@@ -456,15 +555,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       if (isNewUrl) {
         await onUpdateGasUrl(candidate);
       }
-      const isV24 = health.version.startsWith("2.4");
+      const isV25 =
+        health.version.startsWith("2.5") || Boolean(health.supportsCreateServicoSelo);
       setUrlStatusMsg({
-        ok: isV24,
-        text: isV24
-          ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva)" : ""}.`
-          : `Esta URL ainda está respondendo na versão "${health.version}". No Apps Script, clique em Implantar > Gerenciar implantações > Editar (lápis) > Versão: Nova versão > Implantar.`,
+        ok: isV25,
+        text: isV25
+          ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
+          : `Esta URL está respondendo na versão "${health.version}". Para incluir novos serviços automaticamente na planilha, atualize para a versão 2.5 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
       });
-      if (isV24) {
-        onMarkSupportsServicosSelos(true, 3);
+      if (isV25) {
+        onMarkSupportsServicosSelos(true, 4);
         setNeedsScriptUpdate(false);
       }
     } catch (err) {
@@ -477,6 +577,101 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       });
     } finally {
       setTestingUrl(false);
+    }
+  };
+
+  const openCreateModal = () => {
+    setNewLocalizacao(localizacaoQuery.trim());
+    setNewPoligonal(poligonal.trim());
+    setNewNumeroSelo(selo.trim());
+    setNewProprietario(proprietariosResumo[0] || "");
+    setNewTipoServico("SERVIÇO EXTRA");
+    setNewServico("");
+    setNewQuantidade("0");
+    setNewTotal("0");
+    setNewAdicao("");
+    setNewSupressao("");
+    setCreateError(null);
+    setShowCreateModal(true);
+  };
+
+  const closeCreateModal = () => {
+    if (creatingService) return;
+    setShowCreateModal(false);
+    setCreateError(null);
+  };
+
+  const handleCreateService = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreateError(null);
+
+    const locTrim = newLocalizacao.trim();
+    const polyTrim = newPoligonal.trim();
+    const seloTrim = newNumeroSelo.trim();
+    const servicoTrim = newServico.trim();
+    const respTrim = responsavel.trim();
+
+    if (!locTrim || !polyTrim || !seloTrim || !servicoTrim) {
+      setCreateError("Informe localização, poligonal, número do selo e descrição do serviço.");
+      return;
+    }
+    if (!respTrim) {
+      setCreateError("Informe o responsável pelo lançamento no topo da tela.");
+      return;
+    }
+
+    const addParsed = newAdicao.trim() ? parseDecimalInput(newAdicao) : 0;
+    const supParsed = newSupressao.trim() ? parseDecimalInput(newSupressao) : 0;
+
+    if (
+      addParsed === null ||
+      supParsed === null ||
+      Number.isNaN(addParsed) ||
+      Number.isNaN(supParsed)
+    ) {
+      setCreateError("Informe valores numéricos válidos para Adição e Supressão.");
+      return;
+    }
+
+    setCreatingService(true);
+    try {
+      const servicePayload = {
+        localizacao: locTrim,
+        poligonal: polyTrim,
+        numero_selo: seloTrim,
+        proprietario: newProprietario.trim(),
+        tipo_servico: newTipoServico.trim() || "SERVIÇO EXTRA",
+        servico: servicoTrim,
+        quantidade: newQuantidade.trim() || "0",
+        total: newTotal.trim() || "0",
+        adicao: addParsed,
+        supressao: supParsed,
+        responsavel: respTrim,
+      };
+
+      const created = onCreateServicoSelo
+        ? await onCreateServicoSelo(servicePayload)
+        : await createServicoSeloRow(servicePayload, gasUrl);
+
+      setLocalizacaoQuery(locTrim);
+      setPoligonal(polyTrim);
+      setSelo(seloTrim);
+      setResults((prev) => [created, ...prev]);
+      setHasSearched(true);
+      setShowCreateModal(false);
+      await loadReportItems();
+      setSuccessNotice(
+        onCreateServicoSelo
+          ? `Serviço incluído no selo ${seloTrim}${isOnline ? ", sincronizado no Supabase e espelhado na planilha" : " na fila offline para envio automático"}.`
+          : `Serviço incluído na linha ${created.rowNumber} da planilha.`,
+      );
+      window.setTimeout(() => setSuccessNotice(null), 6000);
+    } catch (err) {
+      setCreateError(
+        err instanceof Error ? err.message : "Não foi possível incluir o novo serviço.",
+      );
+    } finally {
+      setCreatingService(false);
     }
   };
 
@@ -537,10 +732,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             : row,
         ),
       );
+      await loadReportItems();
       setActiveItem(null);
       setSuccessNotice(
         onUpdateServicoSelo && activeItem.id
-          ? `Lançamento salvo localmente${isOnline ? " e sincronizado" : " na fila offline"} com log.`
+          ? `Lançamento salvo localmente${isOnline ? ", sincronizado no Supabase e espelhado no Google Sheets" : " na fila offline"} com log.`
           : `Linha ${updated.rowNumber} atualizada. Fórmulas da planilha recalculadas e log gravado.`,
       );
       window.setTimeout(() => setSuccessNotice(null), 5000);
@@ -573,8 +769,115 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       : parsed;
   }, [activeItem, supressaoInput, editMode]);
 
+  const filteredReportItems = useMemo(() => {
+    const q = normalizeArea(reportSearch);
+    return reportItems.filter((item) => {
+      const addVal = Number(item.adicao ?? 0);
+      const supVal = Number(item.supressao ?? 0);
+      if (reportTypeFilter === "adicao" && addVal <= 0) return false;
+      if (reportTypeFilter === "supressao" && supVal <= 0) return false;
+      if (!q) return true;
+      const hay = normalizeArea(
+        [
+          item.localizacaoTratada || "",
+          item.poligonalTratada || "",
+          item.seloConcatenado || "",
+          item.proprietario || "",
+          item.colM.valorFormatado || "",
+          item.colO.valorFormatado || "",
+          item.logRegistro || "",
+        ].join(" "),
+      );
+      return hay.includes(q);
+    });
+  }, [reportItems, reportSearch, reportTypeFilter]);
+
+  const filteredReportGroups = useMemo(
+    () => groupServicosComAlteracao(filteredReportItems),
+    [filteredReportItems],
+  );
+
+  const reportTotals = useMemo(() => {
+    let somaAdicao = 0;
+    let somaSupressao = 0;
+    for (const g of filteredReportGroups) {
+      somaAdicao += g.totalAdicao;
+      somaSupressao += g.totalSupressao;
+    }
+    return {
+      selos: filteredReportGroups.length,
+      servicos: filteredReportItems.length,
+      adicao: Math.round(somaAdicao * 100) / 100,
+      supressao: Math.round(somaSupressao * 100) / 100,
+    };
+  }, [filteredReportGroups, filteredReportItems.length]);
+
+  const handleExportPdf = async () => {
+    setExportingPdf(true);
+    setReportActionMsg(null);
+    try {
+      const filterDescParts: string[] = [];
+      if (reportTypeFilter === "adicao") filterDescParts.push("Somente Adição");
+      if (reportTypeFilter === "supressao") filterDescParts.push("Somente Supressão");
+      if (reportSearch.trim()) filterDescParts.push(`Busca: "${reportSearch.trim()}"`);
+
+      const outcome = await shareOrDownloadServicosReportPdf(
+        {
+          groups: filteredReportGroups,
+          filtroResumo:
+            filterDescParts.length > 0
+              ? filterDescParts.join(" | ")
+              : "Todos os selos com adição ou supressão",
+        },
+        true,
+      );
+      if (outcome === "shared") setReportActionMsg("PDF compartilhado com sucesso.");
+      else if (outcome === "downloaded") setReportActionMsg("PDF gerado e baixado.");
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleExportCsv = () => {
+    downloadServicosReportCsv(filteredReportGroups);
+    setReportActionMsg("Planilha CSV exportada com sucesso.");
+  };
+
   return (
     <div className="space-y-4">
+      {/* Navegação interna: Pesquisa/Lançamentos vs Relatório */}
+      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+        <button
+          type="button"
+          onClick={() => setViewTab("pesquisa")}
+          className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+            viewTab === "pesquisa"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          <Search className="w-4 h-4 text-[#176b4d]" />
+          <span>Pesquisa e Lançamentos</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setViewTab("relatorio")}
+          className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+            viewTab === "relatorio"
+              ? "bg-white text-slate-900 shadow-sm"
+              : "text-slate-600 hover:text-slate-900"
+          }`}
+        >
+          <FileBarChart2 className="w-4 h-4 text-[#176b4d]" />
+          <span>Relatório Adição / Supressão</span>
+          {reportItems.length > 0 && (
+            <span className="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded-md bg-[#176b4d]/10 text-[#176b4d]">
+              {reportItems.length}
+            </span>
+          )}
+        </button>
+      </div>
       {/* Identificação do responsável para registro automático do Log */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
@@ -602,7 +905,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.4) */}
+      {/* Banner de atualização do Apps Script (v2.5) */}
       {(needsScriptUpdate || showScriptHelper) && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
@@ -610,14 +913,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
               <div className="space-y-1.5">
                 <h3 className="text-sm font-bold text-amber-950">
-                  Apps Script v2.4 (com Proprietário e correção de erro)
+                  Apps Script v2.5 (inclusão de novos serviços e espelho automático)
                 </h3>
                 <p className="text-xs text-amber-900 leading-relaxed">
-                  A versão <strong>v2.4</strong> corrige erros de leitura em linhas mescladas ou
-                  células numéricas, lê o <strong>Proprietário</strong> da aba{" "}
-                  <strong>serviços selos</strong>, separa a <strong>Coluna G</strong> pelo hífen
-                  (<em>Poligonal - Localização</em>) e concatena <strong>I + J</strong> para cruzar
-                  com a aba <strong>Selos</strong>.
+                  A versão <strong>v2.5</strong> permite que novos serviços criados no aplicativo
+                  sejam gravados automaticamente como novas linhas na aba{" "}
+                  <strong>serviços selos</strong> do Google Sheets, além de sincronizar Adição,
+                  Supressão, Data e Log sem sobrescrever fórmulas.
                 </p>
                 <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5">
                   <li>
@@ -654,7 +956,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
             >
               {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedCode ? "Código v2.4 copiado!" : "Copiar Apps Script v2.4"}</span>
+              <span>{copiedCode ? "Código v2.5 copiado!" : "Copiar Apps Script v2.5"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadScript}
+              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/70 text-amber-950 text-xs font-semibold flex items-center gap-2 transition-colors"
+            >
+              <FileDown className="w-4 h-4" />
+              <span>Baixar arquivo .gs</span>
             </button>
 
             <button
@@ -709,34 +1020,41 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </section>
       )}
 
-      {/* Modo de pesquisa cruzando aba Selos com aba serviços selos */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
-              <FileSpreadsheet className="w-5 h-5 text-[#176b4d]" />
-              <span>Pesquisa — Serviços Selos</span>
-            </h1>
-            <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-              Cruza a aba <strong className="text-slate-700">Selos</strong> (Localização,
-              Poligonal e Selo) com a aba{" "}
-              <strong className="text-slate-700">serviços selos</strong>: exibe o{" "}
-              <strong className="text-slate-700">Proprietário</strong>, trata a{" "}
-              <strong className="text-slate-700">Coluna G</strong> (<em>Poligonal - Localização</em>),
-              concatena <strong className="text-slate-700">I + J</strong> e retorna{" "}
-              <strong className="text-slate-700">M, O, P e Q</strong>.
-            </p>
-          </div>
-          {!showScriptHelper && !needsScriptUpdate && (
-            <button
-              type="button"
-              onClick={() => setShowScriptHelper(true)}
-              className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline shrink-0 py-1"
-            >
-              Apps Script
-            </button>
-          )}
-        </div>
+      {viewTab === "pesquisa" && (
+        <>
+          {/* Modo de pesquisa cruzando aba Selos com aba serviços selos */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0" />
+                  <span>Pesquisa — Serviços Selos</span>
+                </h1>
+                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                  Consulte itens da planilha ou inclua um serviço novo direto pelo celular/computador
+                  para gravar no Supabase e atualizar automaticamente o Google Sheets.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-bold flex items-center gap-1.5 transition-colors"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Incluir novo serviço</span>
+                </button>
+                {!showScriptHelper && !needsScriptUpdate && (
+                  <button
+                    type="button"
+                    onClick={() => setShowScriptHelper(true)}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline shrink-0 py-1"
+                  >
+                    Apps Script
+                  </button>
+                )}
+              </div>
+            </div>
 
         <form onSubmit={(e) => void handleSearch(e)} className="space-y-3.5">
           {/* Localização com sugestões progressivas */}
@@ -1040,24 +1358,29 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           )}
 
           {filteredResults.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-1.5">
-              <p className="text-sm font-semibold text-slate-800">
-                {results.length > 0
-                  ? "Nenhum item corresponde ao filtro digitado"
-                  : "Nenhuma linha combinou com o cruzamento"}
-              </p>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                {results.length > 0
-                  ? "Limpe o campo de filtro acima para voltar a ver todos os itens encontrados."
-                  : (
-                    <>
-                      Confira se a <strong>Coluna G</strong> da aba{" "}
-                      <strong>&quot;{sheetNameFound}&quot;</strong> está no formato{" "}
-                      <em>Poligonal - Localização</em> e se a concatenação das colunas{" "}
-                      <strong>I e J</strong> corresponde ao selo pesquisado.
-                    </>
-                    )}
-              </p>
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
+              <div className="space-y-1.5">
+                <p className="text-sm font-semibold text-slate-800">
+                  {results.length > 0
+                    ? "Nenhum item corresponde ao filtro digitado"
+                    : "Nenhum serviço encontrado na planilha para este filtro"}
+                </p>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  {results.length > 0
+                    ? "Limpe o campo de filtro acima para voltar a ver todos os itens encontrados."
+                    : "Se este serviço não consta inicialmente na planilha, você pode incluí-lo agora com adição/supressão."}
+                </p>
+              </div>
+              {results.length === 0 && (
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] text-white text-xs font-bold inline-flex items-center gap-2 transition-colors"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Incluir serviço neste selo</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
@@ -1172,6 +1495,243 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   </article>
                 );
               })}
+            </div>
+          )}
+        </section>
+      )}
+        </>
+      )}
+
+      {viewTab === "relatorio" && (
+        <section className="space-y-4">
+          {/* Cabeçalho e Ações do Relatório */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+                  <FileBarChart2 className="w-5 h-5 text-[#176b4d]" />
+                  <span>Relatório de Adição e Supressão por Selo</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Lista todos os selos que tiveram adição ou supressão (incluindo serviços lançados pelo app offline/online).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExportPdf()}
+                  disabled={exportingPdf || filteredReportGroups.length === 0}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>{exportingPdf ? "Gerando PDF..." : "Compartilhar / PDF"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportCsv}
+                  disabled={filteredReportGroups.length === 0}
+                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
+                  <span>Exportar CSV</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Filtros */}
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={reportSearch}
+                  onChange={(e) => setReportSearch(e.target.value)}
+                  placeholder="Filtrar por selo, localização, poligonal, proprietário ou serviço..."
+                  className="w-full min-h-[44px] pl-10 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#176b4d] focus:outline-none text-xs text-slate-900"
+                />
+                {reportSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setReportSearch("")}
+                    aria-label="Limpar busca do relatório"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 shrink-0">
+                {(
+                  [
+                    { id: "todos", label: "Todos" },
+                    { id: "adicao", label: "Adição" },
+                    { id: "supressao", label: "Supressão" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setReportTypeFilter(opt.id)}
+                    className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                      reportTypeFilter === opt.id
+                        ? "bg-white text-slate-900 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {reportActionMsg && (
+              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs text-emerald-900 font-medium flex items-center gap-2">
+                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
+                <span>{reportActionMsg}</span>
+              </div>
+            )}
+          </div>
+
+          {/* KPIs */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Selos alterados
+              </span>
+              <span className="text-xl font-bold text-slate-900 font-mono-tabular">
+                {reportTotals.selos}
+              </span>
+            </div>
+            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Serviços alterados
+              </span>
+              <span className="text-xl font-bold text-slate-900 font-mono-tabular">
+                {reportTotals.servicos}
+              </span>
+            </div>
+            <div className="bg-white rounded-2xl border border-emerald-200 p-3.5">
+              <span className="text-[11px] font-semibold text-emerald-700 block">
+                Total Adição
+              </span>
+              <span className="text-xl font-bold text-emerald-800 font-mono-tabular">
+                +{formatNumInputDisplay(reportTotals.adicao)}
+              </span>
+            </div>
+            <div className="bg-white rounded-2xl border border-amber-200 p-3.5">
+              <span className="text-[11px] font-semibold text-amber-700 block">
+                Total Supressão
+              </span>
+              <span className="text-xl font-bold text-amber-800 font-mono-tabular">
+                -{formatNumInputDisplay(reportTotals.supressao)}
+              </span>
+            </div>
+          </div>
+
+          {/* Lista agrupada por selo */}
+          {reportLoading ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando alterações registradas...
+            </div>
+          ) : filteredReportGroups.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-2">
+              <p className="text-sm font-semibold text-slate-800">
+                Nenhum selo com adição ou supressão encontrada
+              </p>
+              <p className="text-xs text-slate-500">
+                Lance uma adição ou supressão na aba de pesquisa ou inclua um novo serviço para aparecer neste relatório.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredReportGroups.map((group) => (
+                <article
+                  key={group.key}
+                  className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2.5 py-0.5 rounded-lg bg-[#176b4d]/10 text-[#176b4d] text-xs font-bold font-mono-tabular">
+                          Selo {group.numeroSelo}
+                        </span>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          {group.localizacao} · Poligonal {group.poligonal}
+                        </h3>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Proprietário: {group.proprietario || "Não informado"}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs font-bold font-mono-tabular">
+                      <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">
+                        Adição: +{formatNumInputDisplay(group.totalAdicao)}
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
+                        Supressão: -{formatNumInputDisplay(group.totalSupressao)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-slate-100">
+                    {group.itens.map((item) => (
+                      <div
+                        key={item.id || item.rowNumber}
+                        className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-bold text-slate-900">
+                              {[item.colM.valorFormatado, item.colO.valorFormatado]
+                                .filter(Boolean)
+                                .join(" · ") || "Serviço"}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                item.rowNumber > 0
+                                  ? "bg-slate-50 border-slate-200 text-slate-600"
+                                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                              }`}
+                            >
+                              {item.rowNumber > 0
+                                ? `Planilha · Linha ${item.rowNumber}`
+                                : "Incluído no app"}
+                            </span>
+                            {item._pending && (
+                              <span className="text-[10px] font-semibold text-amber-700">
+                                · Na fila
+                              </span>
+                            )}
+                          </div>
+                          {item.logRegistro && (
+                            <p className="text-[11px] text-slate-500 break-words">
+                              {item.logRegistro.split(/\r?\n/)[0]}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs font-bold text-emerald-800 font-mono-tabular">
+                            +{formatNumInputDisplay(item.adicao)}
+                          </span>
+                          <span className="text-xs font-bold text-amber-800 font-mono-tabular">
+                            -{formatNumInputDisplay(item.supressao)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(item)}
+                            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Editar</span>
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </article>
+              ))}
             </div>
           )}
         </section>
@@ -1350,6 +1910,265 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 >
                   <Check className="w-4 h-4" />
                   <span>{savingRow ? "Gravando..." : "Salvar na planilha"}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Modal / Bottom Sheet para Incluir Novo Serviço */}
+      {showCreateModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={closeCreateModal}
+        >
+          <div
+            className="w-full sm:max-w-lg bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[92vh] overflow-y-auto p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Incluir Novo Serviço (Não listado inicialmente)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Salva no dispositivo, envia para o Supabase e cria automaticamente a linha na aba{" "}
+                  <strong>serviços selos</strong> do Google Sheets.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeCreateModal}
+                disabled={creatingService}
+                aria-label="Fechar"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleCreateService(e)} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="create-loc"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Localização *
+                </label>
+                <input
+                  id="create-loc"
+                  type="text"
+                  list="create-loc-options"
+                  value={newLocalizacao}
+                  onChange={(e) => setNewLocalizacao(e.target.value)}
+                  placeholder="Ex.: Mustardinha"
+                  className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                />
+                <datalist id="create-loc-options">
+                  {areas.map((a) => (
+                    <option key={a.id} value={a.nome} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="create-poly"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Poligonal *
+                  </label>
+                  <input
+                    id="create-poly"
+                    type="text"
+                    value={newPoligonal}
+                    onChange={(e) => setNewPoligonal(e.target.value)}
+                    placeholder="Ex.: 1"
+                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="create-selo"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Número do selo *
+                  </label>
+                  <input
+                    id="create-selo"
+                    type="text"
+                    value={newNumeroSelo}
+                    onChange={(e) => setNewNumeroSelo(e.target.value)}
+                    placeholder="Ex.: J2"
+                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="create-prop"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Proprietário (opcional)
+                </label>
+                <input
+                  id="create-prop"
+                  type="text"
+                  value={newProprietario}
+                  onChange={(e) => setNewProprietario(e.target.value)}
+                  placeholder="Nome do morador/proprietário..."
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="create-tipo"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Tipo de serviço (Coluna M)
+                  </label>
+                  <input
+                    id="create-tipo"
+                    type="text"
+                    value={newTipoServico}
+                    onChange={(e) => setNewTipoServico(e.target.value)}
+                    placeholder="Ex.: SERVIÇO EXTRA"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="create-servico"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Descrição do serviço (Coluna O) *
+                  </label>
+                  <input
+                    id="create-servico"
+                    type="text"
+                    value={newServico}
+                    onChange={(e) => setNewServico(e.target.value)}
+                    placeholder="Ex.: REBOCO INTERNO"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="create-qtd"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Qtd prevista (Col P)
+                  </label>
+                  <input
+                    id="create-qtd"
+                    type="text"
+                    inputMode="decimal"
+                    value={newQuantidade}
+                    onChange={(e) => setNewQuantidade(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="create-total"
+                    className="block text-xs font-semibold text-slate-700 mb-1"
+                  >
+                    Total previsto (Col Q)
+                  </label>
+                  <input
+                    id="create-total"
+                    type="text"
+                    inputMode="decimal"
+                    value={newTotal}
+                    onChange={(e) => setNewTotal(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="create-adicao"
+                    className="block text-xs font-semibold text-emerald-800 mb-1"
+                  >
+                    Adição inicial
+                  </label>
+                  <input
+                    id="create-adicao"
+                    type="text"
+                    inputMode="decimal"
+                    value={newAdicao}
+                    onChange={(e) => setNewAdicao(e.target.value)}
+                    placeholder="0"
+                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50/40 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="create-supressao"
+                    className="block text-xs font-semibold text-amber-800 mb-1"
+                  >
+                    Supressão inicial
+                  </label>
+                  <input
+                    id="create-supressao"
+                    type="text"
+                    inputMode="decimal"
+                    value={newSupressao}
+                    onChange={(e) => setNewSupressao(e.target.value)}
+                    placeholder="0"
+                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50/40 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="create-responsavel"
+                  className="block text-xs font-semibold text-slate-700 mb-1"
+                >
+                  Responsável pelo lançamento (Log obrigatório) *
+                </label>
+                <input
+                  id="create-responsavel"
+                  type="text"
+                  value={responsavel}
+                  onChange={(e) => setResponsavel(e.target.value)}
+                  placeholder="Nome de quem está incluindo..."
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                />
+              </div>
+
+              {createError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-900">
+                  {createError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={closeCreateModal}
+                  disabled={creatingService}
+                  className="min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-sm font-semibold hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingService}
+                  className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-70 text-white text-sm font-semibold flex items-center justify-center gap-2"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{creatingService ? "Salvando..." : "Incluir serviço"}</span>
                 </button>
               </div>
             </form>

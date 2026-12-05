@@ -367,9 +367,19 @@ export async function gasPost<T>(
   return data as T;
 }
 
-export async function testGasConnection(gasUrl?: string): Promise<{ version: string }> {
-  const res = await gasGet<{ ok: true; mode: string; version?: string }>("/api/health", {}, gasUrl);
-  return { version: res.version || "1.0" };
+export async function testGasConnection(
+  gasUrl?: string,
+): Promise<{ version: string; supportsCreateServicoSelo?: boolean }> {
+  const res = await gasGet<{
+    ok: true;
+    mode: string;
+    version?: string;
+    supportsCreateServicoSelo?: boolean;
+  }>("/api/health", {}, gasUrl);
+  return {
+    version: res.version || "1.0",
+    supportsCreateServicoSelo: Boolean(res.supportsCreateServicoSelo),
+  };
 }
 
 export async function fetchBootstrapOrLegacy(
@@ -525,6 +535,31 @@ export async function updateServicoSeloRow(
   const res = await gasPost<{ ok: true; item: ServicoSeloItem }>(
     `/api/servicos-selos/${rowNumber}`,
     "PATCH",
+    payload,
+    gasUrl,
+  );
+  return res.item;
+}
+
+export async function createServicoSeloRow(
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    numero_selo: string;
+    proprietario: string;
+    tipo_servico: string;
+    servico: string;
+    quantidade?: string;
+    total?: string;
+    adicao: number;
+    supressao: number;
+    responsavel: string;
+  },
+  gasUrl?: string,
+): Promise<ServicoSeloItem> {
+  const res = await gasPost<{ ok: true; item: ServicoSeloItem }>(
+    "/api/servicos-selos",
+    "POST",
     payload,
     gasUrl,
   );

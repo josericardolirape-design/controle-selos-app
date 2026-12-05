@@ -126,6 +126,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [sealPendencia, setSealPendencia] = useState("");
   const [sealModalError, setSealModalError] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingSeloId, setDeletingSeloId] = useState<string | null>(null);
 
   // Instant 0ms local filtering of areas with prefix, word-boundary, and multi-token ranking
   const areaSuggestions = useMemo(() => {
@@ -250,6 +251,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   }, [selectedLocalizacao, isConnected, onRefreshPoligonais]);
 
   useEffect(() => {
+    setConfirmDeleteId(null);
     if (!selectedLocalizacao || !selectedPoligonal || !isConnected) return;
     void onRefreshSelos(selectedLocalizacao, selectedPoligonal);
   }, [selectedLocalizacao, selectedPoligonal, isConnected, onRefreshSelos]);
@@ -922,16 +924,32 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                               </button>
                               {canManageCadastrosAndDeletes &&
                                 (confirmDeleteId === selo.id ? (
-                                  <button
-                                    type="button"
-                                    onClick={async () => {
-                                      await onExcluirSelo(selo);
-                                      setConfirmDeleteId(null);
-                                    }}
-                                    className="min-h-[44px] px-3 rounded-xl bg-red-600 text-white text-xs font-bold whitespace-nowrap"
-                                  >
-                                    Confirmar
-                                  </button>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={deletingSeloId === selo.id}
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+                                    >
+                                      Cancelar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={deletingSeloId === selo.id}
+                                      onClick={async () => {
+                                        setDeletingSeloId(selo.id);
+                                        try {
+                                          await onExcluirSelo(selo);
+                                          setConfirmDeleteId(null);
+                                        } finally {
+                                          setDeletingSeloId(null);
+                                        }
+                                      }}
+                                      className="min-h-[44px] px-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap transition-colors"
+                                    >
+                                      {deletingSeloId === selo.id ? "Excluindo..." : "Confirmar"}
+                                    </button>
+                                  </div>
                                 ) : (
                                   <button
                                     type="button"
