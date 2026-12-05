@@ -189,16 +189,23 @@ export default function App() {
   useEffect(() => {
     let active = true;
     void (async () => {
-      await migrateLegacyLocalStorageIfNeeded(db);
-      await refreshFromDexie();
-      const { profile } = await restorePersistedAuth();
-      if (!active) return;
-      setUserProfile(profile);
-      setAuthChecking(false);
+      try {
+        await migrateLegacyLocalStorageIfNeeded(db);
+        await refreshFromDexie();
+        const { profile } = await restorePersistedAuth();
+        if (!active) return;
+        setUserProfile(profile);
 
-      if (profile && navigator.onLine && supabaseReady) {
-        await syncEngine.syncNow();
-        if (active) await refreshFromDexie();
+        if (profile && navigator.onLine && supabaseReady) {
+          await syncEngine.syncNow();
+          if (active) await refreshFromDexie();
+        }
+      } catch (err) {
+        console.error("Erro na inicialização local:", err);
+      } finally {
+        if (active) {
+          setAuthChecking(false);
+        }
       }
     })();
 
@@ -439,6 +446,14 @@ export default function App() {
     setLocalDemoMode(false);
   };
 
+  const canManageAdmin = !supabaseReady || userProfile?.role === "administrador";
+
+  useEffect(() => {
+    if (!canManageAdmin && activeTab === "sync") {
+      setActiveTab("checklist");
+    }
+  }, [canManageAdmin, activeTab]);
+
   if (authChecking) {
     return (
       <div className="min-h-screen bg-[#f4f6f5] flex items-center justify-center p-4">
@@ -469,13 +484,6 @@ export default function App() {
 
   const totalPendingAttention = syncStatus.pendingCount + syncStatus.errorCount;
   const conflicts = outbox.filter((o) => o.status === "conflito");
-  const canManageAdmin = !supabaseReady || userProfile?.role === "administrador";
-
-  useEffect(() => {
-    if (!canManageAdmin && activeTab === "sync") {
-      setActiveTab("checklist");
-    }
-  }, [canManageAdmin, activeTab]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f6f5] text-slate-900">
