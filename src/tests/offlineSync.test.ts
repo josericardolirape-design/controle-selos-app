@@ -19,6 +19,7 @@ import {
   createLocalSeloAndEnqueue,
   createLocalServicoSeloAndEnqueue,
   createLocalVistoriaAndEnqueue,
+  editLocalCadastroAndEnqueue,
   updateLocalSeloAndEnqueue,
   updateLocalServicoSeloAndEnqueue,
 } from "../services/syncEngine";
@@ -69,20 +70,30 @@ class InMemoryServerMock implements SyncTransport {
         };
         this.areas.push(area);
       }
+      const qtdPrev =
+        params.payload.qtd_selos_previstos !== undefined &&
+        params.payload.qtd_selos_previstos !== null
+          ? Number(params.payload.qtd_selos_previstos)
+          : null;
       const polyObj = {
         id: `srv-poly-${this.poligonais.length + 1}`,
         area_id: area.id,
         localizacao: area.nome,
         poligonal: poly,
+        qtd_selos_previstos: qtdPrev,
         version: 1,
         updated_at: new Date().toISOString(),
       };
-      if (
-        !this.poligonais.some(
-          (p) => p.area_id === area!.id && p.poligonal.toLowerCase() === poly.toLowerCase(),
-        )
-      ) {
+      const existingPolyIdx = this.poligonais.findIndex(
+        (p) => p.area_id === area!.id && p.poligonal.toLowerCase() === poly.toLowerCase(),
+      );
+      if (existingPolyIdx === -1) {
         this.poligonais.push(polyObj);
+      } else if (qtdPrev !== null) {
+        this.poligonais[existingPolyIdx] = {
+          ...this.poligonais[existingPolyIdx],
+          qtd_selos_previstos: qtdPrev,
+        };
       }
       response = {
         ok: true,
@@ -538,6 +549,7 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(resumoOffline.resumo.visitorias).toBe(1);
     expect(resumoOffline.resumo.soma_efetivo).toBe(5);
     expect(resumoOffline.resumo.produtividade).toBeCloseTo(1 / 5);
+    expect(resumoOffline.resumo.tempo_medio_execucao).toBe(3);
     expect(resumoOffline.finalizados[0].duracao_dias).toBe(3);
 
     const outbox = await engine.listOutbox();
@@ -733,4 +745,87 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(groups[0].totalAdicao).toBe(6);
     expect(groups[0].totalSupressao).toBe(2);
   });
+
+  it("6. Filtro opcional de localização no Resumo filtra selos finalizados mantendo Resumo Total e Construtoras intactos", async () => {
+    const { db } = makeTestHarness();
+
+    await db.areas.bulkPut([
+      toAreaRecord({ id: "a1", nome: "Mustardinha", construtora: "Elite", version: 1 }),
+      toAreaRecord({ id: "a2", nome: "San Martin", construtora: "Elite", version: 1 }),
+    ]);
+
+    await db.selos.bulkPut([
+      toSeloRecord({
+        id: "s1",
+        numero_selo: "A1",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-12-01",
+        data_fim: "2026-12-04",
+        status: "finalizado",
+        pendencia: "",
+        version: 1,
+      }),
+      toSeloRecord({
+        id: "s2",
+        numero_selo: "B1",
+        localizacao: "San Martin",
+        poligonal: "1",
+        data_inicio: "2026-12-02",
+        data_fim: "2026-12-05",
+        status: "finalizado",
+        pendencia: "",
+        version: 1,
+      }),
+    ]);
+
+    const resumoFiltrado = await computeOfflineResumo(db, {
+      inicio: "2026-12-01",
+      fim: "2026-12-10",
+      construtora: "Elite",
+      localizacao: "Mustardinha",
+    });
+
+    expect(resumoFiltrado.resumo.finalizados).toBe(2);
+    expect(resumoFiltrado.resumo_construtoras).toHaveLength(1);
+    expect(resumoFiltrado.resumo_construtoras[0].finalizados).toBe(2);
+    expect(resumoFiltrado.finalizados).toHaveLength(1);
+    expect(resumoFiltrado.finalizados[0].numero_selo).toBe("A1");
+    expect(resumoFiltrado.finalizados[0].localizacao).toBe("Mustardinha");
+  });
+
+  it("7. Cadastro e edição de poligonal preservam quantidade prevista de selos no Dexie e na sincronização", async () => {
+    const { db, server, engine } = makeTestHarness();
+
+    await createLocalCadastroAndEnqueue(db, engine, {
+      localizacao: "Ibura",
+      poligonal: "Poligonal 1",
+      construtora: "Construtora Gama",
+      qtd_selos_previstos: 42,
+    });
+
+    await engine.syncNow();
+    expect(server.poligonais).toHaveLength(1);
+    expect(server.poligonais[0].qtd_selos_previstos).toBe(42);
+
+    const snapshot1 = await loadLocalSnapshot(db);
+    expect(snapshot1.poligonaisDetalhadas?.[0].qtd_selos_previstos).toBe(42);
+
+    const area = snapshot1.areas[0];
+    await editLocalCadastroAndEnqueue(db, engine, {
+      area_id: area.id,
+      localizacao_original: area.nome,
+      poligonal_original: "Poligonal 1",
+      localizacao: area.nome,
+      poligonal: "Poligonal 1A",
+      construtora: area.construtora,
+      qtd_selos_previstos: 55,
+    });
+
+    const snapshot2 = await loadLocalSnapshot(db);
+    expect(snapshot2.poligonaisDetalhadas?.[0].poligonal).toBe("Poligonal 1A");
+    expect(snapshot2.poligonaisDetalhadas?.[0].qtd_selos_previstos).toBe(55);
+  });
 });
+
+

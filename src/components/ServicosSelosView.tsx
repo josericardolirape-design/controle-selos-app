@@ -190,7 +190,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [newQuantidade, setNewQuantidade] = useState("0");
   const [newTotal, setNewTotal] = useState("0");
   const [newAdicao, setNewAdicao] = useState("");
-  const [newSupressao, setNewSupressao] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingService, setCreatingService] = useState(false);
 
@@ -590,7 +589,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.5.gs";
+    a.download = "checklist-obras-apps-script-v2.6.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -615,12 +614,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         await onUpdateGasUrl(candidate);
       }
       const isV25 =
-        health.version.startsWith("2.5") || Boolean(health.supportsCreateServicoSelo);
+        health.version.startsWith("2.5") ||
+        health.version.startsWith("2.6") ||
+        Boolean(health.supportsCreateServicoSelo);
       setUrlStatusMsg({
         ok: isV25,
         text: isV25
           ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
-          : `Esta URL está respondendo na versão "${health.version}". Para incluir novos serviços automaticamente na planilha, atualize para a versão 2.5 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
+          : `Esta URL está respondendo na versão "${health.version}". Para incluir novos serviços automaticamente na planilha, atualize para a versão 2.6 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
       });
       if (isV25) {
         onMarkSupportsServicosSelos(true, 4);
@@ -752,7 +753,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     setNewQuantidade("0");
     setNewTotal("0");
     setNewAdicao("");
-    setNewSupressao("");
     setCreateError(null);
     setShowCreateModal(true);
   };
@@ -785,15 +785,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
 
     const addParsed = newAdicao.trim() ? parseDecimalInput(newAdicao) : 0;
-    const supParsed = newSupressao.trim() ? parseDecimalInput(newSupressao) : 0;
 
-    if (
-      addParsed === null ||
-      supParsed === null ||
-      Number.isNaN(addParsed) ||
-      Number.isNaN(supParsed)
-    ) {
-      setCreateError("Informe valores numéricos válidos para Adição e Supressão.");
+    if (addParsed === null || Number.isNaN(addParsed)) {
+      setCreateError("Informe um valor numérico válido para Adição inicial.");
       return;
     }
 
@@ -809,7 +803,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         quantidade: newQuantidade.trim() || "0",
         total: newTotal.trim() || "0",
         adicao: addParsed,
-        supressao: supParsed,
+        supressao: 0,
         responsavel: respTrim,
       };
 
@@ -1077,11 +1071,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
               <div className="space-y-1.5">
                 <h3 className="text-sm font-bold text-amber-950">
-                  Apps Script v2.5 (inclusão de novos serviços e espelho automático)
+                  Apps Script v2.6 (inclui novos serviços e selos previstos por poligonal)
                 </h3>
                 <p className="text-xs text-amber-900 leading-relaxed">
-                  A versão <strong>v2.5</strong> permite que novos serviços criados no aplicativo
-                  sejam gravados automaticamente como novas linhas na aba{" "}
+                  A versão <strong>v2.6</strong> permite gravar a quantidade prevista de selos na aba{" "}
+                  <strong>Poligonais</strong> e que novos serviços criados no aplicativo sejam
+                  gravados automaticamente como novas linhas na aba{" "}
                   <strong>serviços selos</strong> do Google Sheets, além de sincronizar Adição,
                   Supressão, Data e Log sem sobrescrever fórmulas.
                 </p>
@@ -1120,7 +1115,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
             >
               {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedCode ? "Código v2.5 copiado!" : "Copiar Apps Script v2.5"}</span>
+              <span>{copiedCode ? "Código v2.6 copiado!" : "Copiar Apps Script v2.6"}</span>
             </button>
 
             <button
@@ -2377,41 +2372,22 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="create-adicao"
-                    className="block text-xs font-semibold text-emerald-800 mb-1"
-                  >
-                    Adição inicial
-                  </label>
-                  <input
-                    id="create-adicao"
-                    type="text"
-                    inputMode="decimal"
-                    value={newAdicao}
-                    onChange={(e) => setNewAdicao(e.target.value)}
-                    placeholder="0"
-                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50/40 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="create-supressao"
-                    className="block text-xs font-semibold text-amber-800 mb-1"
-                  >
-                    Supressão inicial
-                  </label>
-                  <input
-                    id="create-supressao"
-                    type="text"
-                    inputMode="decimal"
-                    value={newSupressao}
-                    onChange={(e) => setNewSupressao(e.target.value)}
-                    placeholder="0"
-                    className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50/40 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
-                  />
-                </div>
+              <div>
+                <label
+                  htmlFor="create-adicao"
+                  className="block text-xs font-semibold text-emerald-800 mb-1"
+                >
+                  Adição inicial
+                </label>
+                <input
+                  id="create-adicao"
+                  type="text"
+                  inputMode="decimal"
+                  value={newAdicao}
+                  onChange={(e) => setNewAdicao(e.target.value)}
+                  placeholder="0"
+                  className="w-full min-h-[46px] px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50/40 focus:bg-white focus:border-[#176b4d] focus:outline-none text-sm font-mono-tabular text-slate-900"
+                />
               </div>
 
               <div>

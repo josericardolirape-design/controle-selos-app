@@ -15,7 +15,9 @@ import {
   toVistoriaRecord,
 } from "../db/dexieDb";
 import {
+  createCadastroSheetRow,
   createServicoSeloRow,
+  editCadastroSheetRow,
   isValidGasUrl,
   normalizeArea,
   normalizeSeal,
@@ -56,6 +58,7 @@ export interface RemotePullPayload {
     area_id: string;
     localizacao: string;
     poligonal: string;
+    qtd_selos_previstos?: number | null;
     version?: number;
     legacy_id?: string | null;
     updated_at?: string;
@@ -184,10 +187,19 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
       const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw, gasUrlValue] =
         await Promise.all([
           fetchTable("areas", "id, legacy_id, nome, construtora, version, updated_at"),
-          fetchTable(
-            "poligonais",
-            "id, legacy_id, area_id, localizacao, poligonal, version, updated_at",
-          ),
+          (async () => {
+            try {
+              return await fetchTable(
+                "poligonais",
+                "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at",
+              );
+            } catch {
+              return await fetchTable(
+                "poligonais",
+                "id, legacy_id, area_id, localizacao, poligonal, version, updated_at",
+              );
+            }
+          })(),
           fetchTable(
             "selos",
             "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
@@ -230,6 +242,12 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           area_id: String(r.area_id),
           localizacao: String(r.localizacao),
           poligonal: String(r.poligonal),
+          qtd_selos_previstos:
+            r.qtd_selos_previstos !== null &&
+            r.qtd_selos_previstos !== undefined &&
+            Number.isFinite(Number(r.qtd_selos_previstos))
+              ? Number(r.qtd_selos_previstos)
+              : null,
           version: Number(r.version ?? 1),
           updated_at: String(r.updated_at || ""),
         })),
@@ -533,6 +551,12 @@ export class OfflineFirstSyncEngine {
           area_id: String(p.area_id),
           localizacao: String(p.localizacao),
           poligonal: String(p.poligonal),
+          qtd_selos_previstos:
+            p.qtd_selos_previstos !== null &&
+            p.qtd_selos_previstos !== undefined &&
+            Number.isFinite(Number(p.qtd_selos_previstos))
+              ? Number(p.qtd_selos_previstos)
+              : null,
           version: Number(p.version ?? 1),
           updated_at: String(p.updated_at || new Date().toISOString()),
         }),
@@ -752,6 +776,51 @@ export class OfflineFirstSyncEngine {
     res: SyncRpcResponse,
     transport: SyncTransport,
   ): Promise<void> {
+    if (op.op_type === "criar_cadastro" || op.op_type === "editar_cadastro") {
+      if (!res.ok || res.status !== "applied" || res.deduplicated || !this.getGasUrl) {
+        return;
+      }
+      const gasUrl = (this.getGasUrl() || "").trim();
+      if (!gasUrl || !isValidGasUrl(gasUrl)) return;
+      try {
+        if (op.op_type === "criar_cadastro") {
+          await createCadastroSheetRow(
+            {
+              localizacao: String(op.payload.localizacao || ""),
+              poligonal: String(op.payload.poligonal || ""),
+              construtora: String(op.payload.construtora || "Sem construtora"),
+              qtd_selos_previstos:
+                op.payload.qtd_selos_previstos !== undefined &&
+                op.payload.qtd_selos_previstos !== null
+                  ? Number(op.payload.qtd_selos_previstos)
+                  : null,
+            },
+            gasUrl,
+          );
+        } else {
+          await editCadastroSheetRow(
+            {
+              area_id: String(op.payload.area_id || ""),
+              localizacao_original: String(op.payload.localizacao_original || ""),
+              poligonal_original: String(op.payload.poligonal_original || ""),
+              localizacao: String(op.payload.localizacao || ""),
+              poligonal: String(op.payload.poligonal || ""),
+              construtora: String(op.payload.construtora || "Sem construtora"),
+              qtd_selos_previstos:
+                op.payload.qtd_selos_previstos !== undefined &&
+                op.payload.qtd_selos_previstos !== null
+                  ? Number(op.payload.qtd_selos_previstos)
+                  : null,
+            },
+            gasUrl,
+          );
+        }
+      } catch {
+        // Espelho de cadastro na planilha é best-effort e não bloqueia a fila do Supabase
+      }
+      return;
+    }
+
     if (op.op_type !== "criar_servico_selo" && op.op_type !== "atualizar_servico_selo") {
       return;
     }
@@ -844,7 +913,12 @@ export async function recordParRecente(
 export async function createLocalCadastroAndEnqueue(
   targetDb: ChecklistDexieDB,
   engine: OfflineFirstSyncEngine,
-  payload: { localizacao: string; poligonal: string; construtora: string },
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    construtora: string;
+    qtd_selos_previstos?: number | null;
+  },
 ): Promise<void> {
   const areaKey = normalizeArea(payload.localizacao);
   const existingArea = await targetDb.areas.where("nome_normalizado").equals(areaKey).first();
@@ -869,6 +943,13 @@ export async function createLocalCadastroAndEnqueue(
   });
   await targetDb.areas.put(areaRecord);
 
+  const normalizedPrevistos =
+    payload.qtd_selos_previstos !== undefined &&
+    payload.qtd_selos_previstos !== null &&
+    Number.isFinite(Number(payload.qtd_selos_previstos))
+      ? Math.max(0, Math.round(Number(payload.qtd_selos_previstos)))
+      : null;
+
   const polyKey = normalizeText(payload.poligonal);
   const existingPoly = await targetDb.poligonais
     .where("area_id")
@@ -883,6 +964,14 @@ export async function createLocalCadastroAndEnqueue(
         area_id: areaId,
         localizacao: areaRecord.nome,
         poligonal: payload.poligonal.trim(),
+        qtd_selos_previstos: normalizedPrevistos,
+      }),
+    );
+  } else if (normalizedPrevistos !== null) {
+    await targetDb.poligonais.put(
+      toPoligonalRecord({
+        ...existingPoly,
+        qtd_selos_previstos: normalizedPrevistos,
       }),
     );
   }
@@ -892,7 +981,10 @@ export async function createLocalCadastroAndEnqueue(
     entity_type: "area",
     entity_id: areaId,
     label: `Cadastro: ${payload.localizacao} · ${payload.poligonal}`,
-    payload,
+    payload: {
+      ...payload,
+      qtd_selos_previstos: normalizedPrevistos,
+    },
     expected_version: existingArea?.version ?? null,
   });
 }
@@ -907,6 +999,7 @@ export async function editLocalCadastroAndEnqueue(
     localizacao: string;
     poligonal: string;
     construtora: string;
+    qtd_selos_previstos?: number | null;
   },
 ): Promise<void> {
   const oldAreaKey = normalizeArea(payload.localizacao_original);
@@ -925,15 +1018,39 @@ export async function editLocalCadastroAndEnqueue(
     }),
   );
 
+  const normalizedPrevistos =
+    payload.qtd_selos_previstos !== undefined &&
+    payload.qtd_selos_previstos !== null &&
+    Number.isFinite(Number(payload.qtd_selos_previstos))
+      ? Math.max(0, Math.round(Number(payload.qtd_selos_previstos)))
+      : null;
+
   const polys = await targetDb.poligonais.where("area_id").equals(areaId).toArray();
   const oldPolyKey = normalizeText(payload.poligonal_original);
+  let foundTargetPoly = false;
   for (const p of polys) {
+    const isTarget = p.poligonal_normalizada === oldPolyKey;
+    if (isTarget) foundTargetPoly = true;
     await targetDb.poligonais.put(
       toPoligonalRecord({
         ...p,
         localizacao: payload.localizacao.trim(),
-        poligonal:
-          p.poligonal_normalizada === oldPolyKey ? payload.poligonal.trim() : p.poligonal,
+        poligonal: isTarget ? payload.poligonal.trim() : p.poligonal,
+        qtd_selos_previstos:
+          isTarget && payload.qtd_selos_previstos !== undefined
+            ? normalizedPrevistos
+            : p.qtd_selos_previstos,
+      }),
+    );
+  }
+  if (!foundTargetPoly) {
+    await targetDb.poligonais.put(
+      toPoligonalRecord({
+        id: generateUuid(),
+        area_id: areaId,
+        localizacao: payload.localizacao.trim(),
+        poligonal: payload.poligonal.trim(),
+        qtd_selos_previstos: normalizedPrevistos,
       }),
     );
   }
@@ -957,7 +1074,11 @@ export async function editLocalCadastroAndEnqueue(
     entity_type: "area",
     entity_id: areaId,
     label: `Editar cadastro: ${payload.localizacao} · ${payload.poligonal}`,
-    payload,
+    payload: {
+      ...payload,
+      qtd_selos_previstos:
+        payload.qtd_selos_previstos !== undefined ? normalizedPrevistos : undefined,
+    },
     expected_version: existingArea?.version ?? null,
     local_before: existingArea ? { ...existingArea } : null,
   });

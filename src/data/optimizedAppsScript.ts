@@ -36,10 +36,19 @@ const VISITORIAS_HEADERS = [
   "atualizado_em",
 ];
 
+const LEGACY_POLIGONAIS_HEADERS = [
+  "id",
+  "localizacao",
+  "poligonal",
+  "criado_em",
+  "atualizado_em",
+];
+
 const POLIGONAIS_HEADERS = [
   "id",
   "localizacao",
   "poligonal",
+  "qtd_selos_previstos",
   "criado_em",
   "atualizado_em",
 ];
@@ -303,7 +312,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.5-servicos-selos",
+      version: "2.6-poligonal-previstos",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
       servicosSelosParserVersion: 4,
@@ -341,17 +350,30 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
         || String(a.poligonal || "").localeCompare(String(b.poligonal || ""), "pt-BR", { numeric: true, sensitivity: "base" })
         || String(a.numero_selo || "").localeCompare(String(b.numero_selo || ""), "pt-BR", { numeric: true, sensitivity: "base" }))
       .map(sealView_);
+    const poligonaisDetalhadas = data.poligonais.map((row) => ({
+      id: row.id,
+      localizacao: row.localizacao,
+      poligonal: row.poligonal,
+      qtd_selos_previstos:
+        row.qtd_selos_previstos !== null &&
+        row.qtd_selos_previstos !== undefined &&
+        row.qtd_selos_previstos !== "" &&
+        Number.isFinite(Number(row.qtd_selos_previstos))
+          ? Math.max(0, Math.round(Number(row.qtd_selos_previstos)))
+          : null,
+    }));
     return {
       ok: true,
       areas,
       construtoras,
       poligonaisPorArea,
+      poligonaisDetalhadas,
       pares: recentPairs_(data),
       selosEmAndamento: openSelos,
       selosTodos: allSelos,
       supportsServicosSelos: true,
       servicosSelosParserVersion: 4,
-      versaoScript: "2.5-servicos-selos",
+      versaoScript: "2.6-poligonal-previstos",
     };
   }
 
@@ -470,22 +492,38 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
         );
       }
     }
+    const rawPrevistos = payload.qtd_selos_previstos;
+    let qtdSelosPrevistos = null;
+    if (rawPrevistos !== undefined && rawPrevistos !== null && String(rawPrevistos).trim() !== "") {
+      const parsedPrev = Number(rawPrevistos);
+      if (!Number.isFinite(parsedPrev) || parsedPrev < 0) {
+        throw apiError_("Informe a quantidade prevista de selos corretamente.", "invalid_input");
+      }
+      qtdSelosPrevistos = Math.round(parsedPrev);
+    }
+
     const polygonKey = normalizeText_(poligonal);
     const existing = data.poligonais.find((item) => normalizeArea_(item.localizacao) === areaKey
       && normalizeText_(item.poligonal) === polygonKey);
     if (existing) {
-      if (construtoraAtualizada) {
+      if (qtdSelosPrevistos !== null) {
+        existing.qtd_selos_previstos = qtdSelosPrevistos;
+        existing.atualizado_em = new Date().toISOString();
+        dirty.poligonais = true;
+      }
+      if (construtoraAtualizada || dirty.poligonais) {
         dirty.locations.add(areaKey);
         dirty.companies.add(companyForArea_(area));
         if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
       }
-      return { ok: true, area: areaView_(area), poligonal, criado: false };
+      return { ok: true, area: areaView_(area), poligonal, qtd_selos_previstos: existing.qtd_selos_previstos ?? null, criado: false };
     }
     const now = new Date().toISOString();
     data.poligonais.push({
       id: Utilities.getUuid(),
       localizacao: area.nome,
       poligonal,
+      qtd_selos_previstos: qtdSelosPrevistos === null ? "" : qtdSelosPrevistos,
       criado_em: now,
       atualizado_em: now,
     });
@@ -493,7 +531,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     dirty.locations.add(areaKey);
     dirty.companies.add(companyForArea_(area));
     if (!deferWrite) flushChanges_(spreadsheet, data, dirty);
-    return { ok: true, area: areaView_(area), poligonal, criado: true };
+    return { ok: true, area: areaView_(area), poligonal, qtd_selos_previstos: qtdSelosPrevistos, criado: true };
   }
 
   if (route === "/api/cadastros" && method === "PATCH") {
@@ -562,6 +600,18 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
         item.localizacao = localizacao;
         item.atualizado_em = now;
         dirty.visitorias = true;
+      }
+    }
+    const rawPrevistosPatch = payload.qtd_selos_previstos;
+    if (rawPrevistosPatch !== undefined) {
+      if (rawPrevistosPatch === null || String(rawPrevistosPatch).trim() === "") {
+        poligonalSelecionada.qtd_selos_previstos = "";
+      } else {
+        const parsedPrev = Number(rawPrevistosPatch);
+        if (!Number.isFinite(parsedPrev) || parsedPrev < 0) {
+          throw apiError_("Informe a quantidade prevista de selos corretamente.", "invalid_input");
+        }
+        poligonalSelecionada.qtd_selos_previstos = Math.round(parsedPrev);
       }
     }
     area.construtora = construtora;
@@ -888,7 +938,7 @@ function ensureSheets_(spreadsheet, tz) {
   ensureSealsSheet_(spreadsheet, tz);
   ensureVisitoriasSheet_(spreadsheet, tz);
   ensureAreasSheet_(spreadsheet);
-  ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
+  ensurePoligonaisSheet_(spreadsheet, tz);
   ensureServicosSelosSheet_(spreadsheet);
 }
 
@@ -1020,6 +1070,34 @@ function ensureVisitoriasSheet_(spreadsheet, tz) {
   return ensureSheet_(spreadsheet, "Visitorias", VISITORIAS_HEADERS);
 }
 
+function ensurePoligonaisSheet_(spreadsheet, tz) {
+  let sheet = spreadsheet.getSheetByName("Poligonais");
+  if (!sheet) return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
+
+  const width = Math.max(POLIGONAIS_HEADERS.length, LEGACY_POLIGONAIS_HEADERS.length, sheet.getLastColumn());
+  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
+  if (current.every((v) => v === "")) return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
+
+  const expectedPrefix = POLIGONAIS_HEADERS.every((header, index) => current[index] === header)
+    && current.slice(POLIGONAIS_HEADERS.length).every((v) => !v);
+  if (expectedPrefix) {
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  const isLegacy = LEGACY_POLIGONAIS_HEADERS.every((header, index) => current[index] === header)
+    && current.slice(LEGACY_POLIGONAIS_HEADERS.length).every((v) => !v);
+  if (isLegacy) {
+    const polys = readRows_(sheet, LEGACY_POLIGONAIS_HEADERS, tz);
+    for (const poly of polys) poly.qtd_selos_previstos = "";
+    writeRows_(sheet, POLIGONAIS_HEADERS, polys);
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
+}
+
 function formatVisitoriasSheet_(sheet, rowCount) {
   sheet.setFrozenRows(1);
   sheet.setTabColor("#b45309");
@@ -1073,6 +1151,15 @@ function readRows_(sheet, headers, tz) {
     if ("efetivo" in row) {
       const n = Number(row.efetivo);
       row.efetivo = Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+    }
+    if ("qtd_selos_previstos" in row) {
+      const rawPrev = String(row.qtd_selos_previstos ?? "").trim();
+      if (rawPrev === "") {
+        row.qtd_selos_previstos = "";
+      } else {
+        const qp = Number(rawPrev);
+        row.qtd_selos_previstos = Number.isFinite(qp) && qp >= 0 ? Math.round(qp) : "";
+      }
     }
     if ("pendencia" in row) row.pendencia = String(row.pendencia || "").replace(/\\s+/g, " ").trim();
     if ("preco_unitario" in row) {
@@ -1613,7 +1700,7 @@ function ensurePolygonsFromRecords_(spreadsheet, data) {
     const key = polygonKey_(localizacao, poligonal);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    missing.push({ id: Utilities.getUuid(), localizacao, poligonal, criado_em: row.criado_em || now, atualizado_em: row.atualizado_em || row.criado_em || now });
+    missing.push({ id: Utilities.getUuid(), localizacao, poligonal, qtd_selos_previstos: "", criado_em: row.criado_em || now, atualizado_em: row.atualizado_em || row.criado_em || now });
   }
   if (missing.length) {
     data.poligonais.push(...missing);
@@ -2068,7 +2155,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 4,
-      versaoScript: "2.5-servicos-selos",
+      versaoScript: "2.6-poligonal-previstos",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2122,7 +2209,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 4,
-    versaoScript: "2.5-servicos-selos",
+    versaoScript: "2.6-poligonal-previstos",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",

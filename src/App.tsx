@@ -332,6 +332,7 @@ export default function App() {
     localizacao: string;
     poligonal: string;
     construtora: string;
+    qtd_selos_previstos?: number | null;
   }) => {
     await createLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
@@ -347,6 +348,7 @@ export default function App() {
     localizacao: string;
     poligonal: string;
     construtora: string;
+    qtd_selos_previstos?: number | null;
   }) => {
     await editLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
@@ -702,7 +704,9 @@ export default function App() {
             areas={cache.areas}
             construtoras={cache.construtoras}
             poligonaisPorArea={cache.poligonaisPorArea}
+            poligonaisDetalhadas={cache.poligonaisDetalhadas}
             selosEmAndamento={cache.selosEmAndamento}
+            selosTodos={cache.selosTodos}
             isConnected={isOnline && supabaseReady}
             canManageCadastrosAndDeletes={canManageAdmin}
             onRefreshPoligonais={async () => {}}
@@ -721,6 +725,7 @@ export default function App() {
           <ResumoView
             construtoras={cache.construtoras}
             areas={cache.areas}
+            poligonaisDetalhadas={cache.poligonaisDetalhadas}
             selosEmAndamento={cache.selosEmAndamento}
             isConnected={isOnline && supabaseReady}
             syncVersion={syncVersion}

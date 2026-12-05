@@ -587,3 +587,31 @@ export async function fetchServicosCatalogo(
     return [];
   }
 }
+
+export async function createCadastroSheetRow(
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    construtora: string;
+    qtd_selos_previstos?: number | null;
+  },
+  gasUrl?: string,
+): Promise<void> {
+  await gasPost<{ ok: true }>("/api/cadastros", "POST", payload, gasUrl);
+}
+
+export async function editCadastroSheetRow(
+  payload: {
+    area_id: string;
+    localizacao_original: string;
+    poligonal_original: string;
+    localizacao: string;
+    poligonal: string;
+    construtora: string;
+    qtd_selos_previstos?: number | null;
+  },
+  gasUrl?: string,
+): Promise<void> {
+  await gasPost<{ ok: true }>("/api/cadastros", "PATCH", payload, gasUrl);
+}
+

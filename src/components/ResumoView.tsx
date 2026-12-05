@@ -8,7 +8,7 @@ import {
   Share2,
 } from "lucide-react";
 import { computeOfflineResumo, db } from "../db/dexieDb";
-import type { AreaItem, ResumoResponse, SeloItem } from "../types/checklist";
+import type { AreaItem, PoligonalItem, ResumoResponse, SeloItem } from "../types/checklist";
 import {
   firstDayOfMonthIso,
   formatDateBR,
@@ -24,6 +24,7 @@ import {
 interface ResumoViewProps {
   construtoras: string[];
   areas: AreaItem[];
+  poligonaisDetalhadas?: PoligonalItem[];
   selosEmAndamento: SeloItem[];
   isConnected: boolean;
   syncVersion?: number;
@@ -33,6 +34,7 @@ interface ResumoViewProps {
 export const ResumoView: React.FC<ResumoViewProps> = ({
   construtoras,
   areas,
+  poligonaisDetalhadas = [],
   selosEmAndamento,
   isConnected,
   syncVersion = 0,
@@ -41,11 +43,35 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [inicio, setInicio] = useState(firstDayOfMonthIso);
   const [fim, setFim] = useState(todayIsoDate);
   const [construtora, setConstrutora] = useState("");
+  const [localizacao, setLocalizacao] = useState("");
   const [data, setData] = useState<ResumoResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  const localizacoesDisponiveis = useMemo(() => {
+    const targetComp = construtora ? normalizeText(construtora) : "";
+    const seen = new Map<string, string>();
+    for (const a of areas) {
+      if (targetComp && normalizeText(a.construtora) !== targetComp) continue;
+      const key = normalizeArea(a.nome);
+      if (key && !seen.has(key)) seen.set(key, a.nome);
+    }
+    return Array.from(seen.values()).sort((a, b) =>
+      a.localeCompare(b, "pt-BR", { sensitivity: "base" }),
+    );
+  }, [areas, construtora]);
+
+  useEffect(() => {
+    if (!localizacao) return;
+    const stillValid = localizacoesDisponiveis.some(
+      (loc) => normalizeArea(loc) === normalizeArea(localizacao),
+    );
+    if (!stillValid) {
+      setLocalizacao("");
+    }
+  }, [localizacoesDisponiveis, localizacao]);
 
   const loadResumo = useCallback(async () => {
     setLoading(true);
@@ -55,6 +81,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         inicio,
         fim,
         construtora: construtora || undefined,
+        localizacao: localizacao || undefined,
       });
       setData(res);
     } catch (err) {
@@ -62,7 +89,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [inicio, fim, construtora]);
+  }, [inicio, fim, construtora, localizacao]);
 
   useEffect(() => {
     void loadResumo();
@@ -136,11 +163,13 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     });
 
     const targetComp = construtora ? normalizeText(construtora) : "";
+    const targetLoc = localizacao ? normalizeArea(localizacao) : "";
     selosEmAndamento.forEach((selo) => {
       if (selo.status !== "em_andamento") return;
       const area = areaByKey.get(normalizeArea(selo.localizacao));
       const compName = area?.construtora || "Sem construtora";
       if (targetComp && normalizeText(compName) !== targetComp) return;
+      if (targetLoc && normalizeArea(selo.localizacao) !== targetLoc) return;
       const entry = ensureGroup(selo.localizacao, compName);
       entry.emAndamento += 1;
       if (selo.poligonal) {
@@ -148,24 +177,44 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       }
     });
 
+    const previstosByArea = new Map<string, number>();
+    for (const p of poligonaisDetalhadas) {
+      if (
+        p.qtd_selos_previstos === null ||
+        p.qtd_selos_previstos === undefined ||
+        !Number.isFinite(Number(p.qtd_selos_previstos))
+      ) {
+        continue;
+      }
+      const key = normalizeArea(p.localizacao);
+      previstosByArea.set(key, (previstosByArea.get(key) || 0) + Math.max(0, Math.round(Number(p.qtd_selos_previstos))));
+    }
+
     return Array.from(groups.values())
-      .map((g) => ({
-        localizacao: g.localizacao,
-        construtora: g.construtora,
-        finalizados: g.finalizados,
-        mediaDias: g.finalizados > 0 ? g.somaDias / g.finalizados : null,
-        emAndamento: g.emAndamento,
-        poligonais: Array.from(g.poligonais).sort((a, b) =>
-          a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
-        ),
-      }))
+      .map((g) => {
+        const key = normalizeArea(g.localizacao);
+        const previstos = previstosByArea.has(key) ? previstosByArea.get(key)! : null;
+        return {
+          localizacao: g.localizacao,
+          construtora: g.construtora,
+          finalizados: g.finalizados,
+          previstos,
+          mediaDias: g.finalizados > 0 ? g.somaDias / g.finalizados : null,
+          emAndamento: g.emAndamento,
+          poligonais: Array.from(g.poligonais).sort((a, b) =>
+            a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
+          ),
+        };
+      })
       .sort(
         (a, b) =>
           b.finalizados - a.finalizados ||
           b.emAndamento - a.emAndamento ||
           a.localizacao.localeCompare(b.localizacao, "pt-BR", { sensitivity: "base" }),
       );
-  }, [data, areas, selosEmAndamento, construtora]);
+  }, [data, areas, poligonaisDetalhadas, selosEmAndamento, construtora, localizacao]);
+
+  const filtroSubtitulo = [construtora, localizacao].filter(Boolean).join(" · ");
 
   const handleExportPdf = async (preferShare: boolean) => {
     if (!data || exportingPdf) return;
@@ -177,6 +226,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           data,
           localizacoes: resumoPorLocalizacao,
           construtoraFiltro: construtora,
+          localizacaoFiltro: localizacao,
           totalEmAndamento,
         },
         preferShare,
@@ -265,7 +315,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div>
             <label htmlFor="resumo-inicio" className="block text-xs font-semibold text-slate-700 mb-1.5">
               Data de início
@@ -311,10 +361,31 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               ))}
             </select>
           </div>
+          <div>
+            <label
+              htmlFor="resumo-localizacao"
+              className="block text-xs font-semibold text-slate-700 mb-1.5"
+            >
+              Filtrar por localização (opcional)
+            </label>
+            <select
+              id="resumo-localizacao"
+              value={localizacao}
+              onChange={(e) => setLocalizacao(e.target.value)}
+              className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+            >
+              <option value="">Todas as localizações</option>
+              {localizacoesDisponiveis.map((loc) => (
+                <option key={loc} value={loc}>
+                  {loc}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         <p className="text-xs text-slate-500">
-          O período considera a data de fim dos selos e a data das visitorias. O resumo total soma
+          O período considera a data de fim dos selos e a data das visitorias. O resumo total construtoras soma
           todas as construtoras; o filtro altera o detalhamento por localização e selos abaixo.
         </p>
 
@@ -332,7 +403,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Resumo total</h2>
+                <h2 className="text-base font-bold text-slate-900">Resumo total construtoras</h2>
                 <p className="text-xs text-slate-500 font-mono-tabular">
                   {formatDateBR(data.resumo.inicio)} a {formatDateBR(data.resumo.fim)}
                 </p>
@@ -368,9 +439,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 </div>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Produtividade</div>
+                <div className="text-xs font-medium text-slate-500">Tempo médio de execução</div>
                 <div className="text-2xl font-bold font-mono-tabular text-[#176b4d]">
-                  {formatDecimal(data.resumo.produtividade, 3)}
+                  {data.resumo.tempo_medio_execucao !== null &&
+                  data.resumo.tempo_medio_execucao !== undefined
+                    ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+                    : "—"}
                 </div>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
@@ -387,7 +461,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <h2 className="text-base font-bold text-slate-900">
-                  Resumo por localização {construtora ? `· ${construtora}` : ""}
+                  Resumo por localização {filtroSubtitulo ? `· ${filtroSubtitulo}` : ""}
                 </h2>
                 <span className="inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-full bg-[#176b4d]/12 text-[#176b4d] text-xs font-bold font-mono-tabular">
                   {resumoPorLocalizacao.length}
@@ -425,13 +499,32 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-3 sm:flex sm:items-center sm:gap-6 shrink-0">
+                    <div
+                      className={`grid ${
+                        loc.previstos !== null && loc.previstos !== undefined
+                          ? "grid-cols-2 sm:flex"
+                          : "grid-cols-3 sm:flex"
+                      } gap-3 sm:items-center sm:gap-6 shrink-0`}
+                    >
                       <div>
                         <div className="text-[11px] text-slate-500">Finalizados</div>
                         <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
                           {loc.finalizados}
                         </div>
                       </div>
+                      {loc.previstos !== null && loc.previstos !== undefined && (
+                        <div>
+                          <div className="text-[11px] text-slate-500">Previstos</div>
+                          <div className="text-base font-bold font-mono-tabular text-slate-900">
+                            {loc.previstos}
+                            {loc.previstos > 0 && (
+                              <span className="ml-1 text-[11px] font-semibold text-[#176b4d]">
+                                ({Math.min(100, Math.round((loc.finalizados / loc.previstos) * 100))}%)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       <div>
                         <div className="text-[11px] text-slate-500">Em andamento</div>
                         <div className="text-base font-bold font-mono-tabular text-slate-900">
@@ -508,7 +601,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-bold text-slate-900">
-                Selos finalizados {construtora ? `· ${construtora}` : ""}
+                Selos finalizados {filtroSubtitulo ? `· ${filtroSubtitulo}` : ""}
               </h2>
               <span className="text-xs font-mono-tabular text-slate-500">
                 {data.finalizados.length} itens

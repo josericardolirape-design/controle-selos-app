@@ -6,6 +6,7 @@ export interface ResumoLocalizacaoItem {
   localizacao: string;
   construtora: string;
   finalizados: number;
+  previstos?: number | null;
   mediaDias: number | null;
   emAndamento: number;
   poligonais: string[];
@@ -15,6 +16,7 @@ interface BuildResumoPdfParams {
   data: ResumoResponse;
   localizacoes: ResumoLocalizacaoItem[];
   construtoraFiltro: string;
+  localizacaoFiltro?: string;
   totalEmAndamento: number;
 }
 
@@ -47,6 +49,7 @@ export function buildResumoPdf({
   data,
   localizacoes,
   construtoraFiltro,
+  localizacaoFiltro = "",
   totalEmAndamento,
 }: BuildResumoPdfParams): { blob: Blob; filename: string } {
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
@@ -78,22 +81,23 @@ export function buildResumoPdf({
   const companyLabel = construtoraFiltro
     ? `Construtora: ${safeText(construtoraFiltro)}`
     : "Construtora: Todas";
+  const locLabel = localizacaoFiltro ? `   |   Local: ${safeText(localizacaoFiltro)}` : "";
   const generatedLabel = `Gerado em ${new Date().toLocaleDateString("pt-BR")} ${new Date().toLocaleTimeString("pt-BR", {
     hour: "2-digit",
     minute: "2-digit",
   })}`;
-  doc.text(`${periodLabel}   |   ${companyLabel}`, margin, 19);
+  doc.text(truncateToWidth(doc, `${periodLabel}   |   ${companyLabel}${locLabel}`, contentWidth), margin, 19);
   doc.setFontSize(8.5);
   doc.setTextColor(216, 240, 229);
   doc.text(generatedLabel, margin, 24);
 
   y = 36;
 
-  // 1. RESUMO TOTAL
+  // 1. RESUMO TOTAL CONSTRUTORAS
   doc.setTextColor(15, 23, 42);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12);
-  doc.text("Resumo Total", margin, y);
+  doc.text("Resumo Total Construtoras", margin, y);
   y += 4;
 
   const kpis = [
@@ -102,7 +106,14 @@ export function buildResumoPdf({
     { label: "Visitorias", value: String(data.resumo.visitorias) },
     { label: "Soma de efetivo", value: String(data.resumo.soma_efetivo) },
     { label: "Media de efetivo", value: formatDecimal(data.resumo.media_efetivo, 2) },
-    { label: "Produtividade", value: formatDecimal(data.resumo.produtividade, 3) },
+    {
+      label: "Tempo medio execucao",
+      value:
+        data.resumo.tempo_medio_execucao !== null &&
+        data.resumo.tempo_medio_execucao !== undefined
+          ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+          : "-",
+    },
     { label: "Localizacoes atendidas", value: String(data.resumo.total_localizacoes) },
   ];
 
@@ -140,9 +151,10 @@ export function buildResumoPdf({
   doc.setTextColor(15, 23, 42);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(12);
+  const filtroResumoPdf = [construtoraFiltro, localizacaoFiltro].filter(Boolean).map(safeText).join(" - ");
   doc.text(
-    construtoraFiltro
-      ? `Resumo por Localizacao (${safeText(construtoraFiltro)})`
+    filtroResumoPdf
+      ? `Resumo por Localizacao (${filtroResumoPdf})`
       : "Resumo por Localizacao",
     margin,
     y,
@@ -156,17 +168,29 @@ export function buildResumoPdf({
     doc.text("Nenhuma localizacao com registros neste periodo.", margin, y + 4);
     y += 10;
   } else {
+    const hasPrevistos = localizacoes.some(
+      (loc) => loc.previstos !== null && loc.previstos !== undefined,
+    );
     const drawLocHeader = () => {
       doc.setFillColor(241, 245, 249);
       doc.rect(margin, y, contentWidth, 7.5, "F");
       doc.setFont("helvetica", "bold");
       doc.setFontSize(8);
       doc.setTextColor(71, 85, 105);
-      doc.text("Localizacao", margin + 2, y + 5);
-      doc.text("Construtora", margin + 74, y + 5);
-      doc.text("Finalizados", margin + 124, y + 5, { align: "right" });
-      doc.text("Em andam.", margin + 150, y + 5, { align: "right" });
-      doc.text("Media (dias)", margin + contentWidth - 2, y + 5, { align: "right" });
+      if (hasPrevistos) {
+        doc.text("Localizacao", margin + 2, y + 5);
+        doc.text("Construtora", margin + 62, y + 5);
+        doc.text("Finaliz.", margin + 112, y + 5, { align: "right" });
+        doc.text("Previst.", margin + 132, y + 5, { align: "right" });
+        doc.text("Em and.", margin + 154, y + 5, { align: "right" });
+        doc.text("Media (dias)", margin + contentWidth - 2, y + 5, { align: "right" });
+      } else {
+        doc.text("Localizacao", margin + 2, y + 5);
+        doc.text("Construtora", margin + 74, y + 5);
+        doc.text("Finalizados", margin + 124, y + 5, { align: "right" });
+        doc.text("Em andam.", margin + 150, y + 5, { align: "right" });
+        doc.text("Media (dias)", margin + contentWidth - 2, y + 5, { align: "right" });
+      }
       y += 7.5;
     };
 
@@ -184,19 +208,38 @@ export function buildResumoPdf({
       doc.setFont("helvetica", "bold");
       doc.setFontSize(8.5);
       doc.setTextColor(15, 23, 42);
-      doc.text(truncateToWidth(doc, loc.localizacao, 68), margin + 2, y + 4.8);
+      doc.text(truncateToWidth(doc, loc.localizacao, hasPrevistos ? 56 : 68), margin + 2, y + 4.8);
 
       doc.setFont("helvetica", "normal");
       doc.setTextColor(71, 85, 105);
-      doc.text(truncateToWidth(doc, loc.construtora, 34), margin + 74, y + 4.8);
+      doc.text(
+        truncateToWidth(doc, loc.construtora, hasPrevistos ? 30 : 34),
+        margin + (hasPrevistos ? 62 : 74),
+        y + 4.8,
+      );
 
       doc.setFont("helvetica", "bold");
       doc.setTextColor(23, 107, 77);
-      doc.text(String(loc.finalizados), margin + 124, y + 4.8, { align: "right" });
+      doc.text(String(loc.finalizados), margin + (hasPrevistos ? 112 : 124), y + 4.8, {
+        align: "right",
+      });
+
+      if (hasPrevistos) {
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(15, 23, 42);
+        doc.text(
+          loc.previstos !== null && loc.previstos !== undefined ? String(loc.previstos) : "-",
+          margin + 132,
+          y + 4.8,
+          { align: "right" },
+        );
+      }
 
       doc.setFont("helvetica", "normal");
       doc.setTextColor(15, 23, 42);
-      doc.text(String(loc.emAndamento), margin + 150, y + 4.8, { align: "right" });
+      doc.text(String(loc.emAndamento), margin + (hasPrevistos ? 154 : 150), y + 4.8, {
+        align: "right",
+      });
       doc.text(
         loc.mediaDias !== null ? `${formatDecimal(loc.mediaDias, 1)} d` : "-",
         margin + contentWidth - 2,

@@ -223,11 +223,15 @@ CREATE TABLE IF NOT EXISTS public.poligonais (
   localizacao text NOT NULL,
   poligonal text NOT NULL,
   poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal)) STORED,
+  qtd_selos_previstos integer CHECK (qtd_selos_previstos IS NULL OR qtd_selos_previstos >= 0),
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
+
+ALTER TABLE public.poligonais
+  ADD COLUMN IF NOT EXISTS qtd_selos_previstos integer;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_poligonais_area_poly
   ON public.poligonais (area_id, poligonal_normalizada);
@@ -576,6 +580,7 @@ DECLARE
   v_desc_servico text;
   v_col_p text;
   v_col_q text;
+  v_qtd_previstos integer;
   v_response jsonb;
 BEGIN
   IF v_user_id IS NULL OR NOT public.is_active_operator() THEN
@@ -600,9 +605,13 @@ BEGIN
     v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
     v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
     v_comp := coalesce(nullif(trim(coalesce(p_payload ->> 'construtora', '')), ''), 'Sem construtora');
+    v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
 
     IF v_loc = '' OR v_poly_txt = '' THEN
       RAISE EXCEPTION 'Localização e poligonal são obrigatórias.';
+    END IF;
+    IF v_qtd_previstos IS NOT NULL AND v_qtd_previstos < 0 THEN
+      RAISE EXCEPTION 'Quantidade prevista de selos deve ser maior ou igual a zero.';
     END IF;
 
     SELECT * INTO v_area
@@ -630,11 +639,27 @@ BEGIN
       RETURNING * INTO v_area;
     END IF;
 
-    INSERT INTO public.poligonais (area_id, localizacao, poligonal)
-    VALUES (v_area.id, v_area.nome, v_poly_txt)
-    ON CONFLICT (area_id, poligonal_normalizada) DO UPDATE
-      SET poligonal = EXCLUDED.poligonal
-    RETURNING * INTO v_poly;
+    IF public.is_admin() THEN
+      INSERT INTO public.poligonais (area_id, localizacao, poligonal, qtd_selos_previstos)
+      VALUES (v_area.id, v_area.nome, v_poly_txt, v_qtd_previstos)
+      ON CONFLICT (area_id, poligonal_normalizada) DO UPDATE
+        SET poligonal = EXCLUDED.poligonal,
+            qtd_selos_previstos = COALESCE(EXCLUDED.qtd_selos_previstos, public.poligonais.qtd_selos_previstos)
+      RETURNING * INTO v_poly;
+    ELSE
+      INSERT INTO public.poligonais (area_id, localizacao, poligonal, qtd_selos_previstos)
+      VALUES (v_area.id, v_area.nome, v_poly_txt, v_qtd_previstos)
+      ON CONFLICT (area_id, poligonal_normalizada) DO NOTHING
+      RETURNING * INTO v_poly;
+
+      IF NOT FOUND THEN
+        SELECT * INTO v_poly
+        FROM public.poligonais
+        WHERE area_id = v_area.id
+          AND poligonal_normalizada = public.normalize_text(v_poly_txt)
+        LIMIT 1;
+      END IF;
+    END IF;
 
     v_response := jsonb_build_object(
       'ok', true,
@@ -655,6 +680,11 @@ BEGIN
     v_loc := trim(coalesce(p_payload ->> 'localizacao', ''));
     v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
     v_comp := trim(coalesce(p_payload ->> 'construtora', 'Sem construtora'));
+    v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
+
+    IF v_qtd_previstos IS NOT NULL AND v_qtd_previstos < 0 THEN
+      RAISE EXCEPTION 'Quantidade prevista de selos deve ser maior ou igual a zero.';
+    END IF;
 
     SELECT * INTO v_area FROM public.areas WHERE id = v_target_id FOR UPDATE;
     IF NOT FOUND THEN
@@ -683,8 +713,20 @@ BEGIN
           WHEN poligonal_normalizada = public.normalize_text(coalesce(p_payload ->> 'poligonal_original', ''))
           THEN v_poly_txt
           ELSE poligonal
+        END,
+        qtd_selos_previstos = CASE
+          WHEN poligonal_normalizada = public.normalize_text(coalesce(p_payload ->> 'poligonal_original', ''))
+            AND (p_payload ? 'qtd_selos_previstos')
+          THEN v_qtd_previstos
+          ELSE qtd_selos_previstos
         END
     WHERE area_id = v_area.id;
+
+    SELECT * INTO v_poly
+    FROM public.poligonais
+    WHERE area_id = v_area.id
+      AND poligonal_normalizada = public.normalize_text(v_poly_txt)
+    LIMIT 1;
 
     UPDATE public.selos
     SET localizacao = v_area.nome,
@@ -702,6 +744,7 @@ BEGIN
       'entity_type', 'area',
       'entity_id', v_area.id,
       'area', to_jsonb(v_area),
+      'poligonal', to_jsonb(v_poly),
       'version', v_area.version
     );
 

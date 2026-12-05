@@ -22,6 +22,7 @@ export interface PoligonalItem {
   area_id: string;
   localizacao: string;
   poligonal: string;
+  qtd_selos_previstos?: number | null;
   version?: number;
   legacy_id?: string | null;
   updated_at?: string;
@@ -72,6 +73,7 @@ export interface ResumoGeral {
   media_efetivo: number | null;
   soma_efetivo: number;
   produtividade: number | null;
+  tempo_medio_execucao: number | null;
   total_localizacoes: number;
 }
 
@@ -218,6 +220,7 @@ export interface LocalCacheState {
   areas: AreaItem[];
   construtoras: string[];
   poligonaisPorArea: Record<string, string[]>;
+  poligonaisDetalhadas?: PoligonalItem[];
   pares: ParRecente[];
   selosEmAndamento: SeloItem[];
   selosTodos?: SeloItem[];

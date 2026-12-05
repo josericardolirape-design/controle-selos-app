@@ -15,7 +15,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { AreaItem, SeloItem } from "../types/checklist";
+import type { AreaItem, PoligonalItem, SeloItem } from "../types/checklist";
 import {
   daysElapsedLabel,
   formatDateBR,
@@ -29,7 +29,9 @@ interface ChecklistViewProps {
   areas: AreaItem[];
   construtoras: string[];
   poligonaisPorArea: Record<string, string[]>;
+  poligonaisDetalhadas?: PoligonalItem[];
   selosEmAndamento: SeloItem[];
+  selosTodos?: SeloItem[];
   isConnected: boolean;
   onRefreshPoligonais: (localizacao: string) => Promise<void>;
   onRefreshSelos: (localizacao: string, poligonal: string) => Promise<void>;
@@ -37,6 +39,7 @@ interface ChecklistViewProps {
     localizacao: string;
     poligonal: string;
     construtora: string;
+    qtd_selos_previstos?: number | null;
   }) => Promise<void>;
   onEditCadastro: (payload: {
     area_id: string;
@@ -45,6 +48,7 @@ interface ChecklistViewProps {
     localizacao: string;
     poligonal: string;
     construtora: string;
+    qtd_selos_previstos?: number | null;
   }) => Promise<void>;
   onRegistrarVistoria: (payload: {
     localizacao: string;
@@ -71,7 +75,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   areas,
   construtoras,
   poligonaisPorArea,
+  poligonaisDetalhadas = [],
   selosEmAndamento,
+  selosTodos,
   isConnected,
   onRefreshPoligonais,
   onRefreshSelos,
@@ -97,6 +103,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [cadLocalizacao, setCadLocalizacao] = useState("");
   const [cadPoligonal, setCadPoligonal] = useState("");
   const [cadConstrutora, setCadConstrutora] = useState("");
+  const [cadQtdPrevistos, setCadQtdPrevistos] = useState("");
   const [cadFeedback, setCadFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   // Edit cadastro modal state
@@ -104,6 +111,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [editLoc, setEditLoc] = useState("");
   const [editPoly, setEditPoly] = useState("");
   const [editComp, setEditComp] = useState("");
+  const [editQtdPrevistos, setEditQtdPrevistos] = useState("");
   const [editError, setEditError] = useState("");
 
   // Vistoria state
@@ -232,6 +240,29 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     });
   }, [selosEmAndamento, selectedLocalizacao, selectedPoligonal, seloFilter, sealSort]);
 
+  const qtdPrevistosByPoligonal = useMemo(() => {
+    const map = new Map<string, number | null>();
+    const areaKey = normalizeArea(selectedLocalizacao);
+    if (!areaKey) return map;
+    for (const p of poligonaisDetalhadas) {
+      if (normalizeArea(p.localizacao) !== areaKey) continue;
+      const pk = normalizeText(p.poligonal);
+      const val =
+        p.qtd_selos_previstos !== null &&
+        p.qtd_selos_previstos !== undefined &&
+        Number.isFinite(Number(p.qtd_selos_previstos))
+          ? Math.max(0, Math.round(Number(p.qtd_selos_previstos)))
+          : null;
+      map.set(pk, val);
+    }
+    return map;
+  }, [poligonaisDetalhadas, selectedLocalizacao]);
+
+  const selectedPoligonalPrevistos = useMemo(() => {
+    if (!selectedPoligonal) return null;
+    return qtdPrevistosByPoligonal.get(normalizeText(selectedPoligonal)) ?? null;
+  }, [qtdPrevistosByPoligonal, selectedPoligonal]);
+
   const totalOpenSelosCount = useMemo(() => {
     if (!selectedLocalizacao || !selectedPoligonal) return 0;
     const areaKey = normalizeArea(selectedLocalizacao);
@@ -243,6 +274,19 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         normalizeText(s.poligonal) === polyKey,
     ).length;
   }, [selosEmAndamento, selectedLocalizacao, selectedPoligonal]);
+
+  const totalFinalizadosPoligonalCount = useMemo(() => {
+    if (!selectedLocalizacao || !selectedPoligonal) return 0;
+    const areaKey = normalizeArea(selectedLocalizacao);
+    const polyKey = normalizeText(selectedPoligonal);
+    const list = selosTodos || selosEmAndamento;
+    return list.filter(
+      (s) =>
+        s.status === "finalizado" &&
+        normalizeArea(s.localizacao) === areaKey &&
+        normalizeText(s.poligonal) === polyKey,
+    ).length;
+  }, [selosTodos, selosEmAndamento, selectedLocalizacao, selectedPoligonal]);
 
   // Background refresh when location or polygon changes (non-blocking)
   useEffect(() => {
@@ -301,16 +345,35 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     const loc = cadLocalizacao.trim();
     const poly = cadPoligonal.trim();
     const comp = cadConstrutora.trim();
+    const rawPrev = cadQtdPrevistos.trim();
+    let parsedPrev: number | null = null;
+    if (rawPrev !== "") {
+      const num = Number(rawPrev);
+      if (!Number.isInteger(num) || num < 0) {
+        setCadFeedback({
+          type: "err",
+          text: "Informe um número inteiro maior ou igual a zero na quantidade prevista.",
+        });
+        return;
+      }
+      parsedPrev = num;
+    }
     if (!loc || !poly || !comp) {
       setCadFeedback({ type: "err", text: "Preencha localização, poligonal e construtora." });
       return;
     }
     try {
-      await onCreateCadastro({ localizacao: loc, poligonal: poly, construtora: comp });
+      await onCreateCadastro({
+        localizacao: loc,
+        poligonal: poly,
+        construtora: comp,
+        qtd_selos_previstos: parsedPrev,
+      });
       setSelectedLocalizacao(loc);
       setLocQuery(loc);
       setSelectedPoligonal(poly);
       setCadPoligonal("");
+      setCadQtdPrevistos("");
       setCadFeedback({ type: "ok", text: `${loc} · ${poly} salvo e pronto para lançamento.` });
       setMode("pesquisar");
     } catch (err) {
@@ -326,6 +389,8 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     setEditLoc(selectedArea.nome);
     setEditPoly(selectedPoligonal);
     setEditComp(selectedArea.construtora);
+    const curPrev = qtdPrevistosByPoligonal.get(normalizeText(selectedPoligonal));
+    setEditQtdPrevistos(curPrev !== null && curPrev !== undefined ? String(curPrev) : "");
     setEditError("");
     setEditingCadastro(true);
   };
@@ -337,6 +402,16 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setEditError("Preencha todos os campos.");
       return;
     }
+    const rawPrev = editQtdPrevistos.trim();
+    let parsedPrev: number | null = null;
+    if (rawPrev !== "") {
+      const num = Number(rawPrev);
+      if (!Number.isInteger(num) || num < 0) {
+        setEditError("A quantidade prevista de selos deve ser um número inteiro maior ou igual a zero.");
+        return;
+      }
+      parsedPrev = num;
+    }
     try {
       await onEditCadastro({
         area_id: selectedArea.id,
@@ -345,6 +420,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         localizacao: editLoc.trim(),
         poligonal: editPoly.trim(),
         construtora: editComp.trim(),
+        qtd_selos_previstos: parsedPrev,
       });
       setSelectedLocalizacao(editLoc.trim());
       setLocQuery(editLoc.trim());
@@ -606,6 +682,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       {availablePoligonais.map((poly) => {
                         const active = normalizeText(poly) === normalizeText(selectedPoligonal);
                         const openCount = openCountByPoligonal.get(normalizeText(poly)) || 0;
+                        const prevCount = qtdPrevistosByPoligonal.get(normalizeText(poly));
                         return (
                           <button
                             key={poly}
@@ -618,13 +695,16 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                             }`}
                           >
                             <span className="truncate">{poly}</span>
-                            {openCount > 0 && (
+                            {(openCount > 0 || (prevCount !== null && prevCount !== undefined)) && (
                               <span
-                                className={`text-xs font-mono-tabular shrink-0 ${
+                                className={`text-[11px] font-mono-tabular shrink-0 ${
                                   active ? "text-emerald-100" : "text-slate-500"
                                 }`}
                               >
-                                ({openCount})
+                                {openCount > 0 ? `(${openCount})` : ""}
+                                {prevCount !== null && prevCount !== undefined
+                                  ? `${openCount > 0 ? " · " : ""}Prev.${prevCount}`
+                                  : ""}
                               </span>
                             )}
                           </button>
@@ -750,6 +830,26 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 </datalist>
               </div>
 
+              <div>
+                <label
+                  htmlFor="cad-qtd-previstos"
+                  className="block text-sm font-semibold text-slate-800 mb-1.5"
+                >
+                  Qtd prevista de selos a executar (opcional)
+                </label>
+                <input
+                  id="cad-qtd-previstos"
+                  type="number"
+                  min={0}
+                  step={1}
+                  inputMode="numeric"
+                  value={cadQtdPrevistos}
+                  onChange={(e) => setCadQtdPrevistos(e.target.value)}
+                  placeholder="Ex.: 45"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-base font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none focus:ring-2 focus:ring-[#176b4d]/20"
+                />
+              </div>
+
               {cadFeedback && (
                 <div
                   className={`rounded-xl px-3.5 py-2.5 text-xs font-medium flex items-start gap-2 ${
@@ -807,8 +907,21 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     {selectedPoligonal}
                   </div>
                 </div>
-                <div className="text-xs font-medium text-slate-600 font-mono-tabular">
-                  {totalOpenSelosCount} {totalOpenSelosCount === 1 ? "selo aberto" : "selos abertos"}
+                <div className="text-xs font-medium text-slate-600 font-mono-tabular text-right">
+                  <div>
+                    {totalOpenSelosCount} {totalOpenSelosCount === 1 ? "selo aberto" : "selos abertos"}
+                  </div>
+                  {selectedPoligonalPrevistos !== null && (
+                    <div className="text-[11px] font-semibold text-[#176b4d]">
+                      Previsto: {selectedPoligonalPrevistos} selos
+                      {selectedPoligonalPrevistos > 0
+                        ? ` (${totalFinalizadosPoligonalCount} fin. · ${Math.min(
+                            100,
+                            Math.round((totalFinalizadosPoligonalCount / selectedPoligonalPrevistos) * 100),
+                          )}%)`
+                        : ""}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -1291,6 +1404,21 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   value={editComp}
                   onChange={(e) => setEditComp(e.target.value)}
                   className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Qtd prevista de selos na poligonal (opcional)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  inputMode="numeric"
+                  value={editQtdPrevistos}
+                  onChange={(e) => setEditQtdPrevistos(e.target.value)}
+                  placeholder="Ex.: 45 (deixe vazio para limpar)"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
                 />
               </div>
               {editError && (

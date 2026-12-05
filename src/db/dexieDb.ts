@@ -121,11 +121,20 @@ export function toAreaRecord(item: AreaItem): AreaRecord {
 }
 
 export function toPoligonalRecord(item: PoligonalItem): PoligonalRecord {
+  const parsedPrevistos =
+    item.qtd_selos_previstos !== undefined &&
+    item.qtd_selos_previstos !== null &&
+    String(item.qtd_selos_previstos).trim() !== "" &&
+    Number.isFinite(Number(item.qtd_selos_previstos))
+      ? Math.max(0, Math.round(Number(item.qtd_selos_previstos)))
+      : null;
+
   return {
     id: item.id,
     area_id: item.area_id,
     localizacao: item.localizacao,
     poligonal: item.poligonal,
+    qtd_selos_previstos: parsedPrevistos,
     localizacao_normalizada: normalizeArea(item.localizacao),
     poligonal_normalizada: normalizeText(item.poligonal),
     legacy_id: item.legacy_id ?? null,
@@ -239,6 +248,7 @@ export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<Loc
     areas: sortedAreas,
     construtoras,
     poligonaisPorArea,
+    poligonaisDetalhadas: poligonais,
     pares: Array.isArray(paresMeta) ? paresMeta : [],
     selosEmAndamento,
     selosTodos: selos,
@@ -258,7 +268,7 @@ function daysBetweenIso(start: string, end: string): number {
 
 export async function computeOfflineResumo(
   targetDb: ChecklistDexieDB,
-  params: { inicio: string; fim: string; construtora?: string },
+  params: { inicio: string; fim: string; construtora?: string; localizacao?: string },
 ): Promise<ResumoResponse> {
   const [areas, allSelos, allVisitorias] = await Promise.all([
     targetDb.areas.toArray(),
@@ -350,8 +360,13 @@ export async function computeOfflineResumo(
     }));
 
   const targetComp = params.construtora ? normalizeText(params.construtora) : "";
+  const targetLoc = params.localizacao ? normalizeArea(params.localizacao) : "";
   const finalizadosDetalhados: SeloFinalizado[] = finalizadosAll
-    .filter((s) => !targetComp || normalizeText(companyFor(s.localizacao)) === targetComp)
+    .filter(
+      (s) =>
+        (!targetComp || normalizeText(companyFor(s.localizacao)) === targetComp) &&
+        (!targetLoc || normalizeArea(s.localizacao) === targetLoc),
+    )
     .map((s) => ({
       numero_selo: s.numero_selo,
       construtora: companyFor(s.localizacao),
@@ -361,6 +376,12 @@ export async function computeOfflineResumo(
       data_fim: s.data_fim as string,
       duracao_dias: daysBetweenIso(s.data_inicio, s.data_fim as string),
     }));
+
+  const somaDuracaoDias = finalizadosAll.reduce(
+    (sum, s) => sum + daysBetweenIso(s.data_inicio, s.data_fim as string),
+    0,
+  );
+  const tempoMedioExecucao = finalizadosAll.length ? somaDuracaoDias / finalizadosAll.length : null;
 
   return {
     ok: true,
@@ -372,6 +393,7 @@ export async function computeOfflineResumo(
       media_efetivo: visitoriasInRange.length ? somaEfetivo / visitoriasInRange.length : null,
       soma_efetivo: somaEfetivo,
       produtividade: somaEfetivo ? finalizadosAll.length / somaEfetivo : null,
+      tempo_medio_execucao: tempoMedioExecucao,
       total_localizacoes: localizacoesSet.size,
     },
     resumo_construtoras: resumoConstrutoras,

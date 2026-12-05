@@ -45,6 +45,11 @@ export async function importFromGoogleSheetsBackup(params: {
     ok: true;
     areas: AreaItem[];
     poligonaisPorArea: Record<string, string[]>;
+    poligonaisDetalhadas?: Array<{
+      localizacao: string;
+      poligonal: string;
+      qtd_selos_previstos?: number | null;
+    }>;
     pares?: ParRecente[];
     selosEmAndamento: SeloItem[];
     selosTodos?: SeloItem[];
@@ -100,6 +105,20 @@ export async function importFromGoogleSheetsBackup(params: {
   }
 
   // 2. Upsert Poligonais vinculadas ao area_id
+  const previstosLookup = new Map<string, number | null>();
+  for (const item of boot.poligonaisDetalhadas || []) {
+    const aKey = normalizeArea(item.localizacao || "");
+    const pKey = normalizeText(item.poligonal || "");
+    if (!aKey || !pKey) continue;
+    const num =
+      item.qtd_selos_previstos !== null &&
+      item.qtd_selos_previstos !== undefined &&
+      Number.isFinite(Number(item.qtd_selos_previstos))
+        ? Math.max(0, Math.round(Number(item.qtd_selos_previstos)))
+        : null;
+    previstosLookup.set(`${aKey}::${pKey}`, num);
+  }
+
   let poligonaisImported = 0;
   const polyRowsToCache = [];
   for (const [areaKey, polyList] of Object.entries(boot.poligonaisPorArea || {})) {
@@ -110,18 +129,39 @@ export async function importFromGoogleSheetsBackup(params: {
     for (const polyName of polyList) {
       const cleanPoly = String(polyName || "").trim();
       if (!cleanPoly) continue;
-      const { data, error } = await params.supabase
+      const previstos = previstosLookup.get(`${areaKey}::${normalizeText(cleanPoly)}`) ?? null;
+      const upsertRow: Record<string, unknown> = {
+        area_id: areaId,
+        localizacao: matchedArea.nome,
+        poligonal: cleanPoly,
+      };
+      if (previstos !== null) {
+        upsertRow.qtd_selos_previstos = previstos;
+      }
+
+      let { data, error } = await params.supabase
         .from("poligonais")
-        .upsert(
-          {
-            area_id: areaId,
-            localizacao: matchedArea.nome,
-            poligonal: cleanPoly,
-          },
-          { onConflict: "area_id,poligonal_normalizada" },
-        )
-        .select("id, area_id, localizacao, poligonal, version, updated_at")
+        .upsert(upsertRow, { onConflict: "area_id,poligonal_normalizada" })
+        .select("id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at")
         .single();
+
+      if (error && /qtd_selos_previstos/i.test(error.message)) {
+        const retry = await params.supabase
+          .from("poligonais")
+          .upsert(
+            {
+              area_id: areaId,
+              localizacao: matchedArea.nome,
+              poligonal: cleanPoly,
+            },
+            { onConflict: "area_id,poligonal_normalizada" },
+          )
+          .select("id, area_id, localizacao, poligonal, version, updated_at")
+          .single();
+        data = retry.data ? { ...retry.data, qtd_selos_previstos: null } : null;
+        error = retry.error;
+      }
+
       if (error) {
         warnings.push(`Poligonal "${cleanPoly}" (${matchedArea.nome}): ${error.message}`);
       } else if (data) {
@@ -131,6 +171,10 @@ export async function importFromGoogleSheetsBackup(params: {
           area_id: String(data.area_id),
           localizacao: String(data.localizacao),
           poligonal: String(data.poligonal),
+          qtd_selos_previstos:
+            data.qtd_selos_previstos !== null && data.qtd_selos_previstos !== undefined
+              ? Number(data.qtd_selos_previstos)
+              : null,
           version: Number(data.version ?? 1),
           updated_at: String(data.updated_at || ""),
         });
