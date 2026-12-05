@@ -4,6 +4,7 @@ import {
   CheckSquare,
   CloudOff,
   ListChecks,
+  LogOut,
   PieChart,
   RefreshCw,
   Wifi,
@@ -470,6 +471,12 @@ export default function App() {
   const conflicts = outbox.filter((o) => o.status === "conflito");
   const canManageAdmin = !supabaseReady || userProfile?.role === "administrador";
 
+  useEffect(() => {
+    if (!canManageAdmin && activeTab === "sync") {
+      setActiveTab("checklist");
+    }
+  }, [canManageAdmin, activeTab]);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#f4f6f5] text-slate-900">
       {/* Top Bar */}
@@ -520,56 +527,85 @@ export default function App() {
             >
               Serviços Selos
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("sync")}
-              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors flex items-center gap-1.5 ${
-                activeTab === "sync"
-                  ? "border-[#176b4d] text-slate-900 font-semibold"
-                  : "border-transparent hover:text-slate-900"
-              }`}
-            >
-              <span>Fila &amp; Sync</span>
-              {(totalPendingAttention > 0 || conflicts.length > 0) && (
-                <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
-                  ({totalPendingAttention + conflicts.length})
-                </span>
-              )}
-            </button>
+            {canManageAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("sync")}
+                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors flex items-center gap-1.5 ${
+                  activeTab === "sync"
+                    ? "border-[#176b4d] text-slate-900 font-semibold"
+                    : "border-transparent hover:text-slate-900"
+                }`}
+              >
+                <span>Fila &amp; Sync</span>
+                {(totalPendingAttention > 0 || conflicts.length > 0) && (
+                  <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
+                    ({totalPendingAttention + conflicts.length})
+                  </span>
+                )}
+              </button>
+            )}
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setActiveTab("sync")}
-              title={isOnline ? "Conectado à internet" : "Modo offline"}
-              className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
-                isOnline
-                  ? "border-emerald-200 bg-emerald-50/70 text-[#176b4d]"
-                  : "border-amber-200 bg-amber-50 text-amber-800"
-              }`}
-            >
-              {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{isOnline ? "Online" : "Offline"}</span>
-            </button>
+            {canManageAdmin ? (
+              <button
+                type="button"
+                onClick={() => setActiveTab("sync")}
+                title={isOnline ? "Conectado à internet" : "Modo offline"}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
+                  isOnline
+                    ? "border-emerald-200 bg-emerald-50/70 text-[#176b4d]"
+                    : "border-amber-200 bg-amber-50 text-amber-800"
+                }`}
+              >
+                {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{isOnline ? "Online" : "Offline"}</span>
+              </button>
+            ) : (
+              <div
+                title={isOnline ? "Conectado à internet" : "Modo offline"}
+                className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
+                  isOnline
+                    ? "border-emerald-200 bg-emerald-50/70 text-[#176b4d]"
+                    : "border-amber-200 bg-amber-50 text-amber-800"
+                }`}
+              >
+                {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <CloudOff className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{isOnline ? "Online" : "Offline"}</span>
+              </div>
+            )}
 
             <PWAInstallButton />
 
-            <button
-              type="button"
-              onClick={() => void triggerSync(true)}
-              disabled={syncStatus.syncing || !isOnline || !supabaseReady}
-              className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
-              <span>
-                {syncStatus.syncing
-                  ? "Sincronizando..."
-                  : totalPendingAttention > 0
-                    ? `Enviar (${totalPendingAttention})`
-                    : "Sincronizar"}
-              </span>
-            </button>
+            {canManageAdmin ? (
+              <button
+                type="button"
+                onClick={() => void triggerSync(true)}
+                disabled={syncStatus.syncing || !isOnline || !supabaseReady}
+                className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
+                <span>
+                  {syncStatus.syncing
+                    ? "Sincronizando..."
+                    : totalPendingAttention > 0
+                      ? `Enviar (${totalPendingAttention})`
+                      : "Sincronizar"}
+                </span>
+              </button>
+            ) : (
+              userProfile && (
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sair</span>
+                </button>
+              )
+            )}
           </div>
         </div>
       </header>
@@ -598,7 +634,7 @@ export default function App() {
         </div>
       )}
 
-      {syncStatus.errorCount > 0 && conflicts.length === 0 && (
+      {canManageAdmin && syncStatus.errorCount > 0 && conflicts.length === 0 && (
         <div className="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-900">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span>
@@ -629,7 +665,7 @@ export default function App() {
         </div>
       )}
 
-      {syncStatus.sheetsMirrorWarning && (
+      {canManageAdmin && syncStatus.sheetsMirrorWarning && (
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 font-medium">
@@ -707,12 +743,13 @@ export default function App() {
             onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
             onUpdateServicoSelo={handleUpdateServicoSelo}
             onCreateServicoSelo={handleCreateServicoSelo}
+            canManageScript={canManageAdmin}
             syncVersion={syncVersion}
             onSearchFocusChange={setIsLocationSearching}
           />
         )}
 
-        {activeTab === "sync" && (
+        {activeTab === "sync" && canManageAdmin && (
           <SyncQueueView
             outbox={outbox}
             syncStatus={syncStatus}
@@ -755,7 +792,7 @@ export default function App() {
           hideMobileNav ? "translate-y-full opacity-0 pointer-events-none" : "translate-y-0 opacity-100"
         }`}
       >
-        <div className="grid grid-cols-4 h-16 items-center">
+        <div className={`grid ${canManageAdmin ? "grid-cols-4" : "grid-cols-3"} h-16 items-center`}>
           <button
             type="button"
             onClick={() => setActiveTab("checklist")}
@@ -791,23 +828,25 @@ export default function App() {
             <span className="text-[11px] whitespace-nowrap">Serviços</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveTab("sync")}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 relative ${
-              activeTab === "sync" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
-            }`}
-          >
-            <div className="relative">
-              <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
-              {(totalPendingAttention > 0 || conflicts.length > 0) && (
-                <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
-                  {totalPendingAttention + conflicts.length}
-                </span>
-              )}
-            </div>
-            <span className="text-[11px] whitespace-nowrap">Sync</span>
-          </button>
+          {canManageAdmin && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("sync")}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 relative ${
+                activeTab === "sync" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
+              }`}
+            >
+              <div className="relative">
+                <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
+                {(totalPendingAttention > 0 || conflicts.length > 0) && (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
+                    {totalPendingAttention + conflicts.length}
+                  </span>
+                )}
+              </div>
+              <span className="text-[11px] whitespace-nowrap">Sync</span>
+            </button>
+          )}
         </div>
       </nav>
     </div>

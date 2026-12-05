@@ -768,6 +768,10 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     );
   }
 
+  if (route === "/api/servicos-catalogo" && method === "GET") {
+    return readServicosCatalogo_(spreadsheet);
+  }
+
   if (route === "/api/servicos-selos" && method === "POST") {
     return createServicoSeloRow_(spreadsheet, payload, data.selos);
   }
@@ -2313,6 +2317,78 @@ function createServicoSeloRow_(spreadsheet, payload, selosList) {
     ok: true,
     item: buildServicoSeloRow_(rowNumber, updatedValues, updatedDisplay, updatedHeaders, updatedCols, selosList),
   };
+}
+
+function findServicosCatalogoSheet_(spreadsheet) {
+  const names = ["servicos", "catalogo servicos", "catalogo de servicos", "lista servicos"];
+  const sheets = spreadsheet.getSheets();
+  for (const target of names) {
+    for (const sheet of sheets) {
+      if (normalizeArea_(sheet.getName()) === target) return sheet;
+    }
+  }
+  return null;
+}
+
+function readServicosCatalogo_(spreadsheet) {
+  const seen = {};
+  const itens = [];
+  const pushPair = (rawTipo, rawDesc) => {
+    const tipo = String(rawTipo || "").replace(/\\s+/g, " ").trim();
+    const desc = String(rawDesc || "").replace(/\\s+/g, " ").trim();
+    if (!desc || desc === "—" || desc === "-") return;
+    const cleanTipo = tipo && tipo !== "—" && tipo !== "-" ? tipo : "";
+    const key = \`\${normalizeArea_(cleanTipo)}::\${normalizeArea_(desc)}\`;
+    if (seen[key]) return;
+    seen[key] = true;
+    itens.push({ tipo: cleanTipo, descricao: desc });
+  };
+
+  // 1. Lê aba dedicada "serviços" (se existir na planilha)
+  const catSheet = findServicosCatalogoSheet_(spreadsheet);
+  if (catSheet && catSheet.getLastRow() >= 1 && catSheet.getLastColumn() >= 1) {
+    const lastRow = catSheet.getLastRow();
+    const lastCol = Math.max(catSheet.getLastColumn(), 2);
+    const disp = catSheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+    const headers = disp[0].map((h) => normalizeArea_(h));
+    let tipoIdx = headers.findIndex((h) => h.includes("tipo") || h.includes("grupo") || h.includes("etapa") || h.includes("categoria"));
+    let descIdx = headers.findIndex((h) => h.includes("descricao") || h.includes("servico") || h.includes("item"));
+    let startRow = 1;
+    if (tipoIdx < 0 && descIdx < 0) {
+      if (lastCol >= 15) {
+        tipoIdx = 12; // Coluna M
+        descIdx = 14; // Coluna O
+      } else {
+        tipoIdx = 0;
+        descIdx = 1;
+      }
+      const firstA = normalizeArea_(disp[0][tipoIdx] || "");
+      if (!firstA.includes("tipo") && !firstA.includes("grupo")) {
+        startRow = 0;
+      }
+    } else {
+      if (tipoIdx < 0) tipoIdx = 0;
+      if (descIdx < 0) descIdx = tipoIdx === 0 ? 1 : 0;
+    }
+    for (let r = startRow; r < disp.length; r += 1) {
+      pushPair(disp[r][tipoIdx], disp[r][descIdx]);
+    }
+  }
+
+  // 2. Complementa com pares distintos (Coluna M e Coluna O) da aba "serviços selos"
+  const ssSheet = findServicosSelosSheet_(spreadsheet);
+  if (ssSheet && ssSheet.getLastRow() >= 2 && ssSheet.getLastColumn() >= 15) {
+    const ctx = resolveServicosSelosHeaderContext_(ssSheet, Math.max(ssSheet.getLastColumn(), 15));
+    const startRow = ctx.dataStartRow || 2;
+    if (ssSheet.getLastRow() >= startRow) {
+      const disp = ssSheet.getRange(startRow, 13, ssSheet.getLastRow() - startRow + 1, 3).getDisplayValues();
+      for (let r = 0; r < disp.length; r += 1) {
+        pushPair(disp[r][0], disp[r][2]);
+      }
+    }
+  }
+
+  return { ok: true, itens };
 }
 
 function daysBetween_(start, end) {

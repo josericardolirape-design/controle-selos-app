@@ -5,6 +5,7 @@ import type {
   QueuedOperation,
   ResumoResponse,
   SeloItem,
+  ServicoCatalogoItem,
   ServicoSeloBuscaResponse,
   ServicoSeloItem,
 } from "../types/checklist";
@@ -564,4 +565,25 @@ export async function createServicoSeloRow(
     gasUrl,
   );
   return res.item;
+}
+
+export async function fetchServicosCatalogo(
+  gasUrl?: string,
+): Promise<ServicoCatalogoItem[]> {
+  try {
+    const res = await gasGet<{ ok: true; itens?: ServicoCatalogoItem[] }>(
+      "/api/servicos-catalogo",
+      {},
+      gasUrl,
+    );
+    if (!Array.isArray(res.itens)) return [];
+    return res.itens
+      .map((item) => ({
+        tipo: String(item.tipo || "").replace(/\s+/g, " ").trim(),
+        descricao: String(item.descricao || "").replace(/\s+/g, " ").trim(),
+      }))
+      .filter((item) => item.descricao && item.descricao !== "—");
+  } catch {
+    return [];
+  }
 }

@@ -1,10 +1,13 @@
 import React, { useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clock,
   CloudOff,
+  Copy,
   Database,
+  FileDown,
   FileSpreadsheet,
   GitMerge,
   LogOut,
@@ -14,6 +17,7 @@ import {
   UploadCloud,
   Wifi,
 } from "lucide-react";
+import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
 import { DEFAULT_GAS_URL, isValidGasUrl } from "../services/checklistClient";
 import {
@@ -51,6 +55,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 }) => {
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
+  const [copiedScript, setCopiedScript] = useState(false);
+  const [showRawScript, setShowRawScript] = useState(false);
   const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
@@ -61,6 +67,30 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  const handleCopyScript = async () => {
+    try {
+      await navigator.clipboard.writeText(OPTIMIZED_APPS_SCRIPT_CODE);
+      setCopiedScript(true);
+      window.setTimeout(() => setCopiedScript(false), 2500);
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = OPTIMIZED_APPS_SCRIPT_CODE;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        setCopiedScript(ok);
+        if (ok) window.setTimeout(() => setCopiedScript(false), 2500);
+      } catch {
+        setCopiedScript(false);
+      }
+    }
+  };
 
   const handleSaveGasUrlOnly = () => {
     setMigrationError(null);
@@ -358,13 +388,31 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowSheetsConfig((prev) => !prev)}
-              className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
-            >
-              {showSheetsConfig ? "Ocultar configurações" : "Configurar / Importar planilha"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleCopyScript()}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.5"}</span>
+              </button>
+              <a
+                href="/checklist-obras-apps-script-v2.5.gs"
+                download="checklist-obras-apps-script-v2.5.gs"
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 shrink-0"
+              >
+                <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
+                <span>Baixar .gs</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowSheetsConfig((prev) => !prev)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0"
+              >
+                {showSheetsConfig ? "Ocultar configurações" : "Configurar / Importar planilha"}
+              </button>
+            </div>
           </div>
 
           {showSheetsConfig && (
@@ -449,7 +497,30 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     {migrating ? "Importando dados..." : "Importar do Google Sheets"}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowRawScript((prev) => !prev)}
+                  className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
+                >
+                  {showRawScript ? "Ocultar código v2.5" : "Ver e selecionar código v2.5"}
+                </button>
               </div>
+
+              {showRawScript && (
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-[11px] font-semibold text-slate-700">
+                    Clique dentro da caixa para selecionar tudo e copiar (Ctrl+C):
+                  </p>
+                  <textarea
+                    readOnly
+                    value={OPTIMIZED_APPS_SCRIPT_CODE}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onClick={(e) => e.currentTarget.select()}
+                    rows={8}
+                    className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-[11px] font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#176b4d]"
+                  />
+                </div>
+              )}
             </form>
           )}
         </section>

@@ -157,6 +157,11 @@ export interface ServicoSeloBuscaResponse {
   };
 }
 
+export interface ServicoCatalogoItem {
+  tipo: string;
+  descricao: string;
+}
+
 export type QueuedOpType =
   | "criar_cadastro"
   | "editar_cadastro"

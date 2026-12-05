@@ -24,11 +24,12 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import { queryOfflineServicosSelos, db } from "../db/dexieDb";
+import { db, getMetaValue, queryOfflineServicosSelos, setMetaValue } from "../db/dexieDb";
 import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import {
   GasApiError,
   createServicoSeloRow,
+  fetchServicosCatalogo,
   getStoredResponsavelLog,
   isValidGasUrl,
   normalizeArea,
@@ -44,7 +45,14 @@ import {
   groupServicosComAlteracao,
   shareOrDownloadServicosReportPdf,
 } from "../utils/servicosReportPdf";
-import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import type {
+  AreaItem,
+  SeloItem,
+  ServicoCatalogoItem,
+  ServicoSeloItem,
+} from "../types/checklist";
+
+const SERVICOS_CATALOGO_META_KEY = "servicos_catalogo_v1";
 
 interface ServicosSelosViewProps {
   gasUrl: string;
@@ -83,6 +91,7 @@ interface ServicosSelosViewProps {
     supressao: number;
     responsavel: string;
   }) => Promise<ServicoSeloItem>;
+  canManageScript?: boolean;
   syncVersion?: number;
   onSearchFocusChange?: (focused: boolean) => void;
 }
@@ -117,6 +126,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   onUpdateGasUrl,
   onUpdateServicoSelo,
   onCreateServicoSelo,
+  canManageScript = true,
   syncVersion = 0,
   onSearchFocusChange,
 }) => {
@@ -175,7 +185,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [newPoligonal, setNewPoligonal] = useState("");
   const [newNumeroSelo, setNewNumeroSelo] = useState("");
   const [newProprietario, setNewProprietario] = useState("");
-  const [newTipoServico, setNewTipoServico] = useState("SERVIÇO EXTRA");
+  const [newTipoServico, setNewTipoServico] = useState("");
   const [newServico, setNewServico] = useState("");
   const [newQuantidade, setNewQuantidade] = useState("0");
   const [newTotal, setNewTotal] = useState("0");
@@ -183,6 +193,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [newSupressao, setNewSupressao] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingService, setCreatingService] = useState(false);
+
+  // Catálogo dependente Tipo de serviço (Col M) -> Descrição do serviço (Col O)
+  const [localCatalogo, setLocalCatalogo] = useState<ServicoCatalogoItem[]>([]);
+  const [remoteCatalogo, setRemoteCatalogo] = useState<ServicoCatalogoItem[]>([]);
+  const [showTipoDropdown, setShowTipoDropdown] = useState(false);
+  const [showServicoDropdown, setShowServicoDropdown] = useState(false);
+  const tipoBoxRef = useRef<HTMLDivElement>(null);
+  const servicoBoxRef = useRef<HTMLDivElement>(null);
 
   // Relatório Adição / Supressão por selo (offline-first Dexie)
   const [reportItems, setReportItems] = useState<ServicoSeloItem[]>([]);
@@ -208,6 +226,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           Math.abs(Number(item.adicao ?? 0)) > 0 || Math.abs(Number(item.supressao ?? 0)) > 0,
       );
       setReportItems(changed);
+
+      const seenPairs = new Set<string>();
+      const extracted: ServicoCatalogoItem[] = [];
+      for (const row of all) {
+        const rawTipo = String(row.colM?.valorFormatado || "").replace(/\s+/g, " ").trim();
+        const rawDesc = String(row.colO?.valorFormatado || "").replace(/\s+/g, " ").trim();
+        if (!rawDesc || rawDesc === "—" || rawDesc === "-") continue;
+        const cleanTipo = rawTipo && rawTipo !== "—" && rawTipo !== "-" ? rawTipo : "";
+        const pairKey = `${normalizeArea(cleanTipo)}::${normalizeArea(rawDesc)}`;
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+        extracted.push({ tipo: cleanTipo, descricao: rawDesc });
+      }
+      setLocalCatalogo(extracted);
     } finally {
       setReportLoading(false);
     }
@@ -216,6 +248,26 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   useEffect(() => {
     void loadReportItems();
   }, [loadReportItems, syncVersion, viewTab]);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const cached = await getMetaValue<ServicoCatalogoItem[]>(db, SERVICOS_CATALOGO_META_KEY);
+      if (active && Array.isArray(cached) && cached.length > 0) {
+        setRemoteCatalogo(cached);
+      }
+      if (isOnline && isValidGasUrl(gasUrl)) {
+        const fetched = await fetchServicosCatalogo(gasUrl);
+        if (active && fetched.length > 0) {
+          setRemoteCatalogo(fetched);
+          await setMetaValue(db, SERVICOS_CATALOGO_META_KEY, fetched);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [gasUrl, isOnline]);
 
   useEffect(() => {
     setStoredResponsavelLog(responsavel);
@@ -235,15 +287,22 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   }, [showLocSuggestions, onSearchFocusChange]);
 
   useEffect(() => {
-    if (!showLocSuggestions) return;
+    if (!showLocSuggestions && !showTipoDropdown && !showServicoDropdown) return;
     const handlePointerDown = (event: PointerEvent) => {
-      if (locBoxRef.current && !locBoxRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (showLocSuggestions && locBoxRef.current && !locBoxRef.current.contains(target)) {
         setShowLocSuggestions(false);
+      }
+      if (showTipoDropdown && tipoBoxRef.current && !tipoBoxRef.current.contains(target)) {
+        setShowTipoDropdown(false);
+      }
+      if (showServicoDropdown && servicoBoxRef.current && !servicoBoxRef.current.contains(target)) {
+        setShowServicoDropdown(false);
       }
     };
     document.addEventListener("pointerdown", handlePointerDown);
     return () => document.removeEventListener("pointerdown", handlePointerDown);
-  }, [showLocSuggestions]);
+  }, [showLocSuggestions, showTipoDropdown, showServicoDropdown]);
 
   // Progressive location autocomplete from cached areas + seals
   const areaSuggestions = useMemo(() => {
@@ -580,13 +639,116 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
   };
 
+  // Catálogo consolidado (aba serviços + serviços selos em cache local)
+  const catalogoLookup = useMemo(() => {
+    const byTipo = new Map<
+      string,
+      { tipo: string; descMap: Map<string, ServicoCatalogoItem> }
+    >();
+    const allDescMap = new Map<string, ServicoCatalogoItem>();
+
+    const addItem = (item: ServicoCatalogoItem) => {
+      const desc = String(item.descricao || "").replace(/\s+/g, " ").trim();
+      if (!desc || desc === "—" || desc === "-") return;
+      const tipo = String(item.tipo || "").replace(/\s+/g, " ").trim();
+      const tipoClean = tipo && tipo !== "—" && tipo !== "-" ? tipo : "";
+      const tipoNorm = normalizeArea(tipoClean);
+      const descNorm = normalizeArea(desc);
+
+      if (!allDescMap.has(`${tipoNorm}::${descNorm}`)) {
+        allDescMap.set(`${tipoNorm}::${descNorm}`, { tipo: tipoClean, descricao: desc });
+      }
+      if (tipoNorm) {
+        let bucket = byTipo.get(tipoNorm);
+        if (!bucket) {
+          bucket = { tipo: tipoClean, descMap: new Map() };
+          byTipo.set(tipoNorm, bucket);
+        }
+        if (!bucket.descMap.has(descNorm)) {
+          bucket.descMap.set(descNorm, { tipo: bucket.tipo, descricao: desc });
+        }
+      }
+    };
+
+    for (const item of remoteCatalogo) addItem(item);
+    for (const item of localCatalogo) addItem(item);
+
+    const tipos = Array.from(byTipo.entries())
+      .map(([tipoNorm, entry]) => ({
+        tipo: entry.tipo,
+        tipoNorm,
+        count: entry.descMap.size,
+        descricoes: Array.from(entry.descMap.values()).sort((a, b) =>
+          a.descricao.localeCompare(b.descricao, "pt-BR", { sensitivity: "base" }),
+        ),
+      }))
+      .sort((a, b) => a.tipo.localeCompare(b.tipo, "pt-BR", { sensitivity: "base" }));
+
+    const todasDescricoes = Array.from(allDescMap.values()).sort((a, b) =>
+      a.descricao.localeCompare(b.descricao, "pt-BR", { sensitivity: "base" }),
+    );
+
+    return { byTipo, tipos, todasDescricoes };
+  }, [localCatalogo, remoteCatalogo]);
+
+  const tipoQueryNorm = normalizeArea(newTipoServico);
+  const selectedTipoBucket = useMemo(
+    () => catalogoLookup.tipos.find((t) => t.tipoNorm === tipoQueryNorm) || null,
+    [catalogoLookup.tipos, tipoQueryNorm],
+  );
+
+  const filteredTipoSuggestions = useMemo(() => {
+    const q = tipoQueryNorm;
+    if (!q || (selectedTipoBucket && selectedTipoBucket.tipoNorm === q)) {
+      return catalogoLookup.tipos.slice(0, 60);
+    }
+    return catalogoLookup.tipos
+      .map((t) => {
+        const score = t.tipoNorm.startsWith(q) ? 0 : t.tipoNorm.includes(q) ? 1 : 99;
+        return { t, score };
+      })
+      .filter((x) => x.score < 99)
+      .sort((a, b) => a.score - b.score || a.t.tipo.localeCompare(b.t.tipo, "pt-BR"))
+      .slice(0, 40)
+      .map((x) => x.t);
+  }, [catalogoLookup.tipos, tipoQueryNorm, selectedTipoBucket]);
+
+  const filteredServicoSuggestions = useMemo(() => {
+    const basePool: ServicoCatalogoItem[] = selectedTipoBucket
+      ? selectedTipoBucket.descricoes
+      : tipoQueryNorm
+        ? catalogoLookup.tipos
+            .filter((t) => t.tipoNorm.includes(tipoQueryNorm))
+            .flatMap((t) => t.descricoes)
+        : catalogoLookup.todasDescricoes;
+
+    const q = normalizeArea(newServico);
+    if (!q) return basePool.slice(0, 60);
+    return basePool
+      .map((item) => {
+        const dNorm = normalizeArea(item.descricao);
+        const score = dNorm === q ? 0 : dNorm.startsWith(q) ? 1 : dNorm.includes(q) ? 2 : 99;
+        return { item, score };
+      })
+      .filter((x) => x.score < 99)
+      .sort(
+        (a, b) =>
+          a.score - b.score ||
+          a.item.descricao.localeCompare(b.item.descricao, "pt-BR", { sensitivity: "base" }),
+      )
+      .slice(0, 60)
+      .map((x) => x.item);
+  }, [catalogoLookup.tipos, catalogoLookup.todasDescricoes, selectedTipoBucket, tipoQueryNorm, newServico]);
+
   const openCreateModal = () => {
     setNewLocalizacao(localizacaoQuery.trim());
     setNewPoligonal(poligonal.trim());
     setNewNumeroSelo(selo.trim());
     setNewProprietario(proprietariosResumo[0] || "");
-    setNewTipoServico("SERVIÇO EXTRA");
+    setNewTipoServico("");
     setNewServico("");
+    setShowTipoDropdown(false);
+    setShowServicoDropdown(false);
     setNewQuantidade("0");
     setNewTotal("0");
     setNewAdicao("");
@@ -597,6 +759,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
   const closeCreateModal = () => {
     if (creatingService) return;
+    setShowTipoDropdown(false);
+    setShowServicoDropdown(false);
     setShowCreateModal(false);
     setCreateError(null);
   };
@@ -905,8 +1069,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.5) */}
-      {(needsScriptUpdate || showScriptHelper) && (
+      {/* Banner de atualização do Apps Script (v2.5) — visível apenas para Administrador */}
+      {canManageScript && (needsScriptUpdate || showScriptHelper) && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
@@ -1024,17 +1188,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         <>
           {/* Modo de pesquisa cruzando aba Selos com aba serviços selos */}
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
-                  <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0" />
-                  <span>Pesquisa — Serviços Selos</span>
-                </h1>
-                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                  Consulte itens da planilha ou inclua um serviço novo direto pelo celular/computador
-                  para gravar no Supabase e atualizar automaticamente o Google Sheets.
-                </p>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+                <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0" />
+                <span>Pesquisa — Serviços Selos</span>
+              </h1>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
@@ -1044,7 +1202,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   <Plus className="w-4 h-4" />
                   <span>Incluir novo serviço</span>
                 </button>
-                {!showScriptHelper && !needsScriptUpdate && (
+                {canManageScript && !showScriptHelper && !needsScriptUpdate && (
                   <button
                     type="button"
                     onClick={() => setShowScriptHelper(true)}
@@ -2023,38 +2181,164 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor="create-tipo"
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
-                    Tipo de serviço (Coluna M)
-                  </label>
-                  <input
-                    id="create-tipo"
-                    type="text"
-                    value={newTipoServico}
-                    onChange={(e) => setNewTipoServico(e.target.value)}
-                    placeholder="Ex.: SERVIÇO EXTRA"
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
-                  />
+              <div className="space-y-3">
+                <div ref={tipoBoxRef} className="relative">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="create-tipo"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Tipo de serviço (Coluna M)
+                    </label>
+                    {catalogoLookup.tipos.length > 0 && (
+                      <span className="text-[11px] text-slate-500">
+                        {catalogoLookup.tipos.length} tipos da planilha
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="create-tipo"
+                      type="text"
+                      autoComplete="off"
+                      value={newTipoServico}
+                      onFocus={() => setShowTipoDropdown(true)}
+                      onChange={(e) => {
+                        setNewTipoServico(e.target.value);
+                        setShowTipoDropdown(true);
+                      }}
+                      placeholder="Selecione ou digite (ex.: FACHADA, COBERTURA...)"
+                      className="w-full min-h-[46px] pl-3.5 pr-10 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                    />
+                    {newTipoServico && (
+                      <button
+                        type="button"
+                        aria-label="Limpar tipo de serviço"
+                        onClick={() => {
+                          setNewTipoServico("");
+                          setShowTipoDropdown(true);
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {showTipoDropdown && filteredTipoSuggestions.length > 0 && (
+                    <div className="absolute z-30 left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-lg max-h-52 overflow-y-auto divide-y divide-slate-100">
+                      {filteredTipoSuggestions.map((entry) => (
+                        <button
+                          key={entry.tipoNorm}
+                          type="button"
+                          onClick={() => {
+                            setNewTipoServico(entry.tipo);
+                            setShowTipoDropdown(false);
+                            const currentDescNorm = normalizeArea(newServico);
+                            const stillMatches =
+                              currentDescNorm &&
+                              entry.descricoes.some(
+                                (d) => normalizeArea(d.descricao) === currentDescNorm,
+                              );
+                            if (!stillMatches) {
+                              setNewServico("");
+                            }
+                            setShowServicoDropdown(true);
+                          }}
+                          className="w-full text-left px-3.5 py-2.5 min-h-[42px] hover:bg-emerald-50/60 active:bg-emerald-100 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-sm font-medium text-slate-900 truncate">
+                            {entry.tipo}
+                          </span>
+                          <span className="text-[11px] text-slate-500 shrink-0 font-mono-tabular">
+                            {entry.count} {entry.count === 1 ? "serviço" : "serviços"}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <label
-                    htmlFor="create-servico"
-                    className="block text-xs font-semibold text-slate-700 mb-1"
-                  >
-                    Descrição do serviço (Coluna O) *
-                  </label>
-                  <input
-                    id="create-servico"
-                    type="text"
-                    value={newServico}
-                    onChange={(e) => setNewServico(e.target.value)}
-                    placeholder="Ex.: REBOCO INTERNO"
-                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
-                  />
+
+                <div ref={servicoBoxRef} className="relative">
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="create-servico"
+                      className="block text-xs font-semibold text-slate-700"
+                    >
+                      Descrição do serviço (Coluna O) *
+                    </label>
+                    {selectedTipoBucket ? (
+                      <span className="text-[11px] font-medium text-[#176b4d]">
+                        {selectedTipoBucket.descricoes.length} de {selectedTipoBucket.tipo}
+                      </span>
+                    ) : (
+                      catalogoLookup.todasDescricoes.length > 0 && (
+                        <span className="text-[11px] text-slate-500">
+                          {catalogoLookup.todasDescricoes.length} serviços na planilha
+                        </span>
+                      )
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      id="create-servico"
+                      type="text"
+                      autoComplete="off"
+                      value={newServico}
+                      onFocus={() => setShowServicoDropdown(true)}
+                      onChange={(e) => {
+                        setNewServico(e.target.value);
+                        setShowServicoDropdown(true);
+                      }}
+                      placeholder={
+                        selectedTipoBucket
+                          ? `Escolha um serviço de ${selectedTipoBucket.tipo}...`
+                          : "Selecione ou digite a descrição do serviço..."
+                      }
+                      className="w-full min-h-[46px] pl-3.5 pr-10 py-2 rounded-xl border border-slate-300 bg-white focus:border-[#176b4d] focus:outline-none text-sm text-slate-900"
+                    />
+                    {newServico && (
+                      <button
+                        type="button"
+                        aria-label="Limpar descrição do serviço"
+                        onClick={() => {
+                          setNewServico("");
+                          setShowServicoDropdown(true);
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  {showServicoDropdown && filteredServicoSuggestions.length > 0 && (
+                    <div className="absolute z-30 left-0 right-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
+                      {filteredServicoSuggestions.map((item, idx) => (
+                        <button
+                          key={`${item.tipo}-${item.descricao}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setNewServico(item.descricao);
+                            if (!newTipoServico.trim() && item.tipo) {
+                              setNewTipoServico(item.tipo);
+                            }
+                            setShowServicoDropdown(false);
+                          }}
+                          className="w-full text-left px-3.5 py-2.5 min-h-[42px] hover:bg-emerald-50/60 active:bg-emerald-100 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-sm font-medium text-slate-900">
+                            {item.descricao}
+                          </span>
+                          {!selectedTipoBucket && item.tipo && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
+                              {item.tipo}
+                            </span>
+                          )}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
 
