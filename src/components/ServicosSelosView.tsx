@@ -729,15 +729,28 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             for (const gi of gasRes.itens) {
               if (gi.rowNumber > 0) byRow.set(gi.rowNumber, gi);
             }
+            const enrichedToPersist: ServicoSeloItem[] = [];
             finalItens = finalItens.map((li) => {
               const matched = li.rowNumber > 0 ? byRow.get(li.rowNumber) : undefined;
               if (!matched || !hasColWData(matched)) return li;
-              return {
+              const updated = {
                 ...li,
                 colW: matched.colW,
                 valorFinal: matched.valorFinal,
               };
+              if (li.id) enrichedToPersist.push(updated);
+              return updated;
             });
+            if (enrichedToPersist.length > 0) {
+              void Promise.all(
+                enrichedToPersist.map((row) =>
+                  db.servicos_selos.update(row.id!, {
+                    colW: row.colW,
+                    valorFinal: row.valorFinal,
+                  }),
+                ),
+              );
+            }
           } catch {
             // mantém os dados offline já carregados
           }

@@ -825,6 +825,8 @@ export default function App() {
             poligonaisDetalhadas={cache.poligonaisDetalhadas}
             selosEmAndamento={cache.selosEmAndamento}
             selosTodos={cache.selosTodos}
+            gasUrl={gasUrl}
+            isOnline={isOnline}
             isConnected={isOnline && supabaseReady}
             syncVersion={syncVersion}
             onOpenSetup={() => void triggerSync(true)}

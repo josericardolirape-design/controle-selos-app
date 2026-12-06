@@ -676,13 +676,43 @@ export class OfflineFirstSyncEngine {
         if (vistRows.length > 0) await this.targetDb.visitorias.bulkPut(vistRows);
         if (pendingVisitorias.length > 0) await this.targetDb.visitorias.bulkPut(pendingVisitorias);
 
-        // Serviços Selos
+        // Serviços Selos (preserva colW/valorFinal em cache local se o servidor ainda não tiver as colunas col_w_*)
+        const existingLocalServicos = await this.targetDb.servicos_selos.toArray();
+        const existingColWById = new Map<string, { colW?: ServicoSeloItem["colW"]; valorFinal?: number | null }>();
+        const existingColWByRow = new Map<number, { colW?: ServicoSeloItem["colW"]; valorFinal?: number | null }>();
+        for (const locItem of existingLocalServicos) {
+          const hasW =
+            (typeof locItem.valorFinal === "number" && Number.isFinite(locItem.valorFinal)) ||
+            Boolean(locItem.colW?.valorFormatado && locItem.colW.valorFormatado !== "—");
+          if (!hasW) continue;
+          if (locItem.id) {
+            existingColWById.set(locItem.id, { colW: locItem.colW, valorFinal: locItem.valorFinal });
+          }
+          if (locItem.rowNumber > 0) {
+            existingColWByRow.set(locItem.rowNumber, { colW: locItem.colW, valorFinal: locItem.valorFinal });
+          }
+        }
+
         const pendingServicos = await this.targetDb.servicos_selos
           .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
           .toArray();
         const servRows: ServicoSeloRecord[] = payload.servicos_selos
           .filter((s) => !protectedEntityIds.has(s.id || ""))
-          .map((s) => toServicoSeloRecord({ ...s, _pending: false, _conflict: false }));
+          .map((s) => {
+            const remoteHasW =
+              (typeof s.valorFinal === "number" && Number.isFinite(s.valorFinal)) ||
+              Boolean(s.colW?.valorFormatado && s.colW.valorFormatado !== "—");
+            const fallbackW = !remoteHasW
+              ? (s.id ? existingColWById.get(s.id) : undefined) ||
+                (s.rowNumber > 0 ? existingColWByRow.get(s.rowNumber) : undefined)
+              : undefined;
+            return toServicoSeloRecord({
+              ...s,
+              ...(fallbackW ? { colW: fallbackW.colW, valorFinal: fallbackW.valorFinal } : {}),
+              _pending: false,
+              _conflict: false,
+            });
+          });
         await this.targetDb.servicos_selos.clear();
         if (servRows.length > 0) await this.targetDb.servicos_selos.bulkPut(servRows);
         if (pendingServicos.length > 0) await this.targetDb.servicos_selos.bulkPut(pendingServicos);

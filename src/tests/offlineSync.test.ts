@@ -983,12 +983,15 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     // 1. Auditoria do teto (R$ 16.200,00)
     const orc = computeSelosOrcamentoResumo({ servicos, selos, areas });
     expect(orc.totalAuditados).toBe(2);
+    expect(orc.todosAuditados).toHaveLength(2);
     expect(orc.totalConformes).toBe(1);
     expect(orc.totalAcimaTeto).toBe(1);
     expect(orc.totalExcedente).toBe(2300);
     expect(orc.selosAcimaTeto[0].numeroSelo).toBe("A3");
     expect(orc.selosAcimaTeto[0].valorFinalTotal).toBe(18500);
     expect(orc.selosAcimaTeto[0].construtora).toBe("Elite");
+    expect(orc.todosAuditados[1].numeroSelo).toBe("A4");
+    expect(orc.todosAuditados[1].isAcima).toBe(false);
 
     // 2. Previsões de área e contrato por empresa (referência 2026-12-01: 30 dias desde 2026-11-01, 2 entregues => 15 d/selo; faltam 8 => 120 dias)
     const prev = computePrevisoesContrato({
@@ -1024,6 +1027,50 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(prazos.itens[0].diferencaDias).toBe(10);
     expect(prazos.itens[1].numeroSelo).toBe("A4");
     expect(prazos.itens[1].statusPrazo).toBe("dentro_do_prazo");
+  });
+
+  it("9. Pull remoto preserva Coluna W em cache local quando servidor ainda não possui col_w_*", async () => {
+    const { db, server, engine } = makeTestHarness();
+
+    server.servicos_selos.push({
+      id: "ss-remoto-1",
+      rowNumber: 3116,
+      colunaG: "1 - Mustardinha",
+      poligonalTratada: "1",
+      localizacaoTratada: "Mustardinha",
+      proprietario: "Maria",
+      proprietarioColuna: "H",
+      colunaI: "E",
+      colunaJ: "1",
+      seloConcatenado: "E1",
+      chaveConcatenada: "Mustardinha|1|E1",
+      colM: { coluna: "M", titulo: "Tipo", valor: "HIDRÁULICAS", valorFormatado: "HIDRÁULICAS" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "DEMOLIÇÃO", valorFormatado: "DEMOLIÇÃO" },
+      colP: { coluna: "P", titulo: "Unidade", valor: "M²", valorFormatado: "M²" },
+      colQ: { coluna: "Q", titulo: "Qtd", valor: 14.35, valorFormatado: "14,35" },
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+      version: 1,
+    });
+
+    // Enriquece localmente com Coluna W (vinda da Google Sheet)
+    await db.servicos_selos.put(
+      toServicoSeloRecord({
+        ...server.servicos_selos[0],
+        colW: { coluna: "W", titulo: "Valor final", valor: 194.73, valorFormatado: "R$ 194,73" },
+        valorFinal: 194.73,
+      }),
+    );
+
+    // Mesmo quando o pull do servidor vem sem colW/valorFinal, o cache local preserva a Coluna W
+    await engine.syncNow();
+    const saved = await db.servicos_selos.get("ss-remoto-1");
+    expect(saved?.valorFinal).toBe(194.73);
+    expect(saved?.colW?.valorFormatado).toBe("R$ 194,73");
   });
 });
 

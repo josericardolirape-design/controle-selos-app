@@ -431,3 +431,168 @@ export async function importFromGoogleSheetsBackup(params: {
     warnings,
   };
 }
+
+export interface SyncColunaWSummary {
+  sealsQueried: number;
+  rowsUpdated: number;
+  rowsInserted: number;
+  needsScriptUpdate: boolean;
+  scriptVersion: string | null;
+}
+
+export async function syncColunaWFromGoogleSheets(params: {
+  gasUrl?: string;
+  supabase?: SupabaseClient | null;
+  onProgress?: (detail: string) => void;
+}): Promise<SyncColunaWSummary> {
+  const effectiveUrl = (params.gasUrl || DEFAULT_GAS_URL).trim();
+  const [allSelos, allServicos] = await Promise.all([
+    db.selos.filter((s) => !s.deleted_at).toArray(),
+    db.servicos_selos.toArray(),
+  ]);
+
+  const targetMap = new Map<string, { localizacao: string; poligonal: string; selo: string }>();
+  for (const s of allSelos) {
+    const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
+    if (!targetMap.has(key)) {
+      targetMap.set(key, {
+        localizacao: s.localizacao,
+        poligonal: s.poligonal,
+        selo: s.numero_selo,
+      });
+    }
+  }
+  for (const row of allServicos) {
+    const seloNum = row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`;
+    if (!seloNum.trim()) continue;
+    const key = `${row.localizacao_normalizada}::${row.poligonal_normalizada}::${row.selo_normalizado}`;
+    if (!targetMap.has(key)) {
+      targetMap.set(key, {
+        localizacao: row.localizacaoTratada || row.colunaG || "",
+        poligonal: row.poligonalTratada || "",
+        selo: seloNum.trim(),
+      });
+    }
+  }
+
+  const byRowNumber = new Map<number, (typeof allServicos)[number]>();
+  for (const row of allServicos) {
+    if (row.rowNumber > 0) {
+      byRowNumber.set(row.rowNumber, row);
+    }
+  }
+
+  const targets = Array.from(targetMap.values());
+  let sealsQueried = 0;
+  let rowsUpdated = 0;
+  let rowsInserted = 0;
+  let needsScriptUpdate = false;
+  let scriptVersion: string | null = null;
+  const recordsToPut = new Map<string, ReturnType<typeof toServicoSeloRecord>>();
+
+  const batchSize = 4;
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    params.onProgress?.(
+      `Consultando Coluna W na planilha (${Math.min(i + batch.length, targets.length)} de ${targets.length} selos)...`,
+    );
+
+    const results = await Promise.all(
+      batch.map(async (target) => {
+        try {
+          return await searchServicosSelos(
+            {
+              localizacao: target.localizacao,
+              poligonal: target.poligonal,
+              selo: target.selo,
+              apenasCruzados: false,
+            },
+            effectiveUrl,
+          );
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    for (const res of results) {
+      if (!res) continue;
+      sealsQueried += 1;
+      if (res.versaoScript && !scriptVersion) {
+        scriptVersion = res.versaoScript;
+      }
+      if ((res.servicosSelosParserVersion ?? 0) < 5) {
+        needsScriptUpdate = true;
+      }
+
+      for (const gi of res.itens || []) {
+        const parsedValorFinal =
+          typeof gi.valorFinal === "number" && Number.isFinite(gi.valorFinal)
+            ? Math.round(gi.valorFinal * 100) / 100
+            : parseMoneyValue(gi.colW?.valor ?? gi.colW?.valorFormatado);
+        const hasColW =
+          parsedValorFinal !== null ||
+          Boolean(gi.colW?.valorFormatado && gi.colW.valorFormatado !== "—");
+
+        if (!hasColW) continue;
+
+        const existing = gi.rowNumber > 0 ? byRowNumber.get(gi.rowNumber) : undefined;
+        if (existing) {
+          const updated = toServicoSeloRecord({
+            ...existing,
+            colW: gi.colW || {
+              coluna: "W",
+              titulo: "Valor final",
+              valor: parsedValorFinal ?? "",
+              valorFormatado: parsedValorFinal !== null ? String(parsedValorFinal) : "",
+            },
+            valorFinal: parsedValorFinal,
+          });
+          recordsToPut.set(updated.id, updated);
+          rowsUpdated += 1;
+        } else if (gi.rowNumber > 0) {
+          const inserted = toServicoSeloRecord({
+            ...gi,
+            id: gi.id || `ss_row_${gi.rowNumber}`,
+            valorFinal: parsedValorFinal,
+          });
+          recordsToPut.set(inserted.id, inserted);
+          rowsInserted += 1;
+        }
+      }
+    }
+  }
+
+  const putList = Array.from(recordsToPut.values());
+  if (putList.length > 0) {
+    await db.servicos_selos.bulkPut(putList);
+
+    // Espelha também no Supabase caso as colunas col_w_* já existam no banco
+    if (params.supabase) {
+      let supabaseSupportsColW = true;
+      for (const rec of putList) {
+        if (!supabaseSupportsColW || rec.rowNumber <= 0) break;
+        const { error } = await params.supabase
+          .from("servicos_selos")
+          .update({
+            col_w_titulo: rec.colW?.titulo || "Valor final",
+            col_w_valor: rec.colW?.valorFormatado || "",
+            valor_final: rec.valorFinal ?? null,
+          })
+          .eq("legacy_row_number", rec.rowNumber);
+        if (error && /col_w_|valor_final/i.test(error.message)) {
+          supabaseSupportsColW = false;
+        }
+      }
+    }
+  }
+
+  return {
+    sealsQueried,
+    rowsUpdated,
+    rowsInserted,
+    needsScriptUpdate,
+    scriptVersion,
+  };
+}
+

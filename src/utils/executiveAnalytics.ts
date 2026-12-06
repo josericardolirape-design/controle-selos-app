@@ -62,6 +62,7 @@ export interface SelosOrcamentoResumo {
   totalExcedente: number;
   maiorValor: number | null;
   selosAcimaTeto: SeloOrcamentoAuditado[];
+  todosAuditados: SeloOrcamentoAuditado[];
 }
 
 export function computeSelosOrcamentoResumo(params: {
@@ -155,6 +156,7 @@ export function computeSelosOrcamentoResumo(params: {
   let totalExcedente = 0;
   let maiorValor: number | null = null;
   const selosAcimaTeto: SeloOrcamentoAuditado[] = [];
+  const todosAuditados: SeloOrcamentoAuditado[] = [];
 
   for (const g of groups.values()) {
     if (!g.hasValorFinal) {
@@ -171,35 +173,40 @@ export function computeSelosOrcamentoResumo(params: {
       Math.round((g.valorFinalTotal / SELO_TETO_ORCAMENTO) * 1000) / 10;
     const isAcima = g.valorFinalTotal > SELO_TETO_ORCAMENTO;
 
+    const auditItem: SeloOrcamentoAuditado = {
+      key: g.key,
+      numeroSelo: g.numeroSelo,
+      localizacao: g.localizacao,
+      poligonal: g.poligonal,
+      construtora: g.construtora,
+      proprietario: g.proprietario,
+      status: g.status,
+      valorFinalTotal: g.valorFinalTotal,
+      teto: SELO_TETO_ORCAMENTO,
+      excedente,
+      percentualTeto,
+      isAcima,
+      qtdItens: g.qtdItens,
+    };
+
+    todosAuditados.push(auditItem);
+
     if (isAcima) {
       totalAcimaTeto += 1;
       totalExcedente = Math.round((totalExcedente + excedente) * 100) / 100;
-      selosAcimaTeto.push({
-        key: g.key,
-        numeroSelo: g.numeroSelo,
-        localizacao: g.localizacao,
-        poligonal: g.poligonal,
-        construtora: g.construtora,
-        proprietario: g.proprietario,
-        status: g.status,
-        valorFinalTotal: g.valorFinalTotal,
-        teto: SELO_TETO_ORCAMENTO,
-        excedente,
-        percentualTeto,
-        isAcima: true,
-        qtdItens: g.qtdItens,
-      });
+      selosAcimaTeto.push(auditItem);
     } else {
       totalConformes += 1;
     }
   }
 
-  selosAcimaTeto.sort(
-    (a, b) =>
-      b.excedente - a.excedente ||
-      b.valorFinalTotal - a.valorFinalTotal ||
-      a.localizacao.localeCompare(b.localizacao, "pt-BR", { sensitivity: "base" }),
-  );
+  const sortByVal = (a: SeloOrcamentoAuditado, b: SeloOrcamentoAuditado) =>
+    b.excedente - a.excedente ||
+    b.valorFinalTotal - a.valorFinalTotal ||
+    a.localizacao.localeCompare(b.localizacao, "pt-BR", { sensitivity: "base" });
+
+  selosAcimaTeto.sort(sortByVal);
+  todosAuditados.sort(sortByVal);
 
   return {
     totalAuditados,
@@ -209,6 +216,7 @@ export function computeSelosOrcamentoResumo(params: {
     totalExcedente,
     maiorValor,
     selosAcimaTeto,
+    todosAuditados,
   };
 }
 
