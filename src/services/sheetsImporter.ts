@@ -6,6 +6,7 @@ import {
   normalizeArea,
   normalizeSeal,
   normalizeText,
+  parseMoneyValue,
   searchServicosSelos,
 } from "./checklistClient";
 import type { AreaItem, ParRecente, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
@@ -331,41 +332,63 @@ export async function importFromGoogleSheetsBackup(params: {
               normalizeSeal(item.seloConcatenado || `${item.colunaI}${item.colunaJ}`),
         );
 
-        const { data, error } = await params.supabase
+        const parsedValorFinal =
+          typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
+            ? item.valorFinal
+            : parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
+
+        const baseServicoPayload = {
+          legacy_row_number: item.rowNumber,
+          selo_id: matchedSelo?.id ?? null,
+          chave_concatenada: item.chaveConcatenada || "",
+          coluna_g: item.colunaG || "",
+          poligonal_tratada: item.poligonalTratada || "",
+          localizacao_tratada: item.localizacaoTratada || "",
+          proprietario: item.proprietario || "",
+          proprietario_coluna: item.proprietarioColuna || "",
+          coluna_i: item.colunaI || "",
+          coluna_j: item.colunaJ || "",
+          selo_concatenado:
+            item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
+          col_m_titulo: item.colM.titulo || "Tipo de serviço",
+          col_m_valor: item.colM.valorFormatado || "",
+          col_o_titulo: item.colO.titulo || "Serviço",
+          col_o_valor: item.colO.valorFormatado || "",
+          col_p_titulo: item.colP.titulo || "Qtd",
+          col_p_valor: item.colP.valorFormatado || "",
+          col_q_titulo: item.colQ.titulo || "Total",
+          col_q_valor: item.colQ.valorFormatado || "",
+          adicao: item.adicao ?? 0,
+          adicao_titulo: item.adicaoTitulo || "Adição",
+          supressao: item.supressao ?? 0,
+          supressao_titulo: item.supressaoTitulo || "Supressão",
+          data_registro: item.dataRegistro || "",
+          log_registro: item.logRegistro || "",
+        };
+
+        let { data, error } = await params.supabase
           .from("servicos_selos")
           .upsert(
             {
-              legacy_row_number: item.rowNumber,
-              selo_id: matchedSelo?.id ?? null,
-              chave_concatenada: item.chaveConcatenada || "",
-              coluna_g: item.colunaG || "",
-              poligonal_tratada: item.poligonalTratada || "",
-              localizacao_tratada: item.localizacaoTratada || "",
-              proprietario: item.proprietario || "",
-              proprietario_coluna: item.proprietarioColuna || "",
-              coluna_i: item.colunaI || "",
-              coluna_j: item.colunaJ || "",
-              selo_concatenado:
-                item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
-              col_m_titulo: item.colM.titulo || "Tipo de serviço",
-              col_m_valor: item.colM.valorFormatado || "",
-              col_o_titulo: item.colO.titulo || "Serviço",
-              col_o_valor: item.colO.valorFormatado || "",
-              col_p_titulo: item.colP.titulo || "Qtd",
-              col_p_valor: item.colP.valorFormatado || "",
-              col_q_titulo: item.colQ.titulo || "Total",
-              col_q_valor: item.colQ.valorFormatado || "",
-              adicao: item.adicao ?? 0,
-              adicao_titulo: item.adicaoTitulo || "Adição",
-              supressao: item.supressao ?? 0,
-              supressao_titulo: item.supressaoTitulo || "Supressão",
-              data_registro: item.dataRegistro || "",
-              log_registro: item.logRegistro || "",
+              ...baseServicoPayload,
+              col_w_titulo: item.colW?.titulo || "Valor final",
+              col_w_valor: item.colW?.valorFormatado || "",
+              valor_final: parsedValorFinal,
             },
             { onConflict: "legacy_row_number" },
           )
           .select("*")
           .single();
+
+        if (error && /col_w_|valor_final/i.test(error.message)) {
+          const retry = await params.supabase
+            .from("servicos_selos")
+            .upsert(baseServicoPayload, { onConflict: "legacy_row_number" })
+            .select("*")
+            .single();
+          data = retry.data;
+          error = retry.error;
+        }
 
         if (!error && data) {
           servicosSelosImported += 1;

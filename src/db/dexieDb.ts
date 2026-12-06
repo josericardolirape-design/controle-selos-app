@@ -253,7 +253,7 @@ export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<Loc
     selosEmAndamento,
     selosTodos: selos,
     supportsServicosSelos: true,
-    servicosSelosParserVersion: 4,
+    servicosSelosParserVersion: 5,
     lastSyncedAt: lastSyncedAt ?? null,
     supportsBatch: true,
   };

@@ -39,6 +39,45 @@ export function normalizeSeal(value: string): string {
     .replace(/\d+/g, (digits) => digits.replace(/^0+(?=\d)/, ""));
 }
 
+export function parseMoneyValue(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? Math.round(raw * 100) / 100 : null;
+  }
+  const str = String(raw).replace(/R\$/gi, "").replace(/\s+/g, "").trim();
+  if (!str || str === "—" || str === "-") return null;
+
+  let cleaned = str;
+  const hasComma = cleaned.includes(",");
+  const hasDot = cleaned.includes(".");
+  if (hasComma && hasDot) {
+    if (cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")) {
+      cleaned = cleaned.replace(/\./g, "").replace(",", ".");
+    } else {
+      cleaned = cleaned.replace(/,/g, "");
+    }
+  } else if (hasComma) {
+    cleaned = cleaned.replace(",", ".");
+  } else if (hasDot) {
+    const parts = cleaned.split(".");
+    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) {
+      cleaned = cleaned.replace(/\./g, "");
+    }
+  }
+
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? Math.round(parsed * 100) / 100 : null;
+}
+
+export function formatCurrencyBRL(value: number): string {
+  return new Intl.NumberFormat("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(Number.isFinite(value) ? value : 0);
+}
+
 export function todayIsoDate(): string {
   const now = new Date();
   const y = now.getFullYear();
@@ -508,15 +547,22 @@ export async function searchServicosSelos(
       ? res.selosEncontradosNaAbaSelos.map(normalizeSeloItem)
       : [],
     itens: Array.isArray(res.itens)
-      ? res.itens.map((item) => ({
-          ...item,
-          poligonalTratada: toCleanString(item.poligonalTratada),
-          localizacaoTratada: toCleanString(item.localizacaoTratada),
-          seloConcatenado: toCleanString(item.seloConcatenado),
-          proprietario: toCleanString(item.proprietario),
-          proprietarioColuna: toCleanString(item.proprietarioColuna),
-          seloAbaSelos: item.seloAbaSelos ? normalizeSeloItem(item.seloAbaSelos) : null,
-        }))
+      ? res.itens.map((item) => {
+          const parsedValorFinal =
+            typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
+              ? Math.round(item.valorFinal * 100) / 100
+              : parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
+          return {
+            ...item,
+            poligonalTratada: toCleanString(item.poligonalTratada),
+            localizacaoTratada: toCleanString(item.localizacaoTratada),
+            seloConcatenado: toCleanString(item.seloConcatenado),
+            proprietario: toCleanString(item.proprietario),
+            proprietarioColuna: toCleanString(item.proprietarioColuna),
+            valorFinal: parsedValorFinal,
+            seloAbaSelos: item.seloAbaSelos ? normalizeSeloItem(item.seloAbaSelos) : null,
+          };
+        })
       : [],
   };
 }
@@ -581,6 +627,10 @@ export async function fetchServicosCatalogo(
       .map((item) => ({
         tipo: String(item.tipo || "").replace(/\s+/g, " ").trim(),
         descricao: String(item.descricao || "").replace(/\s+/g, " ").trim(),
+        ...(item.unidade ? { unidade: String(item.unidade).trim() } : {}),
+        qtdPrevista: parseMoneyValue(item.qtdPrevista),
+        valorUnitario: parseMoneyValue(item.valorUnitario),
+        totalPrevisto: parseMoneyValue(item.totalPrevisto),
       }))
       .filter((item) => item.descricao && item.descricao !== "—");
   } catch {

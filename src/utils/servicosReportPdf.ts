@@ -303,45 +303,76 @@ function escapeCsvCell(value: unknown): string {
   return str;
 }
 
-export function downloadServicosReportCsv(groups: ServicoSeloReportGroup[]): void {
-  const headers = [
-    "Localizacao",
-    "Poligonal",
-    "Selo",
-    "Proprietario",
-    "Tipo de Servico",
-    "Servico",
-    "Qtd Inicial",
-    "Total Inicial",
-    "Adicao",
-    "Supressao",
-    "Data Registro",
-    "Origem",
-    "Log",
-  ];
+export function downloadServicosReportCsv(
+  groups: ServicoSeloReportGroup[],
+  options?: { somenteQuantidades?: boolean },
+): void {
+  const somenteQuantidades = Boolean(options?.somenteQuantidades);
+  const headers = somenteQuantidades
+    ? [
+        "Localizacao",
+        "Poligonal",
+        "Selo",
+        "Proprietario",
+        "Tipo de Servico",
+        "Servico",
+        "Qtd Inicial",
+        "Adicao",
+        "Supressao",
+        "Data Registro",
+        "Origem",
+        "Log",
+      ]
+    : [
+        "Localizacao",
+        "Poligonal",
+        "Selo",
+        "Proprietario",
+        "Tipo de Servico",
+        "Servico",
+        "Qtd Inicial",
+        "Total Inicial",
+        "Adicao",
+        "Supressao",
+        "Data Registro",
+        "Origem",
+        "Log",
+      ];
 
   const rows: string[] = [headers.map(escapeCsvCell).join(";")];
   for (const group of groups) {
     for (const item of group.itens) {
-      rows.push(
-        [
-          group.localizacao,
-          group.poligonal,
-          group.numeroSelo,
-          item.proprietario || group.proprietario || "",
-          item.colM.valorFormatado || "",
-          item.colO.valorFormatado || "",
-          item.colP.valorFormatado || "",
-          item.colQ.valorFormatado || "",
-          formatNumBR(item.adicao),
-          formatNumBR(item.supressao),
-          item.dataRegistro || "",
-          item.rowNumber > 0 ? `Planilha (Linha ${item.rowNumber})` : "Incluido no app",
-          item.logRegistro || "",
-        ]
-          .map(escapeCsvCell)
-          .join(";"),
-      );
+      const cols = somenteQuantidades
+        ? [
+            group.localizacao,
+            group.poligonal,
+            group.numeroSelo,
+            item.proprietario || group.proprietario || "",
+            item.colM.valorFormatado || "",
+            item.colO.valorFormatado || "",
+            item.colP.valorFormatado || "",
+            formatNumBR(item.adicao),
+            formatNumBR(item.supressao),
+            item.dataRegistro || "",
+            item.rowNumber > 0 ? `Planilha (Linha ${item.rowNumber})` : "Incluido no app",
+            item.logRegistro || "",
+          ]
+        : [
+            group.localizacao,
+            group.poligonal,
+            group.numeroSelo,
+            item.proprietario || group.proprietario || "",
+            item.colM.valorFormatado || "",
+            item.colO.valorFormatado || "",
+            item.colP.valorFormatado || "",
+            item.colQ.valorFormatado || "",
+            formatNumBR(item.adicao),
+            formatNumBR(item.supressao),
+            item.dataRegistro || "",
+            item.rowNumber > 0 ? `Planilha (Linha ${item.rowNumber})` : "Incluido no app",
+            item.logRegistro || "",
+          ];
+      rows.push(cols.map(escapeCsvCell).join(";"));
     }
   }
 

@@ -22,6 +22,7 @@ import {
   normalizeArea,
   normalizeSeal,
   normalizeText,
+  parseMoneyValue,
   updateServicoSeloRow,
 } from "./checklistClient";
 import type {
@@ -134,6 +135,27 @@ function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem 
       valor: String(raw.col_q_valor || ""),
       valorFormatado: String(raw.col_q_valor || ""),
     },
+    ...(raw.col_w_titulo !== undefined || raw.col_w_valor !== undefined || raw.valor_final !== undefined
+      ? {
+          colW: {
+            coluna: "W",
+            titulo: String(raw.col_w_titulo || "Valor final"),
+            valor:
+              raw.col_w_valor !== undefined && raw.col_w_valor !== null && String(raw.col_w_valor) !== ""
+                ? String(raw.col_w_valor)
+                : raw.valor_final !== null && raw.valor_final !== undefined
+                  ? String(raw.valor_final)
+                  : "",
+            valorFormatado: String(raw.col_w_valor || ""),
+          },
+          valorFinal:
+            raw.valor_final !== null &&
+            raw.valor_final !== undefined &&
+            Number.isFinite(Number(raw.valor_final))
+              ? Math.round(Number(raw.valor_final) * 100) / 100
+              : parseMoneyValue(raw.col_w_valor),
+        }
+      : {}),
     adicao,
     adicaoTitulo: String(raw.adicao_titulo || "Adição"),
     supressao,
@@ -208,10 +230,19 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
             "visitorias",
             "id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at, version, updated_at",
           ),
-          fetchTable(
-            "servicos_selos",
-            "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
-          ),
+          (async () => {
+            try {
+              return await fetchTable(
+                "servicos_selos",
+                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+              );
+            } catch {
+              return await fetchTable(
+                "servicos_selos",
+                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+              );
+            }
+          })(),
           (async (): Promise<string | null> => {
             try {
               const { data, error } = await client

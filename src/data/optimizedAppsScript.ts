@@ -86,7 +86,7 @@ const SERVICOS_SELOS_DEFAULT_HEADERS = [
   "", "", "", "", "", "", "Poligonal - Localização", "Proprietário",
   "Selo (Parte I)", "Selo (Parte J)", "", "",
   "Coluna M", "", "Coluna O", "Coluna P", "Coluna Q",
-  "Supressão", "Adição", "Data registro", "Log alteração",
+  "Supressão", "Adição", "Data registro", "Log alteração", "", "Valor final",
 ];
 
 const DEFAULT_COMPANY = "Sem construtora";
@@ -312,10 +312,10 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.6-poligonal-previstos",
+      version: "2.8-catalogo-valores",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
-      servicosSelosParserVersion: 4,
+      servicosSelosParserVersion: 5,
     };
   }
 
@@ -372,8 +372,8 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosEmAndamento: openSelos,
       selosTodos: allSelos,
       supportsServicosSelos: true,
-      servicosSelosParserVersion: 4,
-      versaoScript: "2.6-poligonal-previstos",
+      servicosSelosParserVersion: 5,
+      versaoScript: "2.8-catalogo-valores",
     };
   }
 
@@ -1939,6 +1939,10 @@ function resolveServicosSelosColumns_(headers) {
   const locIdx = findCol([(h) => h === "localizacao" || h.includes("localizacao") || h === "obra" || h === "area"]);
   const polyIdx = findCol([(h) => h === "poligonal" || h.includes("poligonal")]);
   const seloIdx = findCol([(h) => h === "selo" || h === "numero selo" || h.includes("numero selo")]);
+  const valorFinalIdx = findCol([
+    (h) => h === "valor final" || h === "valor final r",
+    (h) => h.includes("valor final"),
+  ]);
 
   return {
     adicaoIdx,
@@ -1949,12 +1953,13 @@ function resolveServicosSelosColumns_(headers) {
     locIdx,
     polyIdx,
     seloIdx,
+    valorFinalIdx: valorFinalIdx >= 0 ? valorFinalIdx : 22,
   };
 }
 
 function resolveServicosSelosHeaderContext_(sheet, minCols) {
   const lastRow = sheet.getLastRow();
-  const lastCol = Math.max(sheet.getLastColumn(), minCols || 17);
+  const lastCol = Math.max(sheet.getLastColumn(), minCols || 23);
   if (lastRow < 1) {
     return {
       headerRowNumber: 1,
@@ -2095,6 +2100,8 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
 
   const adicaoVal = cols.adicaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.adicaoIdx], displayRow[cols.adicaoIdx]) : null;
   const supressaoVal = cols.supressaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.supressaoIdx], displayRow[cols.supressaoIdx]) : null;
+  const valorFinalColIdx = cols.valorFinalIdx >= 0 ? cols.valorFinalIdx : 22;
+  const valorFinalNum = parseSheetNumber_(valuesRow[valorFinalColIdx], displayRow[valorFinalColIdx]);
 
   return {
     rowNumber,
@@ -2113,6 +2120,8 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
     colO: makeCampo(14),
     colP: makeCampo(15),
     colQ: makeCampo(16),
+    colW: makeCampo(valorFinalColIdx),
+    valorFinal: valorFinalNum,
     adicao: adicaoVal,
     adicaoTitulo: cols.adicaoIdx >= 0 ? (String(headers[cols.adicaoIdx] || "").trim() || \`Coluna \${columnLetter_(cols.adicaoIdx)}\`) : "Adição",
     supressao: supressaoVal,
@@ -2143,7 +2152,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     .map(sealView_);
 
   const lastRow = sheet.getLastRow();
-  const lastCol = Math.max(sheet.getLastColumn(), 17);
+  const lastCol = Math.max(sheet.getLastColumn(), 23);
   const ctx = resolveServicosSelosHeaderContext_(sheet, lastCol);
   const { dataStartRow, headers, cols } = ctx;
 
@@ -2154,8 +2163,8 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       itens: [],
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
-      servicosSelosParserVersion: 4,
-      versaoScript: "2.6-poligonal-previstos",
+      servicosSelosParserVersion: 5,
+      versaoScript: "2.8-catalogo-valores",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2208,8 +2217,8 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     itens: matches.slice(0, 200).map((m) => m.item),
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
-    servicosSelosParserVersion: 4,
-    versaoScript: "2.6-poligonal-previstos",
+    servicosSelosParserVersion: 5,
+    versaoScript: "2.8-catalogo-valores",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2234,7 +2243,7 @@ function updateServicoSeloRow_(spreadsheet, rowNumber, payload, selosList) {
   const modo = payload.modo === "definir" ? "definir" : "somar";
 
   const { headerRowNumber, headers, cols } = ensureServicosSelosWriteColumns_(sheet);
-  const width = Math.max(sheet.getLastColumn(), headers.length, 21);
+  const width = Math.max(sheet.getLastColumn(), headers.length, 23);
   const rowRange = sheet.getRange(rowNumber, 1, 1, width);
   const curValues = rowRange.getValues()[0];
   const curDisplay = rowRange.getDisplayValues()[0];
@@ -2356,15 +2365,17 @@ function createServicoSeloRow_(spreadsheet, payload, selosList) {
   const supressaoVal = parseNumOrZero(payload.supressao, "supressão");
   const qtdRaw = String(payload.quantidade ?? "").trim();
   const totalRaw = String(payload.total ?? "").trim();
-  const qtdNum = qtdRaw !== "" && Number.isFinite(Number(qtdRaw.replace(",", ".")))
-    ? Math.round(Number(qtdRaw.replace(",", ".")) * 100) / 100
+  const qtdParsed = qtdRaw !== "" ? parseSheetNumber_(payload.quantidade, qtdRaw) : null;
+  const totalParsed = totalRaw !== "" ? parseSheetNumber_(payload.total, totalRaw) : null;
+  const qtdNum = qtdParsed !== null
+    ? Math.round(qtdParsed * 100) / 100
     : (qtdRaw || 0);
-  const totalNum = totalRaw !== "" && Number.isFinite(Number(totalRaw.replace(",", ".")))
-    ? Math.round(Number(totalRaw.replace(",", ".")) * 100) / 100
+  const totalNum = totalParsed !== null
+    ? Math.round(totalParsed * 100) / 100
     : (totalRaw || 0);
 
   const { headerRowNumber, dataStartRow, headers, cols } = ensureServicosSelosWriteColumns_(sheet);
-  const width = Math.max(sheet.getLastColumn(), headers.length, 21);
+  const width = Math.max(sheet.getLastColumn(), headers.length, 23);
   const rowNumber = Math.max(sheet.getLastRow() + 1, dataStartRow || (headerRowNumber + 1));
 
   const rowValues = Array(width).fill("");
@@ -2418,17 +2429,49 @@ function findServicosCatalogoSheet_(spreadsheet) {
 }
 
 function readServicosCatalogo_(spreadsheet) {
-  const seen = {};
+  const seenMap = {};
   const itens = [];
-  const pushPair = (rawTipo, rawDesc) => {
+  const round2 = (v) => (v !== null && Number.isFinite(v) ? Math.round(v * 100) / 100 : null);
+  const pushPair = (rawTipo, rawDesc, meta) => {
     const tipo = String(rawTipo || "").replace(/\\s+/g, " ").trim();
     const desc = String(rawDesc || "").replace(/\\s+/g, " ").trim();
     if (!desc || desc === "—" || desc === "-") return;
     const cleanTipo = tipo && tipo !== "—" && tipo !== "-" ? tipo : "";
     const key = \`\${normalizeArea_(cleanTipo)}::\${normalizeArea_(desc)}\`;
-    if (seen[key]) return;
-    seen[key] = true;
-    itens.push({ tipo: cleanTipo, descricao: desc });
+    const m = meta || {};
+    const nextUnid = String(m.unidade || "").replace(/\\s+/g, " ").trim();
+    const nextQtd = round2(m.qtdPrevista);
+    const nextTotal = round2(m.totalPrevisto);
+    let nextUnit = round2(m.valorUnitario);
+    if ((nextUnit === null || nextUnit <= 0) && nextQtd !== null && nextQtd > 0 && nextTotal !== null && nextTotal > 0) {
+      nextUnit = round2(nextTotal / nextQtd);
+    }
+
+    if (seenMap[key]) {
+      const existing = seenMap[key];
+      if (!existing.unidade && nextUnid) existing.unidade = nextUnid;
+      if ((existing.qtdPrevista === null || existing.qtdPrevista === 0) && nextQtd !== null && nextQtd > 0) {
+        existing.qtdPrevista = nextQtd;
+      }
+      if ((existing.totalPrevisto === null || existing.totalPrevisto === 0) && nextTotal !== null && nextTotal > 0) {
+        existing.totalPrevisto = nextTotal;
+      }
+      if ((existing.valorUnitario === null || existing.valorUnitario === 0) && nextUnit !== null && nextUnit > 0) {
+        existing.valorUnitario = nextUnit;
+      }
+      return;
+    }
+
+    const entry = {
+      tipo: cleanTipo,
+      descricao: desc,
+      unidade: nextUnid || "",
+      qtdPrevista: nextQtd,
+      valorUnitario: nextUnit,
+      totalPrevisto: nextTotal,
+    };
+    seenMap[key] = entry;
+    itens.push(entry);
   };
 
   // 1. Lê aba dedicada "serviços" (se existir na planilha)
@@ -2436,41 +2479,124 @@ function readServicosCatalogo_(spreadsheet) {
   if (catSheet && catSheet.getLastRow() >= 1 && catSheet.getLastColumn() >= 1) {
     const lastRow = catSheet.getLastRow();
     const lastCol = Math.max(catSheet.getLastColumn(), 2);
+    const vals = catSheet.getRange(1, 1, lastRow, lastCol).getValues();
     const disp = catSheet.getRange(1, 1, lastRow, lastCol).getDisplayValues();
-    const headers = disp[0].map((h) => normalizeArea_(h));
-    let tipoIdx = headers.findIndex((h) => h.includes("tipo") || h.includes("grupo") || h.includes("etapa") || h.includes("categoria"));
-    let descIdx = headers.findIndex((h) => h.includes("descricao") || h.includes("servico") || h.includes("item"));
-    let startRow = 1;
+
+    const scanLimit = Math.min(lastRow, 5);
+    let headerRowIdx = 0;
+    let bestScore = -1;
+    const catKeywords = ["tipo", "grupo", "etapa", "categoria", "descricao", "servico", "item", "qtd", "quant", "valor", "preco", "total", "unidade", "unid"];
+    for (let r = 0; r < scanLimit; r += 1) {
+      let score = 0;
+      for (let c = 0; c < disp[r].length; c += 1) {
+        const hn = normalizeArea_(disp[r][c]);
+        if (hn && catKeywords.some((kw) => hn === kw || hn.includes(kw))) score += 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        headerRowIdx = r;
+      }
+    }
+
+    const headers = disp[headerRowIdx].map((h) => normalizeArea_(h));
+    const findHeader = (preds) => {
+      for (const pred of preds) {
+        const idx = headers.findIndex((h) => h && pred(h));
+        if (idx >= 0) return idx;
+      }
+      return -1;
+    };
+
+    let tipoIdx = findHeader([
+      (h) => h === "tipo" || h === "tipo de servico" || h === "grupo" || h === "etapa" || h === "categoria",
+      (h) => h.includes("tipo") || h.includes("grupo") || h.includes("etapa") || h.includes("categoria"),
+    ]);
+    let descIdx = findHeader([
+      (h) => h === "descricao" || h === "descricao do servico" || h === "servico" || h === "item",
+      (h) => h.includes("descricao") || h.includes("servico") || h.includes("item"),
+    ]);
+    const unidIdx = findHeader([
+      (h) => h === "un" || h === "und" || h === "unid" || h === "unidade",
+      (h) => h.includes("unidade") || h.includes("unid"),
+    ]);
+    let qtdIdx = findHeader([
+      (h) => h === "qtd" || h === "quant" || h === "quantidade" || h === "qtd prevista" || h === "quant prevista",
+      (h) => h.includes("qtd") || h.includes("quant"),
+    ]);
+    const unitPriceIdx = findHeader([
+      (h) => h === "valor unitario" || h === "preco unitario" || h === "vl unit" || h === "vlr unit" || h === "unitario" || h === "preco",
+      (h) => (h.includes("unitario") || h.includes("preco") || h.includes("custo") || h === "valor") && !h.includes("total") && !h.includes("final"),
+    ]);
+    let totalIdx = findHeader([
+      (h) => h === "total" || h === "total previsto" || h === "valor total" || h === "vl total",
+      (h) => (h.includes("total") || h.includes("previsto")) && !h.includes("qtd") && !h.includes("quant") && !h.includes("final"),
+    ]);
+
+    let startRow = bestScore >= 1 ? headerRowIdx + 1 : 0;
     if (tipoIdx < 0 && descIdx < 0) {
       if (lastCol >= 15) {
         tipoIdx = 12; // Coluna M
         descIdx = 14; // Coluna O
+        if (qtdIdx < 0 && lastCol >= 16) qtdIdx = 15;
+        if (totalIdx < 0 && lastCol >= 17) totalIdx = 16;
       } else {
         tipoIdx = 0;
         descIdx = 1;
       }
       const firstA = normalizeArea_(disp[0][tipoIdx] || "");
-      if (!firstA.includes("tipo") && !firstA.includes("grupo")) {
-        startRow = 0;
+      if (firstA.includes("tipo") || firstA.includes("grupo")) {
+        startRow = 1;
       }
     } else {
       if (tipoIdx < 0) tipoIdx = 0;
       if (descIdx < 0) descIdx = tipoIdx === 0 ? 1 : 0;
     }
+
     for (let r = startRow; r < disp.length; r += 1) {
-      pushPair(disp[r][tipoIdx], disp[r][descIdx]);
+      const qtdVal = qtdIdx >= 0 ? parseSheetNumber_(vals[r][qtdIdx], disp[r][qtdIdx]) : null;
+      const unitVal = unitPriceIdx >= 0 ? parseSheetNumber_(vals[r][unitPriceIdx], disp[r][unitPriceIdx]) : null;
+      const totalVal = totalIdx >= 0 ? parseSheetNumber_(vals[r][totalIdx], disp[r][totalIdx]) : null;
+      const unidVal = unidIdx >= 0 ? disp[r][unidIdx] : "";
+      pushPair(disp[r][tipoIdx], disp[r][descIdx], {
+        unidade: unidVal,
+        qtdPrevista: qtdVal,
+        valorUnitario: unitVal,
+        totalPrevisto: totalVal,
+      });
     }
   }
 
-  // 2. Complementa com pares distintos (Coluna M e Coluna O) da aba "serviços selos"
+  // 2. Complementa com pares distintos (Colunas M, O, P, Q e W) da aba "serviços selos"
   const ssSheet = findServicosSelosSheet_(spreadsheet);
   if (ssSheet && ssSheet.getLastRow() >= 2 && ssSheet.getLastColumn() >= 15) {
-    const ctx = resolveServicosSelosHeaderContext_(ssSheet, Math.max(ssSheet.getLastColumn(), 15));
+    const lastCol = Math.max(ssSheet.getLastColumn(), 23);
+    const ctx = resolveServicosSelosHeaderContext_(ssSheet, lastCol);
     const startRow = ctx.dataStartRow || 2;
+    const cols = ctx.cols;
     if (ssSheet.getLastRow() >= startRow) {
-      const disp = ssSheet.getRange(startRow, 13, ssSheet.getLastRow() - startRow + 1, 3).getDisplayValues();
+      const numRows = ssSheet.getLastRow() - startRow + 1;
+      const vals = ssSheet.getRange(startRow, 1, numRows, lastCol).getValues();
+      const disp = ssSheet.getRange(startRow, 1, numRows, lastCol).getDisplayValues();
+      const vfIdx = cols.valorFinalIdx >= 0 ? cols.valorFinalIdx : 22;
       for (let r = 0; r < disp.length; r += 1) {
-        pushPair(disp[r][0], disp[r][2]);
+        const qtdVal = lastCol >= 16 ? parseSheetNumber_(vals[r][15], disp[r][15]) : null;
+        const totalVal = lastCol >= 17 ? parseSheetNumber_(vals[r][16], disp[r][16]) : null;
+        const addVal = cols.adicaoIdx >= 0 ? (parseSheetNumber_(vals[r][cols.adicaoIdx], disp[r][cols.adicaoIdx]) || 0) : 0;
+        const supVal = cols.supressaoIdx >= 0 ? (parseSheetNumber_(vals[r][cols.supressaoIdx], disp[r][cols.supressaoIdx]) || 0) : 0;
+        const vfVal = vfIdx < lastCol ? parseSheetNumber_(vals[r][vfIdx], disp[r][vfIdx]) : null;
+        let unitVal = null;
+        if (qtdVal !== null && qtdVal > 0 && totalVal !== null && totalVal > 0) {
+          unitVal = totalVal / qtdVal;
+        } else if (vfVal !== null && vfVal > 0) {
+          const netQty = (qtdVal || 0) + addVal - supVal;
+          if (netQty > 0) unitVal = vfVal / netQty;
+        }
+        pushPair(disp[r][12], disp[r][14], {
+          unidade: lastCol >= 14 ? disp[r][13] : "",
+          qtdPrevista: qtdVal,
+          valorUnitario: unitVal,
+          totalPrevisto: totalVal,
+        });
       }
     }
   }

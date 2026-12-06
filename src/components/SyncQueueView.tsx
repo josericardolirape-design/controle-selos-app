@@ -92,6 +92,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     }
   };
 
+  const handleDownloadScript = () => {
+    const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "checklist-obras-apps-script-v2.8.gs";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
   const handleSaveGasUrlOnly = () => {
     setMigrationError(null);
     setUrlSavedNotice(null);
@@ -395,16 +409,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5 shrink-0"
               >
                 {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.5"}</span>
+                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.8"}</span>
               </button>
-              <a
-                href="/checklist-obras-apps-script-v2.5.gs"
-                download="checklist-obras-apps-script-v2.5.gs"
+              <button
+                type="button"
+                onClick={handleDownloadScript}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 shrink-0"
               >
                 <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-                <span>Baixar .gs</span>
-              </a>
+                <span>Baixar .gs (v2.8)</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setShowSheetsConfig((prev) => !prev)}
@@ -502,7 +516,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   onClick={() => setShowRawScript((prev) => !prev)}
                   className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
                 >
-                  {showRawScript ? "Ocultar código v2.5" : "Ver e selecionar código v2.5"}
+                  {showRawScript ? "Ocultar código v2.8" : "Ver e selecionar código v2.8"}
                 </button>
               </div>
 

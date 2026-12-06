@@ -17,6 +17,7 @@ import { PWAInstallButton } from "./components/PWAInstallButton";
 import { ResumoView } from "./components/ResumoView";
 import { ServicosSelosView } from "./components/ServicosSelosView";
 import { SyncQueueView } from "./components/SyncQueueView";
+import { useIsDesktop } from "./hooks/useIsDesktop";
 import {
   db,
   loadLocalSnapshot,
@@ -56,6 +57,81 @@ import type {
 
 type ActiveTab = "checklist" | "resumo" | "servicos_selos" | "sync";
 
+const TAB_THEMES: Record<
+  ActiveTab,
+  {
+    label: string;
+    shortLabel: string;
+    subtitle: string;
+    pageBg: string;
+    headerBorder: string;
+    desktopActive: string;
+    desktopInactive: string;
+    mobileActive: string;
+    mobileTopBar: string;
+    stripBg: string;
+    stripText: string;
+    dotBg: string;
+  }
+> = {
+  checklist: {
+    label: "Checklist",
+    shortLabel: "Checklist",
+    subtitle: "Vistorias e selos em campo",
+    pageBg: "bg-[#f3f7f5]",
+    headerBorder: "border-b-2 border-[#176b4d]",
+    desktopActive: "bg-emerald-50 text-[#176b4d] border-emerald-300 font-bold shadow-xs",
+    desktopInactive: "border-transparent text-slate-600 hover:bg-emerald-50/60 hover:text-[#176b4d]",
+    mobileActive: "bg-emerald-50/90 text-[#176b4d] font-bold",
+    mobileTopBar: "bg-[#176b4d]",
+    stripBg: "bg-emerald-50/90 border-b border-emerald-200/80",
+    stripText: "text-[#176b4d]",
+    dotBg: "bg-[#176b4d]",
+  },
+  resumo: {
+    label: "Resumo",
+    shortLabel: "Resumo",
+    subtitle: "Indicadores e relatórios em PDF",
+    pageBg: "bg-[#f3f6fb]",
+    headerBorder: "border-b-2 border-blue-700",
+    desktopActive: "bg-blue-50 text-blue-700 border-blue-300 font-bold shadow-xs",
+    desktopInactive: "border-transparent text-slate-600 hover:bg-blue-50/60 hover:text-blue-700",
+    mobileActive: "bg-blue-50/90 text-blue-700 font-bold",
+    mobileTopBar: "bg-blue-700",
+    stripBg: "bg-blue-50/90 border-b border-blue-200/80",
+    stripText: "text-blue-800",
+    dotBg: "bg-blue-700",
+  },
+  servicos_selos: {
+    label: "Serviços Selos",
+    shortLabel: "Serviços",
+    subtitle: "Orçamento, adições e supressões",
+    pageBg: "bg-[#f6f4fb]",
+    headerBorder: "border-b-2 border-[#5b21b6]",
+    desktopActive: "bg-violet-50 text-[#5b21b6] border-violet-300 font-bold shadow-xs",
+    desktopInactive: "border-transparent text-slate-600 hover:bg-violet-50/60 hover:text-[#5b21b6]",
+    mobileActive: "bg-violet-50/90 text-[#5b21b6] font-bold",
+    mobileTopBar: "bg-[#5b21b6]",
+    stripBg: "bg-violet-50/90 border-b border-violet-200/80",
+    stripText: "text-[#5b21b6]",
+    dotBg: "bg-[#5b21b6]",
+  },
+  sync: {
+    label: "Fila & Sync",
+    shortLabel: "Sync",
+    subtitle: "Sincronização e configurações",
+    pageBg: "bg-[#faf7f2]",
+    headerBorder: "border-b-2 border-amber-600",
+    desktopActive: "bg-amber-50 text-amber-800 border-amber-300 font-bold shadow-xs",
+    desktopInactive: "border-transparent text-slate-600 hover:bg-amber-50/60 hover:text-amber-800",
+    mobileActive: "bg-amber-50/90 text-amber-800 font-bold",
+    mobileTopBar: "bg-amber-600",
+    stripBg: "bg-amber-50/90 border-b border-amber-200/80",
+    stripText: "text-amber-900",
+    dotBg: "bg-amber-600",
+  },
+};
+
 const INITIAL_CACHE: LocalCacheState = {
   areas: [],
   construtoras: [],
@@ -64,12 +140,13 @@ const INITIAL_CACHE: LocalCacheState = {
   selosEmAndamento: [],
   selosTodos: [],
   supportsServicosSelos: true,
-  servicosSelosParserVersion: 4,
+  servicosSelosParserVersion: 5,
   lastSyncedAt: null,
   supportsBatch: true,
 };
 
 export default function App() {
+  const isDesktop = useIsDesktop();
   const supabaseReady = isSupabaseConfigured();
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
   const [authChecking, setAuthChecking] = useState(true);
@@ -486,67 +563,72 @@ export default function App() {
 
   const totalPendingAttention = syncStatus.pendingCount + syncStatus.errorCount;
   const conflicts = outbox.filter((o) => o.status === "conflito");
+  const currentTabTheme = TAB_THEMES[activeTab];
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f4f6f5] text-slate-900">
+    <div className={`min-h-screen flex flex-col ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
       {/* Top Bar */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
+      <header className={`sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md ${currentTabTheme.headerBorder}`}>
         <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => setActiveTab("checklist")}
             className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
           >
-            <span className="w-7 h-7 rounded-lg bg-[#176b4d] text-white flex items-center justify-center">
+            <span className={`w-7 h-7 rounded-lg ${currentTabTheme.dotBg} text-white flex items-center justify-center transition-colors`}>
               <CheckSquare className="w-4 h-4" />
             </span>
             <span className="truncate max-w-[140px] sm:max-w-none">Checklist de Obras</span>
           </button>
 
-          <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600">
+          <nav aria-label="Abas principais" className="hidden md:flex items-center gap-1.5 text-sm">
             <button
               type="button"
               onClick={() => setActiveTab("checklist")}
-              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "checklist"
-                  ? "border-[#176b4d] text-slate-900 font-semibold"
-                  : "border-transparent hover:text-slate-900"
+                  ? TAB_THEMES.checklist.desktopActive
+                  : TAB_THEMES.checklist.desktopInactive
               }`}
             >
-              Checklist
+              <ListChecks className="w-4 h-4 text-[#176b4d]" />
+              <span>Checklist</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab("resumo")}
-              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "resumo"
-                  ? "border-[#176b4d] text-slate-900 font-semibold"
-                  : "border-transparent hover:text-slate-900"
+                  ? TAB_THEMES.resumo.desktopActive
+                  : TAB_THEMES.resumo.desktopInactive
               }`}
             >
-              Resumo
+              <PieChart className="w-4 h-4 text-blue-700" />
+              <span>Resumo</span>
             </button>
             <button
               type="button"
               onClick={() => setActiveTab("servicos_selos")}
-              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "servicos_selos"
-                  ? "border-[#176b4d] text-slate-900 font-semibold"
-                  : "border-transparent hover:text-slate-900"
+                  ? TAB_THEMES.servicos_selos.desktopActive
+                  : TAB_THEMES.servicos_selos.desktopInactive
               }`}
             >
-              Serviços Selos
+              <Wrench className="w-4 h-4 text-[#5b21b6]" />
+              <span>Serviços Selos</span>
             </button>
             {canManageAdmin && (
               <button
                 type="button"
                 onClick={() => setActiveTab("sync")}
-                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors flex items-center gap-1.5 ${
+                className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                   activeTab === "sync"
-                    ? "border-[#176b4d] text-slate-900 font-semibold"
-                    : "border-transparent hover:text-slate-900"
+                    ? TAB_THEMES.sync.desktopActive
+                    : TAB_THEMES.sync.desktopInactive
                 }`}
               >
+                <RefreshCw className="w-4 h-4 text-amber-700" />
                 <span>Fila &amp; Sync</span>
                 {(totalPendingAttention > 0 || conflicts.length > 0) && (
                   <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
@@ -619,6 +701,21 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Faixa indicadora da aba ativa (identificação imediata no celular e desktop) */}
+      <div className={`${currentTabTheme.stripBg} px-4 py-1.5 text-xs transition-colors`}>
+        <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
+          <div className={`flex items-center gap-2 font-bold ${currentTabTheme.stripText}`}>
+            <span className={`w-2.5 h-2.5 rounded-full ${currentTabTheme.dotBg} shrink-0`} />
+            <span>Aba ativa: {currentTabTheme.label}</span>
+          </div>
+          <span className="text-[11px] text-slate-600 hidden sm:inline">
+            {activeTab === "servicos_selos" && !isDesktop
+              ? "Quantidades, adições e supressões"
+              : currentTabTheme.subtitle}
+          </span>
+        </div>
+      </div>
 
       {/* Banner discreto de conflito ou erro de sincronização */}
       {conflicts.length > 0 && (
@@ -805,39 +902,52 @@ export default function App() {
           hideMobileNav ? "translate-y-full opacity-0 pointer-events-none" : "translate-y-0 opacity-100"
         }`}
       >
-        <div className={`grid ${canManageAdmin ? "grid-cols-4" : "grid-cols-3"} h-16 items-center`}>
+        <div className={`grid ${canManageAdmin ? "grid-cols-4" : "grid-cols-3"} h-16 items-stretch`}>
           <button
             type="button"
             onClick={() => setActiveTab("checklist")}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              activeTab === "checklist" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
+            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === "checklist"
+                ? TAB_THEMES.checklist.mobileActive
+                : "text-slate-500 font-medium"
             }`}
           >
-            <ListChecks className="w-5 h-5" />
+            {activeTab === "checklist" && (
+              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.checklist.mobileTopBar}`} />
+            )}
+            <ListChecks className={`w-5 h-5 ${activeTab === "checklist" ? "text-[#176b4d]" : "text-emerald-700/60"}`} />
             <span className="text-[11px] whitespace-nowrap">Checklist</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab("resumo")}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
-              activeTab === "resumo" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
+            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === "resumo"
+                ? TAB_THEMES.resumo.mobileActive
+                : "text-slate-500 font-medium"
             }`}
           >
-            <PieChart className="w-5 h-5" />
+            {activeTab === "resumo" && (
+              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.resumo.mobileTopBar}`} />
+            )}
+            <PieChart className={`w-5 h-5 ${activeTab === "resumo" ? "text-blue-700" : "text-blue-700/60"}`} />
             <span className="text-[11px] whitespace-nowrap">Resumo</span>
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab("servicos_selos")}
-            className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 ${
+            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
               activeTab === "servicos_selos"
-                ? "text-[#176b4d] font-bold"
+                ? TAB_THEMES.servicos_selos.mobileActive
                 : "text-slate-500 font-medium"
             }`}
           >
-            <Wrench className="w-5 h-5" />
+            {activeTab === "servicos_selos" && (
+              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.servicos_selos.mobileTopBar}`} />
+            )}
+            <Wrench className={`w-5 h-5 ${activeTab === "servicos_selos" ? "text-[#5b21b6]" : "text-violet-700/60"}`} />
             <span className="text-[11px] whitespace-nowrap">Serviços</span>
           </button>
 
@@ -845,12 +955,17 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveTab("sync")}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 relative ${
-                activeTab === "sync" ? "text-[#176b4d] font-bold" : "text-slate-500 font-medium"
+              className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                activeTab === "sync"
+                  ? TAB_THEMES.sync.mobileActive
+                  : "text-slate-500 font-medium"
               }`}
             >
+              {activeTab === "sync" && (
+                <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.sync.mobileTopBar}`} />
+              )}
               <div className="relative">
-                <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
+                <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""} ${activeTab === "sync" ? "text-amber-700" : "text-amber-700/60"}`} />
                 {(totalPendingAttention > 0 || conflicts.length > 0) && (
                   <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
                     {totalPendingAttention + conflicts.length}

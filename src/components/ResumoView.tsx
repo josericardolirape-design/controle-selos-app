@@ -250,7 +250,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1.5">
-          <p className="text-xs font-semibold tracking-wider text-[#176b4d] uppercase">
+          <p className="text-xs font-semibold tracking-wider text-blue-700 uppercase">
             Desempenho da equipe
           </p>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
@@ -267,7 +267,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               type="button"
               onClick={() => void handleExportPdf(true)}
               disabled={exportingPdf}
-              className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold whitespace-nowrap flex items-center gap-2 transition-all"
+              className="min-h-[44px] px-4 rounded-xl bg-blue-700 hover:bg-blue-800 active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold whitespace-nowrap flex items-center gap-2 transition-all"
             >
               <Share2 className="w-4 h-4" />
               <span>{exportingPdf ? "Gerando PDF..." : "Enviar resumo (PDF)"}</span>
@@ -296,7 +296,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
         <div className="flex items-center justify-between gap-3">
           <div>
-            <p className="text-xs font-semibold tracking-wider text-[#176b4d] uppercase">
+            <p className="text-xs font-semibold tracking-wider text-blue-700 uppercase">
               Filtro de selos finalizados
             </p>
             <h2 className="text-base font-bold text-slate-900">Período</h2>

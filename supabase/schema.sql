@@ -326,6 +326,9 @@ CREATE TABLE IF NOT EXISTS public.servicos_selos (
   col_p_valor text NOT NULL DEFAULT '',
   col_q_titulo text NOT NULL DEFAULT 'Total',
   col_q_valor text NOT NULL DEFAULT '',
+  col_w_titulo text NOT NULL DEFAULT 'Valor final',
+  col_w_valor text NOT NULL DEFAULT '',
+  valor_final numeric(14, 2),
   adicao numeric(12, 2) NOT NULL DEFAULT 0,
   adicao_titulo text NOT NULL DEFAULT 'Adição',
   supressao numeric(12, 2) NOT NULL DEFAULT 0,
@@ -337,6 +340,13 @@ CREATE TABLE IF NOT EXISTS public.servicos_selos (
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
+
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS col_w_titulo text NOT NULL DEFAULT 'Valor final';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS col_w_valor text NOT NULL DEFAULT '';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS valor_final numeric(14, 2);
 
 CREATE INDEX IF NOT EXISTS idx_servicos_selos_busca
   ON public.servicos_selos (localizacao_normalizada, poligonal_normalizada, selo_normalizado);

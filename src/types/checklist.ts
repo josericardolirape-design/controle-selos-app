@@ -130,6 +130,8 @@ export interface ServicoSeloItem {
   colO: ServicoSeloCampo;
   colP: ServicoSeloCampo;
   colQ: ServicoSeloCampo;
+  colW?: ServicoSeloCampo;
+  valorFinal?: number | null;
   adicao: number | null;
   adicaoTitulo: string;
   supressao: number | null;
@@ -162,6 +164,10 @@ export interface ServicoSeloBuscaResponse {
 export interface ServicoCatalogoItem {
   tipo: string;
   descricao: string;
+  unidade?: string;
+  qtdPrevista?: number | null;
+  valorUnitario?: number | null;
+  totalPrevisto?: number | null;
 }
 
 export type QueuedOpType =
