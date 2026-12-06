@@ -270,8 +270,9 @@ export async function computeOfflineResumo(
   targetDb: ChecklistDexieDB,
   params: { inicio: string; fim: string; construtora?: string; localizacao?: string },
 ): Promise<ResumoResponse> {
-  const [areas, allSelos, allVisitorias] = await Promise.all([
+  const [areas, poligonais, allSelos, allVisitorias] = await Promise.all([
     targetDb.areas.toArray(),
+    targetDb.poligonais.toArray(),
     targetDb.selos.filter((s) => !s.deleted_at).toArray(),
     targetDb.visitorias.filter((v) => !v.deleted_at).toArray(),
   ]);
@@ -309,12 +310,51 @@ export async function computeOfflineResumo(
     finalizadosAll.map((s) => normalizeArea(s.localizacao)).filter(Boolean),
   );
 
+  // Total de selos por poligonal/construtora (considera qtd_selos_previstos quando cadastrada ou selos registrados)
+  const registeredByPoly = new Map<string, { comp: string; count: number }>();
+  for (const s of allSelos) {
+    const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}`;
+    const existing = registeredByPoly.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      registeredByPoly.set(key, {
+        comp: companyFor(s.localizacao),
+        count: 1,
+      });
+    }
+  }
+
+  const plannedByPoly = new Map<string, { comp: string; previstos: number }>();
+  for (const p of poligonais) {
+    const rawPrev = p.qtd_selos_previstos;
+    if (
+      rawPrev === null ||
+      rawPrev === undefined ||
+      !Number.isFinite(Number(rawPrev)) ||
+      Number(rawPrev) <= 0
+    ) {
+      continue;
+    }
+    const key = `${p.localizacao_normalizada}::${p.poligonal_normalizada}`;
+    plannedByPoly.set(key, {
+      comp: companyFor(p.localizacao),
+      previstos: Math.round(Number(rawPrev)),
+    });
+  }
+
+  const allPolyKeys = new Set<string>([
+    ...registeredByPoly.keys(),
+    ...plannedByPoly.keys(),
+  ]);
+
   // Resumo por construtora (sempre considera o período total)
   const compGroups = new Map<
     string,
     {
       construtora: string;
       seals: number;
+      totalSelos: number;
       visitorias: number;
       somaEfetivo: number;
       localizacoes: Set<string>;
@@ -326,6 +366,7 @@ export async function computeOfflineResumo(
       g = {
         construtora: comp,
         seals: 0,
+        totalSelos: 0,
         visitorias: 0,
         somaEfetivo: 0,
         localizacoes: new Set<string>(),
@@ -334,6 +375,20 @@ export async function computeOfflineResumo(
     }
     return g;
   };
+
+  let totalSelosGeral = 0;
+  for (const polyKey of allPolyKeys) {
+    const reg = registeredByPoly.get(polyKey);
+    const plan = plannedByPoly.get(polyKey);
+    const polyTotal =
+      plan && plan.previstos > 0
+        ? Math.max(plan.previstos, reg?.count ?? 0)
+        : (reg?.count ?? 0);
+    if (polyTotal <= 0) continue;
+    const comp = plan?.comp || reg?.comp || "Sem construtora";
+    totalSelosGeral += polyTotal;
+    ensureCompGroup(comp).totalSelos += polyTotal;
+  }
 
   for (const s of finalizadosAll) {
     const g = ensureCompGroup(companyFor(s.localizacao));
@@ -352,6 +407,11 @@ export async function computeOfflineResumo(
     .map((g) => ({
       construtora: g.construtora,
       finalizados: g.seals,
+      total_selos: g.totalSelos,
+      percentual_executado:
+        g.totalSelos > 0
+          ? Math.min(100, Math.round((g.seals / g.totalSelos) * 1000) / 10)
+          : null,
       visitorias: g.visitorias,
       media_efetivo: g.visitorias ? g.somaEfetivo / g.visitorias : null,
       soma_efetivo: g.somaEfetivo,
@@ -382,6 +442,10 @@ export async function computeOfflineResumo(
     0,
   );
   const tempoMedioExecucao = finalizadosAll.length ? somaDuracaoDias / finalizadosAll.length : null;
+  const percentualExecutadoGeral =
+    totalSelosGeral > 0
+      ? Math.min(100, Math.round((finalizadosAll.length / totalSelosGeral) * 1000) / 10)
+      : null;
 
   return {
     ok: true,
@@ -389,6 +453,8 @@ export async function computeOfflineResumo(
       inicio: start,
       fim: end,
       finalizados: finalizadosAll.length,
+      total_selos: totalSelosGeral,
+      percentual_executado: percentualExecutadoGeral,
       visitorias: visitoriasInRange.length,
       media_efetivo: visitoriasInRange.length ? somaEfetivo / visitoriasInRange.length : null,
       soma_efetivo: somaEfetivo,

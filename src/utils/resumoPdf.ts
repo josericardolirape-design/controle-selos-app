@@ -103,8 +103,15 @@ export function buildResumoPdf({
   const kpis = [
     { label: "Finalizados", value: String(data.resumo.finalizados) },
     { label: "Em andamento (atual)", value: String(totalEmAndamento) },
-    { label: "Visitorias", value: String(data.resumo.visitorias) },
-    { label: "Soma de efetivo", value: String(data.resumo.soma_efetivo) },
+    { label: "Total de selos", value: String(data.resumo.total_selos ?? 0) },
+    {
+      label: "% Executado",
+      value:
+        data.resumo.percentual_executado !== null &&
+        data.resumo.percentual_executado !== undefined
+          ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
+          : "-",
+    },
     { label: "Media de efetivo", value: formatDecimal(data.resumo.media_efetivo, 2) },
     {
       label: "Tempo medio execucao",
@@ -139,14 +146,79 @@ export function buildResumoPdf({
 
     doc.setFont("helvetica", "bold");
     doc.setFontSize(12);
-    doc.setTextColor(idx === 5 ? 23 : 15, idx === 5 ? 107 : 23, idx === 5 ? 77 : 42);
+    doc.setTextColor(
+      idx === 3 || idx === 5 ? 23 : 15,
+      idx === 3 || idx === 5 ? 107 : 23,
+      idx === 3 || idx === 5 ? 77 : 42,
+    );
     doc.text(kpi.value, x + 2.5, cardY + 12);
   });
 
   const kpiRows = Math.ceil(kpis.length / cols);
   y += kpiRows * (cardH + gap) + 6;
 
-  // 2. RESUMO POR LOCALIZAÇÃO
+  // 2. DESEMPENHO POR CONSTRUTORA
+  if (data.resumo_construtoras.length > 0) {
+    ensureSpace(22);
+    doc.setTextColor(15, 23, 42);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    doc.text("Desempenho por Construtora", margin, y);
+    y += 4;
+
+    doc.setFillColor(241, 245, 249);
+    doc.rect(margin, y, contentWidth, 7.5, "F");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8);
+    doc.setTextColor(71, 85, 105);
+    doc.text("Construtora", margin + 2, y + 5);
+    doc.text("Finaliz.", margin + 84, y + 5, { align: "right" });
+    doc.text("Total selos", margin + 108, y + 5, { align: "right" });
+    doc.text("% Exec.", margin + 130, y + 5, { align: "right" });
+    doc.text("Media", margin + 152, y + 5, { align: "right" });
+    doc.text("Produtiv.", margin + contentWidth - 2, y + 5, { align: "right" });
+    y += 7.5;
+
+    data.resumo_construtoras.forEach((c) => {
+      ensureSpace(8);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(truncateToWidth(doc, c.construtora, 66), margin + 2, y + 4.8);
+
+      doc.setFont("helvetica", "normal");
+      doc.text(String(c.finalizados), margin + 84, y + 4.8, { align: "right" });
+      doc.text(String(c.total_selos ?? 0), margin + 108, y + 4.8, { align: "right" });
+
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(23, 107, 77);
+      doc.text(
+        c.percentual_executado !== null && c.percentual_executado !== undefined
+          ? `${formatDecimal(c.percentual_executado, 1)}%`
+          : "-",
+        margin + 130,
+        y + 4.8,
+        { align: "right" },
+      );
+
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatDecimal(c.media_efetivo, 2), margin + 152, y + 4.8, { align: "right" });
+
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(23, 107, 77);
+      doc.text(formatDecimal(c.produtividade, 4), margin + contentWidth - 2, y + 4.8, {
+        align: "right",
+      });
+
+      doc.setDrawColor(241, 245, 249);
+      doc.line(margin, y + 7, margin + contentWidth, y + 7);
+      y += 7;
+    });
+    y += 7;
+  }
+
+  // 3. RESUMO POR LOCALIZAÇÃO
   ensureSpace(22);
   doc.setTextColor(15, 23, 42);
   doc.setFont("helvetica", "bold");
@@ -246,54 +318,6 @@ export function buildResumoPdf({
         y + 4.8,
         { align: "right" },
       );
-
-      doc.setDrawColor(241, 245, 249);
-      doc.line(margin, y + 7, margin + contentWidth, y + 7);
-      y += 7;
-    });
-    y += 7;
-  }
-
-  // 3. DESEMPENHO POR CONSTRUTORA
-  if (data.resumo_construtoras.length > 0) {
-    ensureSpace(22);
-    doc.setTextColor(15, 23, 42);
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.text("Desempenho por Construtora", margin, y);
-    y += 4;
-
-    doc.setFillColor(241, 245, 249);
-    doc.rect(margin, y, contentWidth, 7.5, "F");
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(8);
-    doc.setTextColor(71, 85, 105);
-    doc.text("Construtora", margin + 2, y + 5);
-    doc.text("Finaliz.", margin + 84, y + 5, { align: "right" });
-    doc.text("Visitorias", margin + 108, y + 5, { align: "right" });
-    doc.text("Efetivo", margin + 130, y + 5, { align: "right" });
-    doc.text("Media", margin + 152, y + 5, { align: "right" });
-    doc.text("Produtiv.", margin + contentWidth - 2, y + 5, { align: "right" });
-    y += 7.5;
-
-    data.resumo_construtoras.forEach((c) => {
-      ensureSpace(8);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text(truncateToWidth(doc, c.construtora, 66), margin + 2, y + 4.8);
-
-      doc.setFont("helvetica", "normal");
-      doc.text(String(c.finalizados), margin + 84, y + 4.8, { align: "right" });
-      doc.text(String(c.visitorias), margin + 108, y + 4.8, { align: "right" });
-      doc.text(String(c.soma_efetivo), margin + 130, y + 4.8, { align: "right" });
-      doc.text(formatDecimal(c.media_efetivo, 2), margin + 152, y + 4.8, { align: "right" });
-
-      doc.setFont("helvetica", "bold");
-      doc.setTextColor(23, 107, 77);
-      doc.text(formatDecimal(c.produtividade, 4), margin + contentWidth - 2, y + 4.8, {
-        align: "right",
-      });
 
       doc.setDrawColor(241, 245, 249);
       doc.line(margin, y + 7, margin + contentWidth, y + 7);

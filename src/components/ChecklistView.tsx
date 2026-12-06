@@ -24,6 +24,7 @@ import {
   normalizeText,
   todayIsoDate,
 } from "../services/checklistClient";
+import { getConstrutoraTheme } from "../utils/construtoraTheme";
 
 interface ChecklistViewProps {
   areas: AreaItem[];
@@ -182,6 +183,11 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     if (!key) return null;
     return areas.find((a) => normalizeArea(a.nome) === key) || null;
   }, [areas, selectedLocalizacao]);
+
+  const selectedAreaTheme = useMemo(
+    () => getConstrutoraTheme(selectedArea?.construtora),
+    [selectedArea?.construtora],
+  );
 
   const availablePoligonais = useMemo(() => {
     const key = normalizeArea(selectedLocalizacao);
@@ -617,6 +623,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   <div className="mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100 z-20 relative">
                     {areaSuggestions.map((area) => {
                       const polyCount = (poligonaisPorArea[normalizeArea(area.nome)] || []).length;
+                      const compTheme = getConstrutoraTheme(area.construtora);
                       return (
                         <button
                           key={area.id}
@@ -624,20 +631,21 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                           onClick={() => handleSelectArea(area)}
                           className="w-full min-h-[48px] px-3.5 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-slate-50 active:bg-slate-100 transition-colors"
                         >
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-1">
                             <div className="text-sm font-semibold text-slate-900 truncate">
                               {area.nome}
                             </div>
-                            <div className="text-xs text-slate-500 truncate">
-                              {area.construtora}
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                <span>{area.construtora}</span>
+                              </span>
                               {polyCount > 0 ? (
-                                <>
-                                  {" "}
-                                  <span aria-hidden="true">·</span>{" "}
-                                  <span className="font-mono-tabular">
-                                    {polyCount} {polyCount === 1 ? "poligonal" : "poligonais"}
-                                  </span>
-                                </>
+                                <span className="font-mono-tabular text-[11px]">
+                                  · {polyCount} {polyCount === 1 ? "poligonal" : "poligonais"}
+                                </span>
                               ) : null}
                             </div>
                           </div>
@@ -671,8 +679,11 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       Escolha a poligonal
                     </span>
                     {selectedArea && (
-                      <span className="text-xs text-slate-500 truncate">
-                        {selectedArea.construtora}
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-xs font-bold shrink-0 ${selectedAreaTheme.badgeClass}`}
+                      >
+                        <span className={`w-2 h-2 rounded-full ${selectedAreaTheme.dotClass}`} />
+                        <span>{selectedArea.construtora}</span>
                       </span>
                     )}
                   </div>
@@ -895,14 +906,20 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
             </div>
           ) : (
             <>
-              {/* Faixa de contexto ativo (sem pílulas) */}
-              <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
-                    <Building2 className="w-3.5 h-3.5 text-[#176b4d]" />
-                    <span>{selectedArea?.construtora || "Construtora não definida"}</span>
+              {/* Faixa de contexto ativo com destaque colorido da construtora */}
+              <div
+                className={`rounded-2xl border px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs ${selectedAreaTheme.accentBorderClass} ${selectedAreaTheme.cardTintClass} bg-white`}
+              >
+                <div className="min-w-0 space-y-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-extrabold tracking-wide ${selectedAreaTheme.badgeClass}`}
+                    >
+                      <Building2 className={`w-3.5 h-3.5 ${selectedAreaTheme.iconClass}`} />
+                      <span>{selectedArea?.construtora || "Construtora não definida"}</span>
+                    </span>
                   </div>
-                  <div className="text-base font-bold text-slate-900 truncate">
+                  <div className="text-base sm:text-lg font-bold text-slate-900 truncate">
                     {selectedLocalizacao} <span className="text-slate-400 font-normal">/</span>{" "}
                     {selectedPoligonal}
                   </div>

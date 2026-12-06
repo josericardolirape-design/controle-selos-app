@@ -32,6 +32,7 @@ import {
 import { db, getMetaValue, queryOfflineServicosSelos, setMetaValue } from "../db/dexieDb";
 import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import { useIsDesktop } from "../hooks/useIsDesktop";
+import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import {
   GasApiError,
   createServicoSeloRow,
@@ -1897,24 +1898,30 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
             {showLocSuggestions && areaSuggestions.length > 0 && (
               <div className="absolute z-20 left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-60 overflow-y-auto divide-y divide-slate-100">
-                {areaSuggestions.map((area) => (
-                  <button
-                    key={area.id}
-                    type="button"
-                    onClick={() => {
-                      setLocalizacaoQuery(area.nome);
-                      setShowLocSuggestions(false);
-                    }}
-                    className="w-full text-left px-3.5 py-3 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 flex items-center justify-between gap-2"
-                  >
-                    <span className="text-sm font-medium text-slate-900 truncate">
-                      {area.nome}
-                    </span>
-                    <span className="text-[11px] text-slate-500 shrink-0">
-                      {area.construtora}
-                    </span>
-                  </button>
-                ))}
+                {areaSuggestions.map((area) => {
+                  const compTheme = getConstrutoraTheme(area.construtora);
+                  return (
+                    <button
+                      key={area.id}
+                      type="button"
+                      onClick={() => {
+                        setLocalizacaoQuery(area.nome);
+                        setShowLocSuggestions(false);
+                      }}
+                      className="w-full text-left px-3.5 py-3 min-h-[44px] hover:bg-slate-50 active:bg-slate-100 flex items-center justify-between gap-2"
+                    >
+                      <span className="text-sm font-medium text-slate-900 truncate">
+                        {area.nome}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${compTheme.badgeClass}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                        <span>{area.construtora}</span>
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3209,27 +3216,33 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
                 {showCreateLocSuggestions && createAreaSuggestions.length > 0 && (
                   <div className="absolute z-40 left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
-                    {createAreaSuggestions.map((area) => (
-                      <button
-                        key={area.id}
-                        type="button"
-                        onClick={() => {
-                          setNewLocalizacao(area.nome);
-                          setNewPoligonal("");
-                          setNewNumeroSelo("");
-                          setPropManuallyEdited(false);
-                          setShowCreateLocSuggestions(false);
-                        }}
-                        className="w-full text-left px-3.5 py-2.5 min-h-[42px] hover:bg-violet-50/70 active:bg-violet-100 flex items-center justify-between gap-2"
-                      >
-                        <span className="text-sm font-medium text-slate-900 truncate">
-                          {area.nome}
-                        </span>
-                        <span className="text-[11px] text-slate-500 shrink-0">
-                          {area.construtora}
-                        </span>
-                      </button>
-                    ))}
+                    {createAreaSuggestions.map((area) => {
+                      const compTheme = getConstrutoraTheme(area.construtora);
+                      return (
+                        <button
+                          key={area.id}
+                          type="button"
+                          onClick={() => {
+                            setNewLocalizacao(area.nome);
+                            setNewPoligonal("");
+                            setNewNumeroSelo("");
+                            setPropManuallyEdited(false);
+                            setShowCreateLocSuggestions(false);
+                          }}
+                          className="w-full text-left px-3.5 py-2.5 min-h-[42px] hover:bg-violet-50/70 active:bg-violet-100 flex items-center justify-between gap-2"
+                        >
+                          <span className="text-sm font-medium text-slate-900 truncate">
+                            {area.nome}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${compTheme.badgeClass}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                            <span>{area.construtora}</span>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>

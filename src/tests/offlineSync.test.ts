@@ -24,6 +24,11 @@ import {
   updateLocalServicoSeloAndEnqueue,
 } from "../services/syncEngine";
 import { groupServicosComAlteracao } from "../utils/servicosReportPdf";
+import {
+  computeControlePrazosSelos,
+  computePrevisoesContrato,
+  computeSelosOrcamentoResumo,
+} from "../utils/executiveAnalytics";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -787,8 +792,12 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     });
 
     expect(resumoFiltrado.resumo.finalizados).toBe(2);
+    expect(resumoFiltrado.resumo.total_selos).toBe(2);
+    expect(resumoFiltrado.resumo.percentual_executado).toBe(100);
     expect(resumoFiltrado.resumo_construtoras).toHaveLength(1);
     expect(resumoFiltrado.resumo_construtoras[0].finalizados).toBe(2);
+    expect(resumoFiltrado.resumo_construtoras[0].total_selos).toBe(2);
+    expect(resumoFiltrado.resumo_construtoras[0].percentual_executado).toBe(100);
     expect(resumoFiltrado.finalizados).toHaveLength(1);
     expect(resumoFiltrado.finalizados[0].numero_selo).toBe("A1");
     expect(resumoFiltrado.finalizados[0].localizacao).toBe("Mustardinha");
@@ -825,6 +834,196 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const snapshot2 = await loadLocalSnapshot(db);
     expect(snapshot2.poligonaisDetalhadas?.[0].poligonal).toBe("Poligonal 1A");
     expect(snapshot2.poligonaisDetalhadas?.[0].qtd_selos_previstos).toBe(55);
+  });
+
+  it("8. Auditoria de teto (R$ 16.200), previsão de término por área/empresa e controle de prazos no celular", () => {
+    const areas: AreaItem[] = [
+      { id: "a1", nome: "Mustardinha", construtora: "Elite", version: 1 },
+      { id: "a2", nome: "Campina do Barreto", construtora: "Multiset", version: 1 },
+    ];
+    const poligonais = [
+      {
+        id: "p1",
+        area_id: "a1",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        qtd_selos_previstos: 10,
+      },
+      {
+        id: "p2",
+        area_id: "a2",
+        localizacao: "Campina do Barreto",
+        poligonal: "1",
+        qtd_selos_previstos: 4,
+      },
+    ];
+    const selos: SeloItem[] = [
+      // Mustardinha: 2 finalizados (duração 10d e 20d -> média 15d), início mais antigo 2026-11-01
+      {
+        id: "s1",
+        numero_selo: "A1",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-01",
+        data_fim: "2026-11-11",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "s2",
+        numero_selo: "A2",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-05",
+        data_fim: "2026-11-25",
+        status: "finalizado",
+        pendencia: "",
+      },
+      // Em andamento em Mustardinha: A3 (25 dias em 2026-12-01 -> Em atraso vs média 15d) e A4 (5 dias -> Dentro do prazo)
+      {
+        id: "s3",
+        numero_selo: "A3",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-06",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s4",
+        numero_selo: "A4",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-26",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const servicos: ServicoSeloItem[] = [
+      {
+        id: "ss-a3-1",
+        rowNumber: 10,
+        colunaG: "1 - Mustardinha",
+        poligonalTratada: "1",
+        localizacaoTratada: "Mustardinha",
+        proprietario: "João Silva",
+        proprietarioColuna: "H",
+        colunaI: "A",
+        colunaJ: "3",
+        seloConcatenado: "A3",
+        chaveConcatenada: "Mustardinha|1|A3",
+        colM: { coluna: "M", titulo: "Tipo", valor: "COBERTURA", valorFormatado: "COBERTURA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "TELHA", valorFormatado: "TELHA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "10000", valorFormatado: "R$ 10.000,00" },
+        colW: { coluna: "W", titulo: "Valor final", valor: 12000, valorFormatado: "R$ 12.000,00" },
+        valorFinal: 12000,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "01/12/2026",
+        logRegistro: "",
+      },
+      {
+        id: "ss-a3-2",
+        rowNumber: 11,
+        colunaG: "1 - Mustardinha",
+        poligonalTratada: "1",
+        localizacaoTratada: "Mustardinha",
+        proprietario: "João Silva",
+        proprietarioColuna: "H",
+        colunaI: "A",
+        colunaJ: "3",
+        seloConcatenado: "A3",
+        chaveConcatenada: "Mustardinha|1|A3",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "REBOCO", valorFormatado: "REBOCO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "5000", valorFormatado: "R$ 5.000,00" },
+        colW: { coluna: "W", titulo: "Valor final", valor: 6500, valorFormatado: "R$ 6.500,00" },
+        valorFinal: 6500,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "01/12/2026",
+        logRegistro: "",
+      },
+      {
+        id: "ss-a4-1",
+        rowNumber: 12,
+        colunaG: "1 - Mustardinha",
+        poligonalTratada: "1",
+        localizacaoTratada: "Mustardinha",
+        proprietario: "Ana Costa",
+        proprietarioColuna: "H",
+        colunaI: "A",
+        colunaJ: "4",
+        seloConcatenado: "A4",
+        chaveConcatenada: "Mustardinha|1|A4",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PINTURA", valorFormatado: "PINTURA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "8000", valorFormatado: "R$ 8.000,00" },
+        colW: { coluna: "W", titulo: "Valor final", valor: 14000, valorFormatado: "R$ 14.000,00" },
+        valorFinal: 14000,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "01/12/2026",
+        logRegistro: "",
+      },
+    ];
+
+    // 1. Auditoria do teto (R$ 16.200,00)
+    const orc = computeSelosOrcamentoResumo({ servicos, selos, areas });
+    expect(orc.totalAuditados).toBe(2);
+    expect(orc.totalConformes).toBe(1);
+    expect(orc.totalAcimaTeto).toBe(1);
+    expect(orc.totalExcedente).toBe(2300);
+    expect(orc.selosAcimaTeto[0].numeroSelo).toBe("A3");
+    expect(orc.selosAcimaTeto[0].valorFinalTotal).toBe(18500);
+    expect(orc.selosAcimaTeto[0].construtora).toBe("Elite");
+
+    // 2. Previsões de área e contrato por empresa (referência 2026-12-01: 30 dias desde 2026-11-01, 2 entregues => 15 d/selo; faltam 8 => 120 dias)
+    const prev = computePrevisoesContrato({
+      areas,
+      poligonais,
+      selos,
+      referenciaHojeIso: "2026-12-01",
+    });
+    const elitePrev = prev.porConstrutora.find((c) => c.construtora === "Elite")!;
+    expect(elitePrev.totalEstimado).toBe(10);
+    expect(elitePrev.finalizados).toBe(2);
+    expect(elitePrev.restantes).toBe(8);
+    expect(elitePrev.tempoMedioExecucaoDias).toBe(15);
+    expect(elitePrev.mediaDiasPorEntrega).toBe(15);
+    expect(elitePrev.diasRestantes).toBe(120);
+    expect(elitePrev.dataPrevisaoIso).toBe("2027-03-31");
+
+    const multisetPrev = prev.porConstrutora.find((c) => c.construtora === "Multiset")!;
+    expect(multisetPrev.totalEstimado).toBe(4);
+    expect(multisetPrev.dataPrevisaoIso).toBeNull();
+
+    // 3. Controle de prazos no celular (média Mustardinha = 15d)
+    const prazos = computeControlePrazosSelos({
+      areas,
+      selos,
+      referenciaHojeIso: "2026-12-01",
+    });
+    expect(prazos.totalEmAndamento).toBe(2);
+    expect(prazos.emAtrasoCount).toBe(1);
+    expect(prazos.dentroPrazoCount).toBe(1);
+    expect(prazos.itens[0].numeroSelo).toBe("A3");
+    expect(prazos.itens[0].statusPrazo).toBe("em_atraso");
+    expect(prazos.itens[0].diferencaDias).toBe(10);
+    expect(prazos.itens[1].numeroSelo).toBe("A4");
+    expect(prazos.itens[1].statusPrazo).toBe("dentro_do_prazo");
   });
 });
 

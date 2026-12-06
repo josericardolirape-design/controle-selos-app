@@ -69,6 +69,8 @@ export interface ResumoGeral {
   inicio: string;
   fim: string;
   finalizados: number;
+  total_selos: number;
+  percentual_executado: number | null;
   visitorias: number;
   media_efetivo: number | null;
   soma_efetivo: number;
@@ -80,6 +82,8 @@ export interface ResumoGeral {
 export interface ResumoConstrutora {
   construtora: string;
   finalizados: number;
+  total_selos: number;
+  percentual_executado: number | null;
   visitorias: number;
   media_efetivo: number | null;
   soma_efetivo: number;
