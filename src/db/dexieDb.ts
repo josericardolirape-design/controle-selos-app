@@ -506,14 +506,29 @@ export async function queryOfflineServicosSelos(
     const rPoly = row.poligonal_normalizada;
     const rSeal = row.selo_normalizado;
 
-    if (locKey && !rLoc.includes(locKey) && !normalizeArea(row.colunaG || "").includes(locKey)) {
+    const matchesLoc =
+      !locKey ||
+      rLoc.includes(locKey) ||
+      normalizeArea(row.colunaG || "").includes(locKey) ||
+      (rLoc.length >= 4 && locKey.includes(rLoc));
+    if (!matchesLoc) {
       continue;
     }
     if (polyKey && rPoly !== polyKey) continue;
     if (sealKey && rSeal !== sealKey) continue;
 
     const crossKey = `${rLoc}::${rPoly}::${rSeal}`;
-    const matchedSelo = selosMap.get(crossKey) || null;
+    let matchedSelo = selosMap.get(crossKey) || null;
+    if (!matchedSelo && rSeal && rLoc.length >= 4) {
+      matchedSelo =
+        allSelos.find(
+          (s) =>
+            s.numero_selo_normalizado === rSeal &&
+            (!rPoly || !s.poligonal_normalizada || s.poligonal_normalizada === rPoly) &&
+            (s.localizacao_normalizada.includes(rLoc) ||
+              (s.localizacao_normalizada.length >= 4 && rLoc.includes(s.localizacao_normalizada))),
+        ) || null;
+    }
     const cruzadoComSelos = Boolean(matchedSelo);
     if (apenasCruzados && !cruzadoComSelos) continue;
 

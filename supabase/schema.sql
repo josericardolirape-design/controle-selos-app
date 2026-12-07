@@ -347,6 +347,16 @@ ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS col_w_valor text NOT NULL DEFAULT '';
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS valor_final numeric(14, 2);
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS laudo text NOT NULL DEFAULT '';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS item_numero text NOT NULL DEFAULT '';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS import_hash text;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_servicos_selos_import_hash
+  ON public.servicos_selos (import_hash)
+  WHERE import_hash IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_servicos_selos_busca
   ON public.servicos_selos (localizacao_normalizada, poligonal_normalizada, selo_normalizado);
@@ -1151,6 +1161,67 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
+-- 7b. Monitor de capacidade de armazenamento do banco (Plano Free 500 MB)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.get_supabase_storage_status()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_db_bytes bigint;
+  v_limit_bytes bigint := 524288000;
+  v_servicos_bytes bigint;
+  v_selos_bytes bigint;
+  v_visitorias_bytes bigint;
+  v_areas_bytes bigint;
+  v_poligonais_bytes bigint;
+  v_sync_log_bytes bigint;
+  v_servicos_count bigint;
+  v_selos_count bigint;
+  v_visitorias_count bigint;
+  v_areas_count bigint;
+  v_poligonais_count bigint;
+  v_sync_log_count bigint;
+BEGIN
+  IF NOT public.is_active_operator() THEN
+    RAISE EXCEPTION 'Acesso negado.';
+  END IF;
+
+  v_db_bytes := pg_database_size(current_database());
+  v_servicos_bytes := coalesce(pg_total_relation_size('public.servicos_selos'), 0);
+  v_selos_bytes := coalesce(pg_total_relation_size('public.selos'), 0);
+  v_visitorias_bytes := coalesce(pg_total_relation_size('public.visitorias'), 0);
+  v_areas_bytes := coalesce(pg_total_relation_size('public.areas'), 0);
+  v_poligonais_bytes := coalesce(pg_total_relation_size('public.poligonais'), 0);
+  v_sync_log_bytes := coalesce(pg_total_relation_size('public.sync_operacoes_log'), 0);
+
+  SELECT count(*) INTO v_servicos_count FROM public.servicos_selos;
+  SELECT count(*) INTO v_selos_count FROM public.selos WHERE deleted_at IS NULL;
+  SELECT count(*) INTO v_visitorias_count FROM public.visitorias WHERE deleted_at IS NULL;
+  SELECT count(*) INTO v_areas_count FROM public.areas;
+  SELECT count(*) INTO v_poligonais_count FROM public.poligonais;
+  SELECT count(*) INTO v_sync_log_count FROM public.sync_operacoes_log;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'db_bytes', v_db_bytes,
+    'limit_bytes', v_limit_bytes,
+    'percent_used', round((v_db_bytes::numeric / v_limit_bytes::numeric) * 100, 2),
+    'tables', jsonb_build_object(
+      'servicos_selos', jsonb_build_object('bytes', v_servicos_bytes, 'count', v_servicos_count),
+      'selos', jsonb_build_object('bytes', v_selos_bytes, 'count', v_selos_count),
+      'visitorias', jsonb_build_object('bytes', v_visitorias_bytes, 'count', v_visitorias_count),
+      'areas', jsonb_build_object('bytes', v_areas_bytes, 'count', v_areas_count),
+      'poligonais', jsonb_build_object('bytes', v_poligonais_bytes, 'count', v_poligonais_count),
+      'sync_operacoes_log', jsonb_build_object('bytes', v_sync_log_bytes, 'count', v_sync_log_count)
+    )
+  );
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
 -- 8. Permissões de acesso para usuários autenticados (necessário além das RLS)
 -- ----------------------------------------------------------------------------
 GRANT USAGE ON SCHEMA public TO authenticated;
@@ -1175,6 +1246,7 @@ GRANT EXECUTE ON FUNCTION
   public.current_user_role(),
   public.is_active_operator(),
   public.is_admin(),
-  public.sync_aplicar_operacao(uuid, text, integer, boolean, jsonb)
+  public.sync_aplicar_operacao(uuid, text, integer, boolean, jsonb),
+  public.get_supabase_storage_status()
 TO authenticated;
 

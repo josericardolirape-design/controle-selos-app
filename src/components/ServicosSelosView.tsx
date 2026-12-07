@@ -65,6 +65,11 @@ const ServicosReportTab = lazy(() =>
     default: m.ServicosReportTab,
   })),
 );
+const ExcelBatchImportTab = lazy(() =>
+  import("./servicos/ExcelBatchImportTab").then((m) => ({
+    default: m.ExcelBatchImportTab,
+  })),
+);
 
 const SERVICOS_CATALOGO_META_KEY = "servicos_catalogo_v2";
 const SELO_TETO_ORCAMENTO = 16200;
@@ -80,6 +85,16 @@ function hasColWData(item: ServicoSeloItem): boolean {
   if (getItemValorFinal(item) !== null) return true;
   const raw = String(item.colW?.valorFormatado || "").trim();
   return Boolean(raw && raw !== "—" && raw !== "-");
+}
+
+function getItemQtdPrevista(item: ServicoSeloItem): number {
+  const qTitle = String(item.colQ?.titulo || "").toLowerCase();
+  const pVal = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado);
+  const qVal = parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
+  if (pVal === null && qVal !== null && (qTitle.includes("quant") || qTitle.includes("qtd"))) {
+    return qVal;
+  }
+  return pVal ?? 0;
 }
 
 interface ServicosSelosViewProps {
@@ -121,6 +136,7 @@ interface ServicosSelosViewProps {
   }) => Promise<ServicoSeloItem>;
   canManageScript?: boolean;
   syncVersion?: number;
+  onBatchSyncComplete?: () => Promise<void> | void;
   onSearchFocusChange?: (focused: boolean) => void;
   initialLookup?: {
     localizacao: string;
@@ -185,11 +201,18 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   onCreateServicoSelo,
   canManageScript = true,
   syncVersion = 0,
+  onBatchSyncComplete,
   onSearchFocusChange,
   initialLookup = null,
 }) => {
   const isDesktop = useIsDesktop();
-  const [viewTab, setViewTab] = useState<"pesquisa" | "relatorio">("pesquisa");
+  const [viewTab, setViewTab] = useState<"pesquisa" | "relatorio" | "importar_excel">("pesquisa");
+
+  useEffect(() => {
+    if (!isDesktop && viewTab === "importar_excel") {
+      setViewTab("pesquisa");
+    }
+  }, [isDesktop, viewTab]);
   const [responsavel, setResponsavel] = useState<string>(
     () => getStoredResponsavelLog() || defaultResponsavel,
   );
@@ -645,7 +668,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         group.totalValorFinal = Math.round((group.totalValorFinal + valW) * 100) / 100;
         group.hasValorFinal = true;
       }
-      const qtdPrev = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado) ?? 0;
+      const qtdPrev = getItemQtdPrevista(item);
       const adicao = Number(item.adicao ?? 0);
       const supressao = Number(item.supressao ?? 0);
       group.totalQtdPrevista = Math.round((group.totalQtdPrevista + qtdPrev) * 100) / 100;
@@ -1561,8 +1584,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Navegação interna: Pesquisa/Lançamentos vs Relatório */}
-      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+      {/* Navegação interna: Pesquisa/Lançamentos, Relatório e Importar Excel (somente PC) */}
+      <div
+        className={`grid gap-1.5 p-1 rounded-2xl bg-slate-200/70 ${
+          isDesktop ? "grid-cols-3" : "grid-cols-2"
+        }`}
+      >
         <button
           type="button"
           onClick={() => setViewTab("pesquisa")}
@@ -1593,6 +1620,21 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </span>
           )}
         </button>
+
+        {isDesktop && (
+          <button
+            type="button"
+            onClick={() => setViewTab("importar_excel")}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+              viewTab === "importar_excel"
+                ? "bg-white text-[#5b21b6] shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4 text-[#5b21b6]" />
+            <span>Importar Excel (PC)</span>
+          </button>
+        )}
       </div>
       {/* Identificação do responsável para registro automático do Log */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
@@ -2358,8 +2400,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                               ? formatCurrencyBRL(valorFinalNum)
                               : item.colW?.valorFormatado || "—"
                             : "";
-                          const qtdPrevNum =
-                            parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado) ?? 0;
+                          const qtdPrevNum = getItemQtdPrevista(item);
                           const qtdFinalItem = Math.max(
                             0,
                             Math.round(
@@ -2466,14 +2507,17 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                                   <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 min-w-0">
                                     <div className="flex items-center justify-between gap-1 mb-0.5">
                                       <span className="text-[10px] font-semibold text-slate-500 truncate">
-                                        {item.colP.titulo || "Qtd prevista"}
+                                        Qtd prevista
                                       </span>
                                       <span className="text-[9px] font-bold text-slate-500 font-mono-tabular">
-                                        P
+                                        {parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado) === null &&
+                                        parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado) !== null
+                                          ? "Q"
+                                          : "P"}
                                       </span>
                                     </div>
                                     <p className="text-sm font-bold text-slate-900 font-mono-tabular break-words">
-                                      {item.colP.valorFormatado || "—"}
+                                      {formatNumInputDisplay(qtdPrevNum)}
                                     </p>
                                   </div>
 
@@ -2570,6 +2614,23 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             reportTotals={reportTotals}
             onEditItem={openEditModal}
             formatNumInputDisplay={formatNumInputDisplay}
+          />
+        </Suspense>
+      )}
+
+      {isDesktop && viewTab === "importar_excel" && (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando importador Excel...
+            </div>
+          }
+        >
+          <ExcelBatchImportTab
+            responsavel={responsavel}
+            isOnline={isOnline}
+            selosReferencia={selosBase}
+            onBatchSyncComplete={onBatchSyncComplete}
           />
         </Suspense>
       )}

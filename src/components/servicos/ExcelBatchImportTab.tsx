@@ -1,0 +1,879 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Database,
+  Download,
+  FileSpreadsheet,
+  FolderUp,
+  HardDrive,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  UploadCloud,
+} from "lucide-react";
+import { getSupabaseClient } from "../../lib/supabaseClient";
+import { formatCurrencyBRL } from "../../services/checklistClient";
+import {
+  type BatchSyncExecutionResult,
+  loadExistingActiveFingerprints,
+  syncVerifiedExcelRowsToSupabase,
+} from "../../services/excelBatchSync";
+import {
+  type SupabaseStorageSnapshot,
+  estimateAdditionalServicosBytes,
+  evaluateStorageCapacity,
+  fetchSupabaseStorageCapacity,
+} from "../../services/supabaseStorageMonitor";
+import type { SeloItem } from "../../types/checklist";
+import {
+  type ExcelParsedServicoRow,
+  type ParsedExcelFileError,
+  buildServicosSelosWorkbookBytes,
+  classifyBatchDuplicates,
+  formatNumberBR,
+  parseExcelFilesBatch,
+} from "../../utils/excelServicosBatch";
+
+const PREVIEW_PAGE_SIZE = 25;
+
+interface ExcelBatchImportTabProps {
+  responsavel: string;
+  isOnline: boolean;
+  selosReferencia: SeloItem[];
+  onBatchSyncComplete?: () => Promise<void> | void;
+}
+
+export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
+  responsavel,
+  isOnline,
+  selosReferencia,
+  onBatchSyncComplete,
+}) => {
+  const supabase = useMemo(() => getSupabaseClient(), []);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+
+  const [storageInfo, setStorageInfo] = useState<SupabaseStorageSnapshot | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [phase, setPhase] = useState<"idle" | "parsing" | "verifying" | "ready" | "syncing" | "done">(
+    "idle",
+  );
+  const [progressText, setProgressText] = useState("");
+  const [progressPct, setProgressPct] = useState(0);
+
+  const [filesProcessed, setFilesProcessed] = useState(0);
+  const [filesWithRows, setFilesWithRows] = useState(0);
+  const [parseErrors, setParseErrors] = useState<ParsedExcelFileError[]>([]);
+  const [showErrorsList, setShowErrorsList] = useState(false);
+  const [verifyWarning, setVerifyWarning] = useState<string | null>(null);
+  const [verifiedOnline, setVerifiedOnline] = useState(false);
+
+  const [allRows, setAllRows] = useState<ExcelParsedServicoRow[]>([]);
+  const [novosRows, setNovosRows] = useState<ExcelParsedServicoRow[]>([]);
+  const [dupBancoRows, setDupBancoRows] = useState<ExcelParsedServicoRow[]>([]);
+  const [dupLoteRows, setDupLoteRows] = useState<ExcelParsedServicoRow[]>([]);
+
+  const [previewFilter, setPreviewFilter] = useState<"novos" | "duplicados" | "todos">("novos");
+  const [previewPage, setPreviewPage] = useState(1);
+  const [exportOnlyNew, setExportOnlyNew] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
+
+  const [syncResult, setSyncResult] = useState<BatchSyncExecutionResult | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute("webkitdirectory", "");
+      folderInputRef.current.setAttribute("directory", "");
+    }
+  }, []);
+
+  const refreshStorageCapacity = useCallback(async () => {
+    if (!supabase || !isOnline) return;
+    setStorageLoading(true);
+    setStorageError(null);
+    try {
+      const snapshot = await fetchSupabaseStorageCapacity(supabase);
+      setStorageInfo(snapshot);
+    } catch (err) {
+      setStorageError(
+        err instanceof Error ? err.message : "Não foi possível consultar a capacidade do Supabase.",
+      );
+    } finally {
+      setStorageLoading(false);
+    }
+  }, [isOnline, supabase]);
+
+  useEffect(() => {
+    void refreshStorageCapacity();
+  }, [refreshStorageCapacity]);
+
+  const handleFilesSelected = useCallback(
+    async (rawList: FileList | File[]) => {
+      const excelFiles = Array.from(rawList).filter((file) => {
+        const lower = file.name.toLowerCase();
+        return (
+          (lower.endsWith(".xlsx") || lower.endsWith(".xls")) &&
+          !file.name.startsWith("~$")
+        );
+      });
+
+      if (excelFiles.length === 0) {
+        setSyncError("Nenhum arquivo Excel (.xlsx ou .xls) válido foi selecionado.");
+        return;
+      }
+
+      setSyncError(null);
+      setSyncResult(null);
+      setVerifyWarning(null);
+      setShowErrorsList(false);
+      setPreviewPage(1);
+      setPhase("parsing");
+      setProgressPct(5);
+      setProgressText(`Preparando leitura de ${excelFiles.length} arquivos...`);
+
+      const parsed = await parseExcelFilesBatch(excelFiles, ({ current, total, fileName }) => {
+        const pct = Math.min(65, Math.round((current / Math.max(1, total)) * 65));
+        setProgressPct(pct);
+        setProgressText(`Lendo arquivo ${current} de ${total}: ${fileName}`);
+      });
+
+      setFilesProcessed(parsed.filesProcessed);
+      setFilesWithRows(parsed.filesWithRows);
+      setParseErrors(parsed.errors);
+
+      if (parsed.rows.length === 0) {
+        setAllRows([]);
+        setNovosRows([]);
+        setDupBancoRows([]);
+        setDupLoteRows([]);
+        setPhase("ready");
+        setProgressPct(100);
+        setProgressText("");
+        return;
+      }
+
+      setPhase("verifying");
+      setProgressPct(70);
+      setProgressText("Verificando registros já ativos no aplicativo e no Supabase...");
+
+      const existing = await loadExistingActiveFingerprints(supabase, (loaded) => {
+        setProgressText(`Verificando duplicidade (${loaded.toLocaleString("pt-BR")} registros ativos)...`);
+      });
+      setVerifiedOnline(existing.verifiedFromSupabase);
+      if (existing.warning) {
+        setVerifyWarning(existing.warning);
+      }
+
+      const classified = classifyBatchDuplicates(parsed.rows, existing.sources);
+      setAllRows(classified.rows);
+      setNovosRows(classified.novos);
+      setDupBancoRows(classified.duplicadosBanco);
+      setDupLoteRows(classified.duplicadosLote);
+      setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
+      setPhase("ready");
+      setProgressPct(100);
+      setProgressText("");
+    },
+    [supabase],
+  );
+
+  const handleReset = () => {
+    setPhase("idle");
+    setAllRows([]);
+    setNovosRows([]);
+    setDupBancoRows([]);
+    setDupLoteRows([]);
+    setParseErrors([]);
+    setFilesProcessed(0);
+    setFilesWithRows(0);
+    setSyncResult(null);
+    setSyncError(null);
+    setVerifyWarning(null);
+    setProgressText("");
+    setProgressPct(0);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    if (folderInputRef.current) folderInputRef.current.value = "";
+  };
+
+  const handleDownloadConvertedXlsx = async () => {
+    const targetRows = exportOnlyNew ? novosRows : allRows;
+    if (targetRows.length === 0) return;
+
+    setExportingXlsx(true);
+    try {
+      const bytes = await buildServicosSelosWorkbookBytes(targetRows);
+      const safeBytes = new Uint8Array(bytes.byteLength);
+      safeBytes.set(bytes);
+      const blob = new Blob([safeBytes.buffer], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const dateSuffix = new Date().toISOString().slice(0, 10);
+      link.href = url;
+      link.download = `servicos_selos_padronizado_${dateSuffix}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
+  const handleSyncToSupabase = async () => {
+    if (!supabase) {
+      setSyncError("Supabase não está configurado neste ambiente.");
+      return;
+    }
+    if (!isOnline) {
+      setSyncError("Conecte-se à internet para sincronizar os novos serviços no Supabase.");
+      return;
+    }
+    if (novosRows.length === 0) return;
+
+    setSyncError(null);
+    setPhase("syncing");
+    setProgressPct(0);
+    setProgressText(`Enviando 0 de ${novosRows.length} novos serviços para o Supabase...`);
+
+    try {
+      const res = await syncVerifiedExcelRowsToSupabase({
+        supabase,
+        rows: novosRows,
+        responsavel,
+        selosReferencia,
+        onProgress: ({ sent, total }) => {
+          const pct = Math.min(100, Math.round((sent / Math.max(1, total)) * 100));
+          setProgressPct(pct);
+          setProgressText(`Sincronizando ${sent} de ${total} serviços no Supabase...`);
+        },
+      });
+
+      setSyncResult(res);
+      if (res.failedChunks > 0 && res.errorMessage) {
+        setSyncError(`Alguns lotes falharam: ${res.errorMessage}`);
+      }
+      setPhase("done");
+      setProgressText("");
+      await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : "Falha ao enviar serviços para o Supabase.",
+      );
+      setPhase("ready");
+      setProgressText("");
+    }
+  };
+
+  const totalDuplicados = dupBancoRows.length + dupLoteRows.length;
+
+  const totalValorNovos = useMemo(
+    () =>
+      Math.round(
+        novosRows.reduce((sum, r) => sum + (Number.isFinite(r.valorFinal) ? r.valorFinal : 0), 0) *
+          100,
+      ) / 100,
+    [novosRows],
+  );
+
+  const filteredPreviewRows = useMemo(() => {
+    if (previewFilter === "novos") return novosRows;
+    if (previewFilter === "duplicados") return [...dupBancoRows, ...dupLoteRows];
+    return allRows;
+  }, [allRows, dupBancoRows, dupLoteRows, novosRows, previewFilter]);
+
+  const totalPreviewPages = Math.max(1, Math.ceil(filteredPreviewRows.length / PREVIEW_PAGE_SIZE));
+  const safePage = Math.min(previewPage, totalPreviewPages);
+  const pagedPreviewRows = useMemo(() => {
+    const start = (safePage - 1) * PREVIEW_PAGE_SIZE;
+    return filteredPreviewRows.slice(start, start + PREVIEW_PAGE_SIZE);
+  }, [filteredPreviewRows, safePage]);
+
+  const projectedCapacity = useMemo(() => {
+    if (!storageInfo || novosRows.length === 0) return null;
+    const addBytes = estimateAdditionalServicosBytes(novosRows.length);
+    return evaluateStorageCapacity(storageInfo.usedBytes + addBytes, storageInfo.limitBytes);
+  }, [novosRows.length, storageInfo]);
+
+  const capacityBarColor =
+    storageInfo?.status === "critico"
+      ? "bg-red-600"
+      : storageInfo?.status === "atencao"
+        ? "bg-amber-500"
+        : "bg-emerald-600";
+
+  const capacityBoxStyle =
+    storageInfo?.status === "critico"
+      ? "border-red-300 bg-red-50/80"
+      : storageInfo?.status === "atencao"
+        ? "border-amber-300 bg-amber-50/80"
+        : "border-slate-200 bg-white";
+
+  return (
+    <div className="space-y-4">
+      {/* 1. Sinalizador de capacidade de armazenamento do Supabase */}
+      <section className={`rounded-2xl border p-4 shadow-sm space-y-3 ${capacityBoxStyle}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                storageInfo?.status === "critico"
+                  ? "bg-red-600 text-white"
+                  : storageInfo?.status === "atencao"
+                    ? "bg-amber-500 text-white"
+                    : "bg-emerald-50 text-[#176b4d]"
+              }`}
+            >
+              <HardDrive className="w-4 h-4" />
+            </span>
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                <span>Capacidade do Banco Supabase (Limite 500 MB)</span>
+                {storageInfo && (
+                  <span
+                    className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                      storageInfo.status === "critico"
+                        ? "bg-red-600 text-white"
+                        : storageInfo.status === "atencao"
+                          ? "bg-amber-600 text-white"
+                          : "bg-emerald-100 text-emerald-800"
+                    }`}
+                  >
+                    {storageInfo.status === "critico"
+                      ? "Limite próximo!"
+                      : storageInfo.status === "atencao"
+                        ? "Atenção ao espaço"
+                        : "Capacidade normal"}
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-600">
+                {storageInfo
+                  ? `${storageInfo.usedMb.toFixed(1).replace(".", ",")} MB usados de ${storageInfo.limitMb} MB (${storageInfo.percentUsed.toFixed(1).replace(".", ",")}%) · ${storageInfo.counts.servicos_selos.toLocaleString("pt-BR")} serviços gravados · ~${storageInfo.estimatedRemainingServicosRows.toLocaleString("pt-BR")} linhas livres estimadas`
+                  : isOnline
+                    ? "Verificando armazenamento disponível no Supabase..."
+                    : "Conecte-se à internet para consultar a capacidade do Supabase."}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void refreshStorageCapacity()}
+            disabled={storageLoading || !isOnline || !supabase}
+            className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? "animate-spin" : ""}`} />
+            <span>Atualizar</span>
+          </button>
+        </div>
+
+        {storageInfo && (
+          <>
+            <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${capacityBarColor}`}
+                style={{ width: `${Math.min(100, Math.max(2, storageInfo.percentUsed))}%` }}
+              />
+            </div>
+
+            {storageInfo.status !== "ok" && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-start gap-2 ${
+                  storageInfo.status === "critico"
+                    ? "bg-red-100/80 border-red-300 text-red-950"
+                    : "bg-amber-100/80 border-amber-300 text-amber-950"
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {storageInfo.status === "critico"
+                    ? "Seu plano gratuito do Supabase (500 MB) está muito próximo do limite. Avalie arquivar registros antigos ou fazer upgrade antes de grandes importações."
+                    : "Seu banco Supabase ultrapassou 75% do limite de 500 MB. Acompanhe o espaço restante antes de enviar novos grandes lotes."}
+                </span>
+              </div>
+            )}
+
+            {projectedCapacity && projectedCapacity.status !== "ok" && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2">
+                <Database className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                <span>
+                  Projeção após este lote ({novosRows.length.toLocaleString("pt-BR")} linhas):{" "}
+                  <strong>
+                    ~{projectedCapacity.usedMb.toFixed(1).replace(".", ",")} MB (
+                    {projectedCapacity.percentUsed.toFixed(1).replace(".", ",")}%)
+                  </strong>
+                  .
+                </span>
+              </div>
+            )}
+
+            {storageInfo.source === "estimated_counts" && (
+              <p className="text-[11px] text-slate-500">
+                Medição estimada pela quantidade de registros. Para medição exata do Postgres em
+                bytes, aplique a atualização do arquivo <code>supabase/schema.sql</code> no SQL
+                Editor do Supabase.
+              </p>
+            )}
+          </>
+        )}
+
+        {storageError && (
+          <p className="text-xs text-red-700 font-medium">{storageError}</p>
+        )}
+      </section>
+
+      {/* 2. Área de Upload em Lote (Milhares de arquivos Excel) */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+              <FileSpreadsheet className="w-5 h-5 text-[#5b21b6] shrink-0" />
+              <span>Upload em Lote de Planilhas Excel (PC)</span>
+            </h1>
+            <p className="text-xs text-slate-600 mt-1">
+              Converta múltiplos arquivos (ou uma pasta inteira) para o padrão{" "}
+              <strong>serviços selos</strong> adicionando automaticamente as colunas{" "}
+              <strong>T (Adição), U (Supressão), V (Saldo = Q+T-U), W (Valor final = V*R)</strong>{" "}
+              e <strong>X (Log)</strong>, verifique duplicidades contra o aplicativo e sincronize no
+              Supabase. Disponível para todos os usuários no PC.
+            </p>
+          </div>
+          {allRows.length > 0 && (
+            <button
+              type="button"
+              onClick={handleReset}
+              disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Limpar lote</span>
+            </button>
+          )}
+        </div>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept=".xlsx,.xls"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleFilesSelected(e.target.files);
+            }
+          }}
+        />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          accept=".xlsx,.xls"
+          className="hidden"
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              void handleFilesSelected(e.target.files);
+            }
+          }}
+        />
+
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDragging(false);
+            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              void handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+          className={`rounded-2xl border-2 border-dashed p-6 text-center transition-colors space-y-3 ${
+            isDragging
+              ? "border-[#5b21b6] bg-violet-50/70"
+              : "border-slate-300 bg-slate-50/60 hover:border-slate-400"
+          }`}
+        >
+          <div className="w-12 h-12 rounded-2xl bg-violet-100 text-[#5b21b6] flex items-center justify-center mx-auto">
+            <UploadCloud className="w-6 h-6" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-slate-900">
+              Arraste centenas ou milhares de arquivos .xlsx / .xls aqui
+            </p>
+            <p className="text-xs text-slate-500">
+              Ou selecione os arquivos manualmente ou uma pasta completa do seu computador.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+              onClick={() => fileInputRef.current?.click()}
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-60 text-white text-xs font-bold flex items-center gap-2"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>Selecionar arquivos (.xlsx)</span>
+            </button>
+            <button
+              type="button"
+              disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+              onClick={() => folderInputRef.current?.click()}
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-violet-300 bg-white hover:bg-violet-50 disabled:opacity-60 text-[#5b21b6] text-xs font-bold flex items-center gap-2"
+            >
+              <FolderUp className="w-4 h-4" />
+              <span>Selecionar pasta inteira</span>
+            </button>
+          </div>
+        </div>
+
+        {(phase === "parsing" || phase === "verifying" || phase === "syncing") && (
+          <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#5b21b6]">
+              <span>{progressText || "Processando..."}</span>
+              <span className="font-mono-tabular">{progressPct}%</span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-violet-200 overflow-hidden">
+              <div
+                className="h-full bg-[#5b21b6] transition-all duration-200"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {verifyWarning && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+            {verifyWarning}
+          </div>
+        )}
+
+        {syncError && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 font-medium">
+            {syncError}
+          </div>
+        )}
+
+        {syncResult && (
+          <div className="rounded-2xl border border-emerald-300 bg-emerald-50/85 p-4 flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="text-xs text-emerald-950 space-y-1">
+              <p className="font-bold text-sm">
+                Sincronização concluída no Supabase!
+              </p>
+              <p>
+                <strong>{syncResult.insertedCount.toLocaleString("pt-BR")}</strong> novos serviços
+                gravados no Supabase e atualizados no aplicativo.
+                {syncResult.skippedByConstraintCount > 0 && (
+                  <>
+                    {" "}
+                    ({syncResult.skippedByConstraintCount.toLocaleString("pt-BR")} já existentes
+                    foram ignorados pelo banco.)
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 3. Resultado da leitura, prevenção de duplicidade, exportação .xlsx e envio */}
+      {filesProcessed > 0 && (
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Pré-verificação e Padronização (serviços selos)
+              </h2>
+              <p className="text-xs text-slate-500">
+                {verifiedOnline
+                  ? "Duplicidade conferida diretamente contra os registros ativos do Supabase e cache local."
+                  : "Duplicidade conferida contra os registros locais do aplicativo."}
+              </p>
+            </div>
+
+            {parseErrors.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowErrorsList((v) => !v)}
+                className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1"
+              >
+                {parseErrors.length}{" "}
+                {parseErrors.length === 1 ? "arquivo ignorado" : "arquivos ignorados"}
+              </button>
+            )}
+          </div>
+
+          {showErrorsList && parseErrors.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 max-h-40 overflow-y-auto text-xs text-amber-950 space-y-1">
+              {parseErrors.map((err, idx) => (
+                <div key={`${err.fileName}-${idx}`}>
+                  <strong>{err.fileName}:</strong> {err.message}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* KPIs do lote */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
+              <span className="text-[11px] font-semibold text-slate-500 block">
+                Arquivos processados
+              </span>
+              <span className="text-base font-extrabold text-slate-900 font-mono-tabular">
+                {filesWithRows.toLocaleString("pt-BR")} / {filesProcessed.toLocaleString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2.5">
+              <span className="text-[11px] font-semibold text-emerald-700 block">
+                Novos para enviar
+              </span>
+              <span className="text-base font-extrabold text-emerald-900 font-mono-tabular">
+                {novosRows.length.toLocaleString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5">
+              <span className="text-[11px] font-semibold text-amber-800 block">
+                Já ativos / duplicados
+              </span>
+              <span className="text-base font-extrabold text-amber-950 font-mono-tabular">
+                {totalDuplicados.toLocaleString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3 py-2.5">
+              <span className="text-[11px] font-semibold text-[#5b21b6] block">
+                Valor final novos (Col W)
+              </span>
+              <span className="text-base font-extrabold text-slate-900 font-mono-tabular">
+                {formatCurrencyBRL(totalValorNovos)}
+              </span>
+            </div>
+          </div>
+
+          {totalDuplicados > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
+              <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                <strong>Prevenção de duplicidade ativa:</strong> {dupBancoRows.length.toLocaleString("pt-BR")}{" "}
+                {dupBancoRows.length === 1 ? "item já existe" : "itens já existem"} no Supabase/aplicativo
+                {dupLoteRows.length > 0
+                  ? ` e ${dupLoteRows.length.toLocaleString("pt-BR")} estavam repetidos dentro deste lote`
+                  : ""}
+                . Eles serão ignorados automaticamente no envio.
+              </span>
+            </div>
+          )}
+
+          {/* Barra de ações: Baixar Excel convertido + Sincronizar no Supabase */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-100">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                disabled={allRows.length === 0 || exportingXlsx || (exportOnlyNew && novosRows.length === 0)}
+                onClick={() => void handleDownloadConvertedXlsx()}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-xs font-bold flex items-center gap-2"
+              >
+                <Download className="w-4 h-4 text-[#5b21b6]" />
+                <span>
+                  {exportingXlsx
+                    ? "Gerando Excel..."
+                    : "Baixar Excel convertido (.xlsx com T–X e fórmulas)"}
+                </span>
+              </button>
+
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={exportOnlyNew}
+                  onChange={(e) => setExportOnlyNew(e.target.checked)}
+                  className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+                />
+                <span>Exportar somente novos</span>
+              </label>
+            </div>
+
+            <button
+              type="button"
+              disabled={
+                novosRows.length === 0 ||
+                !isOnline ||
+                !supabase ||
+                phase === "syncing" ||
+                phase === "done"
+              }
+              onClick={() => void handleSyncToSupabase()}
+              className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-sm"
+            >
+              <Database className="w-4 h-4" />
+              <span>
+                {phase === "syncing"
+                  ? "Sincronizando..."
+                  : phase === "done"
+                    ? "Sincronizado no Supabase"
+                    : `Sincronizar ${novosRows.length.toLocaleString("pt-BR")} novos no Supabase`}
+              </span>
+            </button>
+          </div>
+
+          {/* Filtros e pré-visualização paginada (25 itens/página) */}
+          {allRows.length > 0 && (
+            <div className="space-y-3 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex rounded-xl bg-slate-100 p-1 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewFilter("novos");
+                      setPreviewPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                      previewFilter === "novos"
+                        ? "bg-white text-emerald-800 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Novos ({novosRows.length.toLocaleString("pt-BR")})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewFilter("duplicados");
+                      setPreviewPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                      previewFilter === "duplicados"
+                        ? "bg-white text-amber-800 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Duplicados ({totalDuplicados.toLocaleString("pt-BR")})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewFilter("todos");
+                      setPreviewPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                      previewFilter === "todos"
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    Todos ({allRows.length.toLocaleString("pt-BR")})
+                  </button>
+                </div>
+
+                {filteredPreviewRows.length > PREVIEW_PAGE_SIZE && (
+                  <div className="flex items-center gap-2 text-xs text-slate-600">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                      className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <span className="font-mono-tabular font-semibold">
+                      Página {safePage} de {totalPreviewPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPreviewPages}
+                      onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
+                      className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 disabled:opacity-40"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                      <th className="px-3 py-2">Selo / Laudo</th>
+                      <th className="px-3 py-2">Localização / Pol.</th>
+                      <th className="px-3 py-2">Serviço (Col O)</th>
+                      <th className="px-3 py-2 text-right">Qtd (Q)</th>
+                      <th className="px-3 py-2 text-right">Saldo (V)</th>
+                      <th className="px-3 py-2 text-right">Valor final (W)</th>
+                      <th className="px-3 py-2">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {pagedPreviewRows.map((row, idx) => (
+                      <tr key={`${row.sourceFile}-${row.sourceRow}-${idx}`} className="hover:bg-slate-50/70">
+                        <td className="px-3 py-2 align-top whitespace-nowrap">
+                          <div className="font-bold text-slate-900">
+                            {row.seloConcatenado || "—"}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {row.laudo ? `Laudo ${row.laudo}` : row.sourceFile}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 align-top">
+                          <div className="font-semibold text-slate-800">
+                            {row.localizacaoTratada || "—"}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {row.poligonalTratada ? `Pol. ${row.poligonalTratada}` : ""}
+                            {row.titular ? ` · ${row.titular}` : ""}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 align-top max-w-xs">
+                          <div className="text-[10px] font-bold text-[#5b21b6] uppercase">
+                            {row.tipoServico}
+                          </div>
+                          <div className="text-slate-800 line-clamp-2">{row.servico}</div>
+                        </td>
+                        <td className="px-3 py-2 align-top text-right font-mono-tabular whitespace-nowrap">
+                          {formatNumberBR(row.quantidade, 3)} {row.unidadeMedida}
+                        </td>
+                        <td className="px-3 py-2 align-top text-right font-mono-tabular whitespace-nowrap">
+                          {formatNumberBR(row.saldo, 3)}
+                        </td>
+                        <td className="px-3 py-2 align-top text-right font-mono-tabular font-bold text-slate-900 whitespace-nowrap">
+                          {formatCurrencyBRL(row.valorFinal)}
+                        </td>
+                        <td className="px-3 py-2 align-top whitespace-nowrap">
+                          {row.duplicateStatus === "novo" ? (
+                            <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]">
+                              Novo
+                            </span>
+                          ) : row.duplicateStatus === "duplicado_banco" ? (
+                            <span className="inline-flex px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 font-bold text-[11px]">
+                              Já ativo
+                            </span>
+                          ) : (
+                            <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 font-bold text-[11px]">
+                              Repetido lote
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};

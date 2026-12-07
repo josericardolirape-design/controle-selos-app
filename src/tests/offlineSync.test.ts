@@ -33,6 +33,15 @@ import {
 } from "../utils/executiveAnalytics";
 import { buildPrazosPdf, buildTetoOrcamentoPdf } from "../utils/resumoPdf";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
+import {
+  buildServicosSelosWorkbookBytes,
+  classifyBatchDuplicates,
+  parseServicosRowsFromMatrix,
+} from "../utils/excelServicosBatch";
+import {
+  SUPABASE_FREE_LIMIT_BYTES,
+  evaluateStorageCapacity,
+} from "../services/supabaseStorageMonitor";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -1441,6 +1450,144 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     // Prefixo parcial por último
     expect(matches[2].selo.id).toBe("s-prefix");
   });
+
+  it("converte planilha Excel (modelo Laudo) para serviços selos com colunas T-X, fórmulas e evita duplicidade", async () => {
+    const matrix: unknown[][] = [
+      ["Planilha de serviços — Laudo 6027"],
+      [],
+      [
+        "Laudo",
+        "Data visita",
+        "Titular",
+        "CPF",
+        "Município",
+        "Núcleo",
+        "Poligonal",
+        "Setor",
+        "Quadra",
+        "Unidade",
+        "Lote",
+        "Item",
+        "Tipo de serviço",
+        "Código SINAPI",
+        "Serviço",
+        "Unidade medida",
+        "Quantidade",
+        "Preço unitário",
+        "Valor total",
+      ],
+      [
+        "6027",
+        "04/11/2025",
+        "Adriana Laurentino Pereira",
+        "033.797.734-84",
+        "RECIFE",
+        "Passarinho",
+        "2 — Alto da Bica",
+        "2",
+        "I",
+        "18",
+        "448415996",
+        "1",
+        "FACHADA",
+        "COMP.11",
+        "PLACA DE IDENTIFICAÇÃO",
+        "UN",
+        "1,000",
+        "26,49",
+        "26,49",
+      ],
+      [
+        "6027",
+        "04/11/2025",
+        "Adriana Laurentino Pereira",
+        "033.797.734-84",
+        "RECIFE",
+        "Passarinho",
+        "2 — Alto da Bica",
+        "2",
+        "I",
+        "18",
+        "448415996",
+        "2",
+        "PINTURA EM PAREDES EXTERNAS",
+        "88489",
+        "PINTURA LÁTEX ACRÍLICA PREMIUM",
+        "M²",
+        "15,000",
+        "16,43",
+        "246,45",
+      ],
+    ];
+
+    const parsedFile1 = parseServicosRowsFromMatrix(matrix, "laudo_6027.xlsx");
+    expect(parsedFile1).toHaveLength(2);
+    expect(parsedFile1[0].poligonalTratada).toBe("2");
+    expect(parsedFile1[0].localizacaoTratada).toBe("Alto da Bica");
+    expect(parsedFile1[0].seloConcatenado).toBe("I18");
+    expect(parsedFile1[0].adicao).toBe(0);
+    expect(parsedFile1[0].supressao).toBe(0);
+    expect(parsedFile1[0].saldo).toBe(1);
+    expect(parsedFile1[0].valorFinal).toBe(26.49);
+    expect(parsedFile1[1].saldo).toBe(15);
+    expect(parsedFile1[1].valorFinal).toBe(246.45);
+
+    // Simula que o item 1 já está ativo no Supabase/app e que o mesmo arquivo foi selecionado 2x no lote
+    const parsedFile2 = parseServicosRowsFromMatrix(matrix, "laudo_6027_copia.xlsx");
+    const classified = classifyBatchDuplicates(
+      [...parsedFile1, ...parsedFile2],
+      [
+        {
+          localizacao_tratada: "Alto da Bica",
+          poligonal_tratada: "2",
+          selo_concatenado: "I18",
+          col_m_valor: "FACHADA",
+          col_o_valor: "PLACA DE IDENTIFICAÇÃO",
+          col_p_titulo: "Unidade medida",
+          col_p_valor: "UN",
+          col_q_titulo: "Quantidade",
+          col_q_valor: "1",
+        },
+      ],
+    );
+
+    // Item 1 (arquivo 1 e cópia) -> duplicado no banco; Item 2 (arquivo 1) -> novo; Item 2 (cópia) -> duplicado no lote
+    expect(classified.novos).toHaveLength(1);
+    expect(classified.novos[0].servico).toBe("PINTURA LÁTEX ACRÍLICA PREMIUM");
+    expect(classified.duplicadosBanco).toHaveLength(2);
+    expect(classified.duplicadosLote).toHaveLength(1);
+
+    // Verifica que a exportação .xlsx gera aba 'serviços selos' com colunas T-X e fórmulas reais nas colunas V e W
+    const bytes = await buildServicosSelosWorkbookBytes(classified.novos);
+    const XLSX = await import("xlsx");
+    const wb = XLSX.read(bytes, { type: "array" });
+    expect(wb.SheetNames).toContain("serviços selos");
+    const ws = wb.Sheets["serviços selos"];
+    expect(ws.T1.v).toBe("Adição");
+    expect(ws.U1.v).toBe("Supressão");
+    expect(ws.V1.v).toBe("Saldo");
+    expect(ws.W1.v).toBe("Valor final");
+    expect(ws.X1.v).toBe("Log alteração");
+    expect(ws.V2.f).toBe("Q2+T2-U2");
+    expect(ws.W2.f).toBe("V2*R2");
+    expect(ws.W2.v).toBeCloseTo(246.45, 2);
+  });
+
+  it("sinaliza corretamente os limites de capacidade de 500 MB do Supabase", () => {
+    const ok = evaluateStorageCapacity(120 * 1024 * 1024, SUPABASE_FREE_LIMIT_BYTES);
+    expect(ok.status).toBe("ok");
+    expect(ok.percentUsed).toBeCloseTo(24, 1);
+
+    const warn = evaluateStorageCapacity(390 * 1024 * 1024, SUPABASE_FREE_LIMIT_BYTES);
+    expect(warn.status).toBe("atencao");
+    expect(warn.percentUsed).toBeCloseTo(78, 1);
+
+    const crit = evaluateStorageCapacity(465 * 1024 * 1024, SUPABASE_FREE_LIMIT_BYTES);
+    expect(crit.status).toBe("critico");
+    expect(crit.percentUsed).toBeCloseTo(93, 1);
+    expect(crit.estimatedRemainingServicosRows).toBeGreaterThan(0);
+  });
 });
+
 
 

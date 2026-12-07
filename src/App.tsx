@@ -912,6 +912,7 @@ export default function App() {
               onCreateServicoSelo={handleCreateServicoSelo}
               canManageScript={canManageAdmin}
               syncVersion={syncVersion}
+              onBatchSyncComplete={refreshFromDexie}
               onSearchFocusChange={setIsLocationSearching}
               initialLookup={servicosLookupTarget}
             />
