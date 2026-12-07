@@ -42,6 +42,12 @@ import {
   SUPABASE_FREE_LIMIT_BYTES,
   evaluateStorageCapacity,
 } from "../services/supabaseStorageMonitor";
+import {
+  buildCommunityMappings,
+  isR2LoteSheetName,
+  parseAcompanhamentoRowsFromMatrix,
+  reconcileAcompanhamentoSelos,
+} from "../utils/acompanhamentoSelosBatch";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -1586,6 +1592,229 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(crit.status).toBe("critico");
     expect(crit.percentUsed).toBeCloseTo(93, 1);
     expect(crit.estimatedRemainingServicosRows).toBeGreaterThan(0);
+  });
+
+  it("concilia planilha RNL2 (abas R2 LOTE): filtra datas, faz De-Para de comunidades, ignora poligonal errada e preserva regra do app", () => {
+    expect(isR2LoteSheetName("R2 LOTE 1")).toBe(true);
+    expect(isR2LoteSheetName("R2 LOTE 2")).toBe(true);
+    expect(isR2LoteSheetName("RNL2 - CONTROLE GERAL")).toBe(false);
+
+    // Simula matriz da aba R2 LOTE 2 com colunas ocultas I..L entre H (UNIDADE) e M (DATA DE INÍCIO)
+    const matrix: unknown[][] = [
+      ["REFORMA NO LAR II - LOTE 02"],
+      ["DADOS", "", "", "", "", "", "", "", "", "", "", "", "STATUS OBRA"],
+      [
+        "LOTE / SETOR",
+        "CONSTRUTOR",
+        "COMUNIDADE",
+        "SELO",
+        "POLIGONAL",
+        "SETOR",
+        "QUADRA",
+        "UNIDADE",
+        "",
+        "",
+        "",
+        "",
+        "DATA DE INÍCIO",
+        "DATA DE CONCLUSÃO",
+        "PRAZO",
+        "STATUS",
+      ],
+      // 1. Igual ao app (A1 na Favela de Plástico, mas planilha com poligonal errada "9")
+      ["2", "ELITE", "Favela de Plástico / Res. Dois Irmãos", "A1", "9", "5", "A", "1", "", "", "", "", "10/06/2026", "23/07/2026", "", "Finalizada"],
+      // 2. Complemento de conclusão (A3 no app está em_andamento sem data_fim)
+      ["2", "ELITE", "Favela de Plástico / Res. Dois Irmãos", "A3", "1", "5", "A", "3", "", "", "", "", "26/05/2026", "23/07/2026", "", "Finalizada"],
+      // 3. Divergente (O1 no app tem outra data_inicio -> app prevalece por padrão)
+      ["2", "ELITE", "Alto da Telha", "O1", "1", "5", "O", "1", "", "", "", "", "01/08/2026", "", "", "Em execução"],
+      // 4. Novo selo com apenas data de conclusão preenchida
+      ["2", "ELITE", "Alto da Telha", "F9", "2", "5", "F", "9", "", "", "", "", "", "15/10/2026", "", "Finalizada"],
+      // 5. Sem data de início nem conclusão -> deve ser descartado
+      ["2", "ELITE", "Alto da Telha", "F10", "2", "5", "F", "10", "", "", "", "", "", "", "", "Não iniciada"],
+      // 6. Selo repetido em 2 poligonais da mesma área (ambíguo se poligonal da planilha não bater)
+      ["2", "ELITE", "Alto da Telha", "B1", "8", "5", "B", "1", "", "", "", "", "12/09/2026", "", "", "Em execução"],
+    ];
+
+    const parsed = parseAcompanhamentoRowsFromMatrix(matrix, "R2 LOTE 2");
+    expect(parsed.totalScannedRows).toBe(6);
+    expect(parsed.skippedNoDatesCount).toBe(1);
+    expect(parsed.rows).toHaveLength(5);
+    expect(parsed.rows.find((r) => r.selo === "F9")?.somenteConclusao).toBe(true);
+
+    const areas: AreaItem[] = [
+      { id: "area-fp", nome: "Favela de plástico - Corrego Genipapo", construtora: "Elite", version: 1 },
+      { id: "area-at", nome: "Alto da Telha", construtora: "Elite", version: 1 },
+    ];
+    const poligonaisPorArea: Record<string, string[]> = {
+      "favela de plastico - corrego genipapo": ["Poligonal 1"],
+      "alto da telha": ["Poligonal 1", "Poligonal 2"],
+    };
+    const selos: SeloItem[] = [
+      {
+        id: "s-a1",
+        area_id: "area-fp",
+        numero_selo: "A1",
+        localizacao: "Favela de plástico - Corrego Genipapo",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-06-10",
+        data_fim: "2026-07-23",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "s-a3",
+        area_id: "area-fp",
+        numero_selo: "A3",
+        localizacao: "Favela de plástico - Corrego Genipapo",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-05-26",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-o1",
+        area_id: "area-at",
+        numero_selo: "O1",
+        localizacao: "Alto da Telha",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-07-15",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-b1-p1",
+        area_id: "area-at",
+        numero_selo: "B1",
+        localizacao: "Alto da Telha",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-09-12",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-b1-p2",
+        area_id: "area-at",
+        numero_selo: "B1",
+        localizacao: "Alto da Telha",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-09-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const mappings = buildCommunityMappings({
+      rows: parsed.rows,
+      areas,
+      savedAliases: {},
+    });
+    const fpMap = mappings.find((m) => m.comunidadePlanilha.includes("Favela de Plástico"))!;
+    expect(fpMap.mappedAreaName).toBe("Favela de plástico - Corrego Genipapo");
+    expect(fpMap.confidence).toBe("sugerido");
+
+    const mapDict: Record<string, string | null> = {};
+    for (const m of mappings) mapDict[m.comunidadeKey] = m.mappedAreaName;
+
+    const reconciled = reconcileAcompanhamentoSelos({
+      rows: parsed.rows,
+      areas,
+      poligonaisPorArea,
+      selos,
+      communityMappingByKey: mapDict,
+    });
+
+    const rowA1 = reconciled.find((r) => r.selo === "A1")!;
+    expect(rowA1.reconciliationStatus).toBe("igual_app");
+    expect(rowA1.poligonalFinal).toBe("Poligonal 1");
+    expect(rowA1.poligonalDivergente).toBe(true);
+    expect(rowA1.selectedForSync).toBe(false);
+
+    const rowA3 = reconciled.find((r) => r.selo === "A3")!;
+    expect(rowA3.reconciliationStatus).toBe("complemento_conclusao");
+    expect(rowA3.effectiveDataFim).toBe("2026-07-23");
+    expect(rowA3.selectedForSync).toBe(false);
+
+    const rowO1 = reconciled.find((r) => r.selo === "O1")!;
+    expect(rowO1.reconciliationStatus).toBe("divergente_app_prevalece");
+    expect(rowO1.effectiveDataInicio).toBe("2026-07-15");
+    expect(rowO1.selectedForSync).toBe(false);
+
+    const rowF9 = reconciled.find((r) => r.selo === "F9")!;
+    expect(rowF9.reconciliationStatus).toBe("novo_no_app");
+    expect(rowF9.poligonalFinal).toBe("Poligonal 2");
+    expect(rowF9.effectiveDataInicio).toBe("2026-10-15");
+    expect(rowF9.effectiveDataFim).toBe("2026-10-15");
+    expect(rowF9.selectedForSync).toBe(true);
+
+    const rowB1 = reconciled.find((r) => r.selo === "B1")!;
+    expect(rowB1.reconciliationStatus).toBe("ambiguo_poligonal");
+    expect(rowB1.candidateSelos).toHaveLength(2);
+    expect(rowB1.selectedForSync).toBe(false);
+
+    // Após escolher manualmente a Poligonal 1 para B1, desambigua e reconhece igual_app
+    const resolvedB1 = reconcileAcompanhamentoSelos({
+      rows: parsed.rows,
+      areas,
+      poligonaisPorArea,
+      selos,
+      communityMappingByKey: mapDict,
+      polyOverrideByRowKey: { [rowB1.rowKey]: "Poligonal 1" },
+    }).find((r) => r.selo === "B1")!;
+    expect(resolvedB1.reconciliationStatus).toBe("igual_app");
+    expect(resolvedB1.poligonalFinal).toBe("Poligonal 1");
+  });
+
+  it("queryOfflineServicosSelos cruza corretamente '1' com 'Poligonal 1' e variações de hífen", async () => {
+    const { db } = makeTestHarness();
+    await db.selos.put(
+      toSeloRecord({
+        id: "s-avenca-a2",
+        numero_selo: "A2",
+        localizacao: "Avenca - Alto José Pinho",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-11-20",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      }),
+    );
+    await db.servicos_selos.put(
+      toServicoSeloRecord({
+        id: "ss-avenca-1",
+        rowNumber: 20,
+        colunaG: "1 — Avenca - Alto José Pinho",
+        poligonalTratada: "Poligonal 1",
+        localizacaoTratada: "Avenca - Alto José Pinho",
+        proprietario: "José",
+        colunaI: "A",
+        colunaJ: "2",
+        seloConcatenado: "A2",
+        chaveConcatenada: "Avenca - Alto José Pinho|1|A2",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PINTURA", valorFormatado: "PINTURA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "10", valorFormatado: "10" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "500", valorFormatado: "500" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      }),
+    );
+
+    const res = await queryOfflineServicosSelos(db, {
+      localizacao: "Avenca- Alto José Pinho",
+      poligonal: "1",
+      selo: "A2",
+      apenasCruzados: true,
+    });
+    expect(res.itens).toHaveLength(1);
+    expect(res.itens[0].id).toBe("ss-avenca-1");
   });
 });
 

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   Download,
   FileSpreadsheet,
   FolderUp,
+  GitCompareArrows,
   HardDrive,
   RefreshCw,
   ShieldCheck,
@@ -27,7 +28,7 @@ import {
   evaluateStorageCapacity,
   fetchSupabaseStorageCapacity,
 } from "../../services/supabaseStorageMonitor";
-import type { SeloItem } from "../../types/checklist";
+import type { AreaItem, SeloItem } from "../../types/checklist";
 import {
   type ExcelParsedServicoRow,
   type ParsedExcelFileError,
@@ -37,12 +38,20 @@ import {
   parseExcelFilesBatch,
 } from "../../utils/excelServicosBatch";
 
+const AcompanhamentoSelosImportTab = lazy(() =>
+  import("./AcompanhamentoSelosImportTab").then((m) => ({
+    default: m.AcompanhamentoSelosImportTab,
+  })),
+);
+
 const PREVIEW_PAGE_SIZE = 25;
 
 interface ExcelBatchImportTabProps {
   responsavel: string;
   isOnline: boolean;
   selosReferencia: SeloItem[];
+  areas?: AreaItem[];
+  poligonaisPorArea?: Record<string, string[]>;
   onBatchSyncComplete?: () => Promise<void> | void;
 }
 
@@ -50,11 +59,16 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   responsavel,
   isOnline,
   selosReferencia,
+  areas = [],
+  poligonaisPorArea = {},
   onBatchSyncComplete,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const [importMode, setImportMode] = useState<"servicos_laudo" | "acompanhamento_selos">(
+    "servicos_laudo",
+  );
 
   const [storageInfo, setStorageInfo] = useState<SupabaseStorageSnapshot | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
@@ -431,8 +445,56 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         )}
       </section>
 
-      {/* 2. Área de Upload em Lote (Milhares de arquivos Excel) */}
-      <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+      {/* Seletor do modelo de planilha Excel para importação no PC */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 shadow-sm grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => setImportMode("servicos_laudo")}
+          className={`min-h-[42px] px-3 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+            importMode === "servicos_laudo"
+              ? "bg-[#5b21b6] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-50"
+          }`}
+        >
+          <FileSpreadsheet className="w-4 h-4 shrink-0" />
+          <span className="truncate">Serviços por Laudo (Cols T–X)</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setImportMode("acompanhamento_selos")}
+          className={`min-h-[42px] px-3 py-2 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+            importMode === "acompanhamento_selos"
+              ? "bg-[#176b4d] text-white shadow-xs"
+              : "text-slate-600 hover:bg-slate-50"
+          }`}
+        >
+          <GitCompareArrows className="w-4 h-4 shrink-0" />
+          <span className="truncate">Acompanhamento de Selos (R2 LOTE)</span>
+        </button>
+      </div>
+
+      {importMode === "acompanhamento_selos" ? (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando conciliador RNL2 (R2 LOTE)...
+            </div>
+          }
+        >
+          <AcompanhamentoSelosImportTab
+            areas={areas}
+            poligonaisPorArea={poligonaisPorArea}
+            selosReferencia={selosReferencia}
+            isOnline={isOnline}
+            onBatchSyncComplete={async () => {
+              await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+            }}
+          />
+        </Suspense>
+      ) : (
+        <>
+          {/* 2. Área de Upload em Lote (Milhares de arquivos Excel) */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
@@ -873,6 +935,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </div>
           )}
         </section>
+      )}
+        </>
       )}
     </div>
   );

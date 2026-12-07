@@ -468,6 +468,26 @@ export async function computeOfflineResumo(
   };
 }
 
+function extractPolyCoreOffline(value: string): string {
+  const norm = normalizeArea(value)
+    .replace(/^(?:poligonal|polig|pol|ponto|pt)\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return "";
+  return norm.replace(/\b0+(?=\d)/g, "");
+}
+
+function matchPolyOffline(candidate: string, target: string): boolean {
+  const cNorm = normalizeText(candidate);
+  const tNorm = normalizeText(target);
+  if (!tNorm) return true;
+  if (!cNorm) return false;
+  if (cNorm === tNorm) return true;
+  const cCore = extractPolyCoreOffline(candidate);
+  const tCore = extractPolyCoreOffline(target);
+  return Boolean(cCore && tCore && cCore === tCore);
+}
+
 export async function queryOfflineServicosSelos(
   targetDb: ChecklistDexieDB,
   params: {
@@ -478,7 +498,7 @@ export async function queryOfflineServicosSelos(
   },
 ): Promise<ServicoSeloBuscaResponse> {
   const locKey = normalizeArea(params.localizacao);
-  const polyKey = normalizeText(params.poligonal);
+  const polyRaw = String(params.poligonal || "").trim();
   const sealKey = normalizeSeal(params.selo);
   const apenasCruzados = params.apenasCruzados !== false;
 
@@ -493,7 +513,7 @@ export async function queryOfflineServicosSelos(
     const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
     selosMap.set(key, s);
     const matchLoc = !locKey || s.localizacao_normalizada.includes(locKey);
-    const matchPoly = !polyKey || s.poligonal_normalizada === polyKey;
+    const matchPoly = !polyRaw || matchPolyOffline(s.poligonal, polyRaw);
     const matchSeal = !sealKey || s.numero_selo_normalizado === sealKey;
     if (matchLoc && matchPoly && matchSeal) {
       matchedSelosAba.push(s);
@@ -504,7 +524,8 @@ export async function queryOfflineServicosSelos(
   for (const row of allServicos) {
     const rLoc = row.localizacao_normalizada;
     const rPoly = row.poligonal_normalizada;
-    const rSeal = row.selo_normalizado;
+    const rSeal =
+      row.selo_normalizado || normalizeSeal(`${row.colunaI || ""}${row.colunaJ || ""}`);
 
     const matchesLoc =
       !locKey ||
@@ -514,7 +535,7 @@ export async function queryOfflineServicosSelos(
     if (!matchesLoc) {
       continue;
     }
-    if (polyKey && rPoly !== polyKey) continue;
+    if (polyRaw && !matchPolyOffline(row.poligonalTratada || rPoly, polyRaw)) continue;
     if (sealKey && rSeal !== sealKey) continue;
 
     const crossKey = `${rLoc}::${rPoly}::${rSeal}`;
@@ -524,7 +545,7 @@ export async function queryOfflineServicosSelos(
         allSelos.find(
           (s) =>
             s.numero_selo_normalizado === rSeal &&
-            (!rPoly || !s.poligonal_normalizada || s.poligonal_normalizada === rPoly) &&
+            (!rPoly || !s.poligonal_normalizada || matchPolyOffline(s.poligonal, row.poligonalTratada || rPoly)) &&
             (s.localizacao_normalizada.includes(rLoc) ||
               (s.localizacao_normalizada.length >= 4 && rLoc.includes(s.localizacao_normalizada))),
         ) || null;

@@ -1078,18 +1078,58 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
   const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
   if (current.every((v) => v === "")) return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
 
-  const expectedPrefix = POLIGONAIS_HEADERS.every((header, index) => current[index] === header)
-    && current.slice(POLIGONAIS_HEADERS.length).every((v) => !v);
+  const normCurrent = current.map((h) => normalizeArea_(h).replace(/\\s+/g, "_"));
+  const expectedPrefix = POLIGONAIS_HEADERS.every(
+    (header, index) => normCurrent[index] === normalizeArea_(header).replace(/\\s+/g, "_"),
+  );
   if (expectedPrefix) {
     sheet.setFrozenRows(1);
     return sheet;
   }
 
-  const isLegacy = LEGACY_POLIGONAIS_HEADERS.every((header, index) => current[index] === header)
-    && current.slice(LEGACY_POLIGONAIS_HEADERS.length).every((v) => !v);
+  const isLegacy = LEGACY_POLIGONAIS_HEADERS.every(
+    (header, index) => normCurrent[index] === normalizeArea_(header).replace(/\\s+/g, "_"),
+  );
   if (isLegacy) {
     const polys = readRows_(sheet, LEGACY_POLIGONAIS_HEADERS, tz);
     for (const poly of polys) poly.qtd_selos_previstos = "";
+    writeRows_(sheet, POLIGONAIS_HEADERS, polys);
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  const headerIndex = new Map();
+  normCurrent.forEach((h, idx) => {
+    if (h && !headerIndex.has(h)) headerIndex.set(h, idx);
+  });
+  if (headerIndex.has("localizacao") && headerIndex.has("poligonal")) {
+    const lastRow = sheet.getLastRow();
+    const values = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
+    const now = new Date().toISOString();
+    const polys = [];
+    for (const cells of values) {
+      if (cells.every((v) => v === "")) continue;
+      const getVal = (keys) => {
+        for (const k of keys) {
+          const idx = headerIndex.get(k);
+          if (idx !== undefined) return cells[idx];
+        }
+        return "";
+      };
+      const loc = String(getVal(["localizacao", "area", "obra"])).replace(/\\s+/g, " ").trim();
+      const poly = String(getVal(["poligonal"])).replace(/\\s+/g, " ").trim();
+      if (!loc || !poly) continue;
+      const id = String(getVal(["id"])).trim() || Utilities.getUuid();
+      const prevRaw = getVal(["qtd_selos_previstos", "selos_previstos", "previstos", "qtd_previstos"]);
+      polys.push({
+        id,
+        localizacao: loc,
+        poligonal: poly,
+        qtd_selos_previstos: prevRaw === null || prevRaw === undefined ? "" : prevRaw,
+        criado_em: getVal(["criado_em"]) || now,
+        atualizado_em: getVal(["atualizado_em", "criado_em"]) || now,
+      });
+    }
     writeRows_(sheet, POLIGONAIS_HEADERS, polys);
     sheet.setFrozenRows(1);
     return sheet;

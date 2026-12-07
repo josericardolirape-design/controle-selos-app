@@ -807,29 +807,43 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         return;
       }
 
-      const res = await searchServicosSelos(
-        {
-          localizacao: locTrim,
-          poligonal: polyTrim,
-          selo: seloTrim,
-          apenasCruzados: true,
-        },
-        gasUrl,
-      );
-      setResults(res.itens);
-      setTotalEncontrados(res.totalEncontrados ?? res.itens.length);
-      setSelosCruzadosAba(res.selosEncontradosNaAbaSelos || []);
-      setSheetNameFound(res.aba || "serviços selos");
-      setDetectedCols(res.colunasDetectadas);
-      setHasSearched(true);
+      try {
+        const res = await searchServicosSelos(
+          {
+            localizacao: locTrim,
+            poligonal: polyTrim,
+            selo: seloTrim,
+            apenasCruzados: true,
+          },
+          gasUrl,
+        );
+        setResults(res.itens);
+        setTotalEncontrados(res.totalEncontrados ?? res.itens.length);
+        setSelosCruzadosAba(res.selosEncontradosNaAbaSelos || []);
+        setSheetNameFound(res.aba || "serviços selos");
+        setDetectedCols(res.colunasDetectadas);
+        setHasSearched(true);
 
-      const parserVer = res.servicosSelosParserVersion ?? 1;
-      onMarkSupportsServicosSelos(true, parserVer);
-      if (parserVer < 5) {
-        setNeedsScriptUpdate(true);
-        if (parserVer < 3) setShowScriptHelper(true);
-      } else {
-        setNeedsScriptUpdate(false);
+        const parserVer = res.servicosSelosParserVersion ?? 1;
+        onMarkSupportsServicosSelos(true, parserVer);
+        if (parserVer < 5) {
+          setNeedsScriptUpdate(true);
+          if (parserVer < 3) setShowScriptHelper(true);
+        } else {
+          setNeedsScriptUpdate(false);
+        }
+      } catch (gasErr) {
+        // Se a base local/Supabase já está carregada, não bloqueia a pesquisa por erro de cabeçalho no backup do Google Sheets
+        if (localTableHasData) {
+          setResults(localRes.itens);
+          setTotalEncontrados(localRes.totalEncontrados ?? 0);
+          setSelosCruzadosAba(localRes.selosEncontradosNaAbaSelos || []);
+          setSheetNameFound("serviços selos");
+          setDetectedCols(localRes.colunasDetectadas);
+          setHasSearched(true);
+          return;
+        }
+        throw gasErr;
       }
     } catch (err) {
       if (err instanceof GasApiError && err.code === "not_found") {
@@ -2630,6 +2644,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             responsavel={responsavel}
             isOnline={isOnline}
             selosReferencia={selosBase}
+            areas={areas}
+            poligonaisPorArea={poligonaisPorArea}
             onBatchSyncComplete={onBatchSyncComplete}
           />
         </Suspense>
