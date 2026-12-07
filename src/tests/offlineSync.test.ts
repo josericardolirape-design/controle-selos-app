@@ -25,10 +25,12 @@ import {
 } from "../services/syncEngine";
 import { groupServicosComAlteracao } from "../utils/servicosReportPdf";
 import {
+  SELO_TETO_ORCAMENTO,
   computeControlePrazosSelos,
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
 } from "../utils/executiveAnalytics";
+import { buildPrazosPdf, buildTetoOrcamentoPdf } from "../utils/resumoPdf";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -1071,6 +1073,233 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const saved = await db.servicos_selos.get("ss-remoto-1");
     expect(saved?.valorFinal).toBe(194.73);
     expect(saved?.colW?.valorFormatado).toBe("R$ 194,73");
+  });
+
+  it("10. Teto Orçamentário resolve construtora e status mesmo com poligonal 'Poligonal 1' vs '1', selo_id ou colunaG", () => {
+    const areas: AreaItem[] = [
+      { id: "a-cb", nome: "Campina do Barreto", construtora: "Multiset", version: 1 },
+      { id: "a-mu", nome: "Mustardinha", construtora: "Elite", version: 1 },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "s-cb-12",
+        area_id: "a-cb",
+        numero_selo: "012",
+        localizacao: "Campina do Barreto",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-11-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-mu-h6",
+        area_id: "a-mu",
+        numero_selo: "H6",
+        localizacao: "Mustardinha",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-11-16",
+        data_fim: "2026-12-02",
+        status: "finalizado",
+        pendencia: "",
+      },
+    ];
+
+    const servicos: ServicoSeloItem[] = [
+      // Caso 1: poligonalTratada = "1" vs Selo.poligonal = "Poligonal 1" + colunaG = "1 - Campina do Barreto" sem localizacaoTratada
+      {
+        id: "ss-1",
+        rowNumber: 50,
+        colunaG: "1 - Campina do Barreto",
+        poligonalTratada: "1",
+        localizacaoTratada: "",
+        proprietario: "Alcione Mário",
+        colunaI: "0",
+        colunaJ: "12",
+        seloConcatenado: "012",
+        chaveConcatenada: "Campina do Barreto|1|012",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "CERÂMICA", valorFormatado: "CERÂMICA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "15000", valorFormatado: "15000" },
+        valorFinal: 15894.38,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+      // Caso 2: sem localizacaoTratada e sem colunaG, mas com selo_id vinculado ao selo H6
+      {
+        id: "ss-2",
+        selo_id: "s-mu-h6",
+        rowNumber: 51,
+        colunaG: "",
+        poligonalTratada: "",
+        localizacaoTratada: "",
+        proprietario: "",
+        colunaI: "H",
+        colunaJ: "6",
+        seloConcatenado: "H6",
+        chaveConcatenada: "",
+        colM: { coluna: "M", titulo: "Tipo", valor: "COBERTURA", valorFormatado: "COBERTURA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "TELHADO", valorFormatado: "TELHADO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "19005", valorFormatado: "19005" },
+        valorFinal: 19005.02,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+    ];
+
+    const res = computeSelosOrcamentoResumo({ servicos, selos, areas });
+    expect(res.totalAuditados).toBe(2);
+
+    const itemH6 = res.todosAuditados.find((x) => x.numeroSelo === "H6")!;
+    expect(itemH6.localizacao).toBe("Mustardinha");
+    expect(itemH6.construtora).toBe("Elite");
+    expect(itemH6.status).toBe("finalizado");
+
+    const item012 = res.todosAuditados.find((x) => x.numeroSelo === "012")!;
+    expect(item012.localizacao).toBe("Campina do Barreto");
+    expect(item012.construtora).toBe("Multiset");
+    expect(item012.status).toBe("em_andamento");
+  });
+
+  it("11. Geração de PDFs de Previsões & Prazos (todos/atraso/no prazo) e Teto Orçamentário (auditados/conformes/acima)", () => {
+    const areas: AreaItem[] = [
+      { id: "a1", nome: "Mustardinha", construtora: "Elite", version: 1 },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "s-fin",
+        numero_selo: "A1",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-01",
+        data_fim: "2026-11-11",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "s-atraso",
+        numero_selo: "A2",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-ok",
+        numero_selo: "A3",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-11-28",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+    const servicos: ServicoSeloItem[] = [
+      {
+        id: "ss-ok",
+        rowNumber: 1,
+        localizacaoTratada: "Mustardinha",
+        poligonalTratada: "1",
+        proprietario: "Maria",
+        colunaI: "A",
+        colunaJ: "3",
+        seloConcatenado: "A3",
+        chaveConcatenada: "Mustardinha|1|A3",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PISO", valorFormatado: "PISO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "12000", valorFormatado: "12000" },
+        valorFinal: 12000,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+      {
+        id: "ss-acima",
+        rowNumber: 2,
+        localizacaoTratada: "Mustardinha",
+        poligonalTratada: "1",
+        proprietario: "João",
+        colunaI: "A",
+        colunaJ: "2",
+        seloConcatenado: "A2",
+        chaveConcatenada: "Mustardinha|1|A2",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "REBOCO", valorFormatado: "REBOCO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "19500", valorFormatado: "19500" },
+        valorFinal: 19500,
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+    ];
+
+    const prazos = computeControlePrazosSelos({
+      areas,
+      selos,
+      referenciaHojeIso: "2026-12-01",
+    });
+    const previsoes = computePrevisoesContrato({
+      areas,
+      poligonais: [],
+      selos,
+      referenciaHojeIso: "2026-12-01",
+    });
+    const orcamento = computeSelosOrcamentoResumo({ servicos, selos, areas });
+
+    expect(orcamento.selosConformes).toHaveLength(1);
+    expect(orcamento.selosConformes[0].numeroSelo).toBe("A3");
+    expect(orcamento.selosAcimaTeto).toHaveLength(1);
+    expect(orcamento.selosAcimaTeto[0].numeroSelo).toBe("A2");
+
+    for (const opt of ["todos", "em_atraso", "dentro_do_prazo"] as const) {
+      const pdf = buildPrazosPdf({
+        controlePrazos: prazos,
+        previsoesContrato: previsoes,
+        incluirPrevisoes: true,
+        filtroPrazo: opt,
+        construtoraFiltro: "",
+      });
+      expect(pdf.blob.size).toBeGreaterThan(500);
+      expect(pdf.filename).toContain(opt);
+    }
+
+    const tetoOpts = [
+      { opt: "todos" as const, itens: orcamento.todosAuditados },
+      { opt: "conformes" as const, itens: orcamento.selosConformes },
+      { opt: "acima" as const, itens: orcamento.selosAcimaTeto },
+    ];
+    for (const entry of tetoOpts) {
+      const pdf = buildTetoOrcamentoPdf({
+        orcamentoResumo: orcamento,
+        itens: entry.itens,
+        filtroTeto: entry.opt,
+        tetoValor: SELO_TETO_ORCAMENTO,
+        construtoraFiltro: "",
+      });
+      expect(pdf.blob.size).toBeGreaterThan(500);
+      expect(pdf.filename).toContain(entry.opt);
+    }
   });
 });
 

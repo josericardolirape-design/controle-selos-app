@@ -62,7 +62,17 @@ export interface SelosOrcamentoResumo {
   totalExcedente: number;
   maiorValor: number | null;
   selosAcimaTeto: SeloOrcamentoAuditado[];
+  selosConformes: SeloOrcamentoAuditado[];
   todosAuditados: SeloOrcamentoAuditado[];
+}
+
+function extractPolyCore(value: string): string {
+  const norm = normalizeArea(value)
+    .replace(/^(?:poligonal|polig|pol|ponto|pt)\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return "";
+  return norm.replace(/\b0+(?=\d)/g, "");
 }
 
 export function computeSelosOrcamentoResumo(params: {
@@ -73,16 +83,51 @@ export function computeSelosOrcamentoResumo(params: {
   localizacao?: string;
 }): SelosOrcamentoResumo {
   const areaByKey = new Map<string, AreaItem>();
+  const areaById = new Map<string, AreaItem>();
   for (const a of params.areas) {
     areaByKey.set(normalizeArea(a.nome), a);
+    if (a.id) areaById.set(a.id, a);
   }
 
+  const seloById = new Map<string, SeloItem>();
   const seloByKey = new Map<string, SeloItem>();
+  const seloByLocAndSeal = new Map<string, SeloItem[]>();
+  const seloBySealOnly = new Map<string, SeloItem[]>();
+
   for (const s of params.selos) {
     if (s.deleted_at) continue;
-    const key = `${normalizeArea(s.localizacao)}::${normalizeText(s.poligonal)}::${normalizeSeal(s.numero_selo)}`;
-    seloByKey.set(key, s);
+    if (s.id) seloById.set(s.id, s);
+    const locKey = normalizeArea(s.localizacao);
+    const polyCore = extractPolyCore(s.poligonal) || normalizeText(s.poligonal);
+    const sealKey = normalizeSeal(s.numero_selo);
+    if (locKey && sealKey) {
+      seloByKey.set(`${locKey}::${polyCore}::${sealKey}`, s);
+      const lsKey = `${locKey}::${sealKey}`;
+      const list = seloByLocAndSeal.get(lsKey) || [];
+      list.push(s);
+      seloByLocAndSeal.set(lsKey, list);
+    }
+    if (sealKey) {
+      const sList = seloBySealOnly.get(sealKey) || [];
+      sList.push(s);
+      seloBySealOnly.set(sealKey, sList);
+    }
   }
+
+  const findAreaForLocOrSelo = (locRaw: string, selo: SeloItem | null): AreaItem | undefined => {
+    if (selo?.area_id && areaById.has(selo.area_id)) {
+      return areaById.get(selo.area_id);
+    }
+    const locKey = normalizeArea(locRaw);
+    if (locKey && areaByKey.has(locKey)) {
+      return areaByKey.get(locKey);
+    }
+    if (selo?.localizacao) {
+      const seloLocKey = normalizeArea(selo.localizacao);
+      if (areaByKey.has(seloLocKey)) return areaByKey.get(seloLocKey);
+    }
+    return undefined;
+  };
 
   const targetComp = params.construtora ? normalizeText(params.construtora) : "";
   const targetLoc = params.localizacao ? normalizeArea(params.localizacao) : "";
@@ -104,29 +149,100 @@ export function computeSelosOrcamentoResumo(params: {
   >();
 
   for (const item of params.servicos) {
-    const locRaw = String(item.localizacaoTratada || item.colunaG || "").trim();
-    const polyRaw = String(item.poligonalTratada || "").trim();
+    let locRaw = String(item.localizacaoTratada || "").trim();
+    let polyRaw = String(item.poligonalTratada || "").trim();
+
+    if (!locRaw && item.colunaG) {
+      const colG = String(item.colunaG).trim();
+      if (areaByKey.has(normalizeArea(colG))) {
+        locRaw = colG;
+      } else {
+        const sepIdx = colG.indexOf(" - ");
+        if (sepIdx > 0) {
+          const prefix = colG.slice(0, sepIdx).trim();
+          const suffix = colG.slice(sepIdx + 3).trim();
+          if (areaByKey.has(normalizeArea(suffix))) {
+            locRaw = suffix;
+            if (!polyRaw) polyRaw = prefix;
+          } else if (areaByKey.has(normalizeArea(prefix))) {
+            locRaw = prefix;
+            if (!polyRaw) polyRaw = suffix;
+          } else {
+            locRaw = suffix || colG;
+          }
+        } else {
+          locRaw = colG;
+        }
+      }
+    }
+
+    if ((!locRaw || !polyRaw) && item.chaveConcatenada && item.chaveConcatenada.includes("|")) {
+      const parts = item.chaveConcatenada.split("|").map((p) => p.trim());
+      if (!locRaw) {
+        const matchedPart = parts.find((p) => p && areaByKey.has(normalizeArea(p)));
+        locRaw = matchedPart || parts[0] || "";
+        if (!polyRaw && parts[0] && matchedPart && matchedPart !== parts[0]) {
+          polyRaw = parts[0];
+        }
+      }
+      if (!polyRaw && parts[1]) {
+        polyRaw = areaByKey.has(normalizeArea(parts[1])) ? parts[0] || "" : parts[1];
+      }
+    }
+
     const seloRaw = String(
       item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
     ).trim();
-    const locKey = normalizeArea(locRaw);
-    const polyKey = normalizeText(polyRaw);
     const sealKey = normalizeSeal(seloRaw);
+
+    let locKey = normalizeArea(locRaw);
+    let polyCore = extractPolyCore(polyRaw) || normalizeText(polyRaw);
+
+    // Resolve o selo correspondente na aba Selos usando múltiplos caminhos confiáveis
+    let matchedSelo: SeloItem | null =
+      (item.selo_id ? seloById.get(item.selo_id) : null) || item.seloAbaSelos || null;
+
+    if (!matchedSelo && locKey && sealKey) {
+      matchedSelo = seloByKey.get(`${locKey}::${polyCore}::${sealKey}`) || null;
+      if (!matchedSelo) {
+        const candidates = seloByLocAndSeal.get(`${locKey}::${sealKey}`) || [];
+        if (candidates.length === 1) matchedSelo = candidates[0];
+      }
+    }
+
+    if (!matchedSelo && !locKey && sealKey) {
+      const uniqueCandidates = seloBySealOnly.get(sealKey) || [];
+      if (uniqueCandidates.length === 1) {
+        matchedSelo = uniqueCandidates[0];
+      }
+    }
+
+    if (!locRaw && matchedSelo?.localizacao) {
+      locRaw = matchedSelo.localizacao;
+      locKey = normalizeArea(locRaw);
+    }
+    if (!polyRaw && matchedSelo?.poligonal) {
+      polyRaw = matchedSelo.poligonal;
+      polyCore = extractPolyCore(polyRaw) || normalizeText(polyRaw);
+    }
+
     if (!locKey && !sealKey) continue;
 
-    const area = areaByKey.get(locKey);
+    const area = findAreaForLocOrSelo(locRaw, matchedSelo);
+    const resolvedLoc = area?.nome || matchedSelo?.localizacao || locRaw;
+    const resolvedLocKey = normalizeArea(resolvedLoc);
     const comp = area?.construtora || "Sem construtora";
-    if (targetComp && normalizeText(comp) !== targetComp) continue;
-    if (targetLoc && locKey !== targetLoc) continue;
 
-    const key = `${locKey}::${polyKey}::${sealKey}`;
+    if (targetComp && normalizeText(comp) !== targetComp) continue;
+    if (targetLoc && resolvedLocKey !== targetLoc) continue;
+
+    const key = `${resolvedLocKey}::${polyCore}::${sealKey}`;
     let entry = groups.get(key);
     if (!entry) {
-      const matchedSelo = seloByKey.get(key) || null;
       entry = {
         key,
         numeroSelo: seloRaw || matchedSelo?.numero_selo || "Selo",
-        localizacao: area?.nome || locRaw || matchedSelo?.localizacao || "",
+        localizacao: resolvedLoc,
         poligonal: polyRaw || matchedSelo?.poligonal || "",
         construtora: comp,
         proprietario: String(item.proprietario || "").trim(),
@@ -141,6 +257,16 @@ export function computeSelosOrcamentoResumo(params: {
     if (!entry.proprietario && item.proprietario) {
       entry.proprietario = String(item.proprietario).trim();
     }
+    if (!entry.localizacao && resolvedLoc) {
+      entry.localizacao = resolvedLoc;
+    }
+    if (entry.construtora === "Sem construtora" && comp !== "Sem construtora") {
+      entry.construtora = comp;
+    }
+    if (!entry.status && matchedSelo?.status) {
+      entry.status = matchedSelo.status;
+    }
+
     entry.qtdItens += 1;
     const val = getServicoValorFinal(item);
     if (val !== null) {
@@ -156,6 +282,7 @@ export function computeSelosOrcamentoResumo(params: {
   let totalExcedente = 0;
   let maiorValor: number | null = null;
   const selosAcimaTeto: SeloOrcamentoAuditado[] = [];
+  const selosConformes: SeloOrcamentoAuditado[] = [];
   const todosAuditados: SeloOrcamentoAuditado[] = [];
 
   for (const g of groups.values()) {
@@ -197,6 +324,7 @@ export function computeSelosOrcamentoResumo(params: {
       selosAcimaTeto.push(auditItem);
     } else {
       totalConformes += 1;
+      selosConformes.push(auditItem);
     }
   }
 
@@ -206,6 +334,7 @@ export function computeSelosOrcamentoResumo(params: {
     a.localizacao.localeCompare(b.localizacao, "pt-BR", { sensitivity: "base" });
 
   selosAcimaTeto.sort(sortByVal);
+  selosConformes.sort(sortByVal);
   todosAuditados.sort(sortByVal);
 
   return {
@@ -216,6 +345,7 @@ export function computeSelosOrcamentoResumo(params: {
     totalExcedente,
     maiorValor,
     selosAcimaTeto,
+    selosConformes,
     todosAuditados,
   };
 }

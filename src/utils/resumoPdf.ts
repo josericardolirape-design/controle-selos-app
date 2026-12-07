@@ -1,6 +1,12 @@
 import { jsPDF } from "jspdf";
 import type { ResumoResponse } from "../types/checklist";
-import { formatDateBR } from "../services/checklistClient";
+import { formatCurrencyBRL, formatDateBR, todayIsoDate } from "../services/checklistClient";
+import type {
+  ControlePrazosResumo,
+  PrevisoesContratoResumo,
+  SeloOrcamentoAuditado,
+  SelosOrcamentoResumo,
+} from "./executiveAnalytics";
 
 export interface ResumoLocalizacaoItem {
   localizacao: string;
@@ -433,6 +439,568 @@ export async function shareOrDownloadResumoPdf(
         return "cancelled";
       }
       // Fallback to direct download if browser/webview blocks file sharing
+    }
+  }
+
+  triggerPdfDownload(blob, filename);
+  return "downloaded";
+}
+
+export type PrazoPrintOption = "todos" | "em_atraso" | "dentro_do_prazo";
+export type TetoPrintOption = "todos" | "conformes" | "acima";
+
+export interface BuildPrazosPdfParams {
+  controlePrazos: ControlePrazosResumo;
+  previsoesContrato?: PrevisoesContratoResumo | null;
+  incluirPrevisoes?: boolean;
+  filtroPrazo: PrazoPrintOption;
+  construtoraFiltro: string;
+  localizacaoFiltro?: string;
+}
+
+const PRAZO_FILTER_LABELS: Record<PrazoPrintOption, string> = {
+  todos: "Todos os selos em andamento",
+  em_atraso: "Somente selos em atraso",
+  dentro_do_prazo: "Somente selos no prazo",
+};
+
+export function buildPrazosPdf({
+  controlePrazos,
+  previsoesContrato,
+  incluirPrevisoes = false,
+  filtroPrazo,
+  construtoraFiltro,
+  localizacaoFiltro = "",
+}: BuildPrazosPdfParams): { blob: Blob; filename: string } {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  let y = 0;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y + neededMm > pageHeight - 16) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  // Cabeçalho azul institucional
+  doc.setFillColor(29, 78, 216); // blue-700
+  doc.rect(0, 0, pageWidth, 28, "F");
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(15);
+  doc.text("Checklist de Obras - Previsao e Controle de Prazos", margin, 12);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  const filterLabel = `Filtro: ${PRAZO_FILTER_LABELS[filtroPrazo]}`;
+  const companyLabel = construtoraFiltro
+    ? `Construtora: ${safeText(construtoraFiltro)}`
+    : "Construtora: Todas";
+  const locLabel = localizacaoFiltro ? ` | Local: ${safeText(localizacaoFiltro)}` : "";
+  const generatedLabel = `Gerado em ${new Date().toLocaleDateString("pt-BR")} ${new Date().toLocaleTimeString("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+  })}`;
+  doc.text(truncateToWidth(doc, `${filterLabel} | ${companyLabel}${locLabel}`, contentWidth), margin, 19);
+  doc.setFontSize(8.2);
+  doc.setTextColor(219, 234, 254);
+  doc.text(generatedLabel, margin, 24);
+
+  y = 35;
+
+  // KPIs de prazo
+  const kpis = [
+    { label: "Em andamento", value: String(controlePrazos.totalEmAndamento), color: [15, 23, 42] as const },
+    { label: "Em atraso", value: String(controlePrazos.emAtrasoCount), color: [190, 18, 60] as const },
+    { label: "No prazo", value: String(controlePrazos.dentroPrazoCount), color: [23, 107, 77] as const },
+    { label: "Sem media", value: String(controlePrazos.semReferenciaCount), color: [71, 85, 105] as const },
+  ];
+  const kpiGap = 3;
+  const kpiW = (contentWidth - kpiGap * 3) / 4;
+  kpis.forEach((kpi, idx) => {
+    const x = margin + idx * (kpiW + kpiGap);
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(x, y, kpiW, 15, 2, 2, "FD");
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(kpi.label, x + 2.5, y + 5);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(12);
+    doc.setTextColor(kpi.color[0], kpi.color[1], kpi.color[2]);
+    doc.text(kpi.value, x + 2.5, y + 12);
+  });
+  y += 22;
+
+  // Seção opcional de Previsão de término (PC)
+  if (incluirPrevisoes && previsoesContrato) {
+    if (previsoesContrato.porConstrutora.length > 0) {
+      ensureSpace(22);
+      doc.setTextColor(15, 23, 42);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11.5);
+      doc.text("Previsao Global de Contrato por Construtora", margin, y);
+      y += 4;
+
+      doc.setFillColor(241, 245, 249);
+      doc.rect(margin, y, contentWidth, 7.5, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.setTextColor(71, 85, 105);
+      doc.text("Construtora", margin + 2, y + 5);
+      doc.text("Entreg./Est.", margin + 78, y + 5, { align: "right" });
+      doc.text("Rest.", margin + 96, y + 5, { align: "right" });
+      doc.text("Media exec.", margin + 124, y + 5, { align: "right" });
+      doc.text("Ritmo", margin + 150, y + 5, { align: "right" });
+      doc.text("Previsao", margin + contentWidth - 2, y + 5, { align: "right" });
+      y += 7.5;
+
+      previsoesContrato.porConstrutora.forEach((c) => {
+        ensureSpace(7.5);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.2);
+        doc.setTextColor(15, 23, 42);
+        doc.text(truncateToWidth(doc, c.construtora, 54), margin + 2, y + 4.8);
+        doc.setFont("helvetica", "normal");
+        doc.text(`${c.finalizados}/${c.totalEstimado}`, margin + 78, y + 4.8, { align: "right" });
+        doc.text(String(c.restantes), margin + 96, y + 4.8, { align: "right" });
+        doc.text(
+          c.tempoMedioExecucaoDias !== null ? `${formatDecimal(c.tempoMedioExecucaoDias, 1)} d` : "-",
+          margin + 124,
+          y + 4.8,
+          { align: "right" },
+        );
+        doc.text(
+          c.mediaDiasPorEntrega !== null ? `${formatDecimal(c.mediaDiasPorEntrega, 2)} d/s` : "-",
+          margin + 150,
+          y + 4.8,
+          { align: "right" },
+        );
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(29, 78, 216);
+        const prevTxt = c.concluido
+          ? "Concluido"
+          : c.dataPrevisaoIso
+            ? formatDateBR(c.dataPrevisaoIso)
+            : "Sem hist.";
+        doc.text(prevTxt, margin + contentWidth - 2, y + 4.8, { align: "right" });
+        doc.setDrawColor(241, 245, 249);
+        doc.line(margin, y + 7, margin + contentWidth, y + 7);
+        y += 7;
+      });
+      y += 6;
+    }
+
+    if (previsoesContrato.porArea.length > 0) {
+      ensureSpace(22);
+      doc.setTextColor(15, 23, 42);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(11.5);
+      doc.text("Previsao de Termino por Area", margin, y);
+      y += 4;
+
+      const drawAreaHeader = () => {
+        doc.setFillColor(241, 245, 249);
+        doc.rect(margin, y, contentWidth, 7.5, "F");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8);
+        doc.setTextColor(71, 85, 105);
+        doc.text("Area / Localizacao", margin + 2, y + 5);
+        doc.text("Construtora", margin + 62, y + 5);
+        doc.text("Entreg./Est.", margin + 108, y + 5, { align: "right" });
+        doc.text("Rest.", margin + 126, y + 5, { align: "right" });
+        doc.text("Media", margin + 148, y + 5, { align: "right" });
+        doc.text("Previsao", margin + contentWidth - 2, y + 5, { align: "right" });
+        y += 7.5;
+      };
+
+      drawAreaHeader();
+      previsoesContrato.porArea.forEach((a, idx) => {
+        if (y + 7.5 > pageHeight - 16) {
+          doc.addPage();
+          y = 16;
+          drawAreaHeader();
+        }
+        if (idx % 2 === 1) {
+          doc.setFillColor(248, 250, 252);
+          doc.rect(margin, y, contentWidth, 7, "F");
+        }
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.2);
+        doc.setTextColor(15, 23, 42);
+        doc.text(truncateToWidth(doc, a.localizacao, 56), margin + 2, y + 4.8);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(71, 85, 105);
+        doc.text(truncateToWidth(doc, a.construtora, 28), margin + 62, y + 4.8);
+        doc.setTextColor(15, 23, 42);
+        doc.text(`${a.finalizados}/${a.totalEstimado}`, margin + 108, y + 4.8, { align: "right" });
+        doc.text(String(a.restantes), margin + 126, y + 4.8, { align: "right" });
+        doc.text(
+          a.tempoMedioExecucaoDias !== null ? `${formatDecimal(a.tempoMedioExecucaoDias, 1)} d` : "-",
+          margin + 148,
+          y + 4.8,
+          { align: "right" },
+        );
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(29, 78, 216);
+        const prevTxt = a.concluida
+          ? "Concluida"
+          : a.dataPrevisaoIso
+            ? formatDateBR(a.dataPrevisaoIso)
+            : "Aguardando";
+        doc.text(prevTxt, margin + contentWidth - 2, y + 4.8, { align: "right" });
+        doc.setDrawColor(241, 245, 249);
+        doc.line(margin, y + 7, margin + contentWidth, y + 7);
+        y += 7;
+      });
+      y += 7;
+    }
+  }
+
+  // Tabela de Controle de Prazos (filtrada pela escolha do usuário)
+  const itensFiltrados =
+    filtroPrazo === "todos"
+      ? controlePrazos.itens
+      : controlePrazos.itens.filter((i) => i.statusPrazo === filtroPrazo);
+
+  ensureSpace(22);
+  doc.setTextColor(15, 23, 42);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(11.5);
+  doc.text(`Controle de Prazos - ${PRAZO_FILTER_LABELS[filtroPrazo]} (${itensFiltrados.length})`, margin, y);
+  y += 4;
+
+  if (itensFiltrados.length === 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text("Nenhum selo em andamento para esta selecao.", margin, y + 5);
+  } else {
+    const drawPrazosHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.rect(margin, y, contentWidth, 7.5, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.setTextColor(71, 85, 105);
+      doc.text("Selo", margin + 2, y + 5);
+      doc.text("Localizacao", margin + 22, y + 5);
+      doc.text("Construtora", margin + 74, y + 5);
+      doc.text("Pol.", margin + 105, y + 5);
+      doc.text("Inicio", margin + 120, y + 5);
+      doc.text("Exec.", margin + 146, y + 5, { align: "right" });
+      doc.text("Media", margin + 162, y + 5, { align: "right" });
+      doc.text("Situacao", margin + contentWidth - 2, y + 5, { align: "right" });
+      y += 7.5;
+    };
+
+    drawPrazosHeader();
+    itensFiltrados.forEach((item, idx) => {
+      if (y + 7.5 > pageHeight - 16) {
+        doc.addPage();
+        y = 16;
+        drawPrazosHeader();
+      }
+      if (idx % 2 === 1) {
+        doc.setFillColor(248, 250, 252);
+        doc.rect(margin, y, contentWidth, 7, "F");
+      }
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8.2);
+      doc.setTextColor(15, 23, 42);
+      doc.text(truncateToWidth(doc, String(item.numeroSelo), 18), margin + 2, y + 4.8);
+
+      doc.setFont("helvetica", "normal");
+      doc.text(truncateToWidth(doc, item.localizacao, 48), margin + 22, y + 4.8);
+      doc.setTextColor(71, 85, 105);
+      doc.text(truncateToWidth(doc, item.construtora, 27), margin + 74, y + 4.8);
+      doc.text(truncateToWidth(doc, String(item.poligonal), 12), margin + 105, y + 4.8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatDateBR(item.dataInicio), margin + 120, y + 4.8);
+      doc.text(`${item.diasEmAndamento} d`, margin + 146, y + 4.8, { align: "right" });
+      doc.text(
+        item.mediaReferenciaDias !== null ? `${formatDecimal(item.mediaReferenciaDias, 1)} d` : "-",
+        margin + 162,
+        y + 4.8,
+        { align: "right" },
+      );
+
+      doc.setFont("helvetica", "bold");
+      if (item.statusPrazo === "em_atraso") {
+        doc.setTextColor(190, 18, 60);
+        doc.text(`+${formatDecimal(item.diferencaDias ?? 0, 1)} d`, margin + contentWidth - 2, y + 4.8, {
+          align: "right",
+        });
+      } else if (item.statusPrazo === "dentro_do_prazo") {
+        doc.setTextColor(23, 107, 77);
+        doc.text("No prazo", margin + contentWidth - 2, y + 4.8, { align: "right" });
+      } else {
+        doc.setTextColor(100, 116, 139);
+        doc.text("Sem media", margin + contentWidth - 2, y + 4.8, { align: "right" });
+      }
+
+      doc.setDrawColor(241, 245, 249);
+      doc.line(margin, y + 7, margin + contentWidth, y + 7);
+      y += 7;
+    });
+  }
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p += 1) {
+    doc.setPage(p);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(148, 163, 184);
+    doc.text(
+      `Checklist de Obras - Prazos - Pagina ${p} de ${totalPages}`,
+      pageWidth / 2,
+      pageHeight - 7,
+      { align: "center" },
+    );
+  }
+
+  const filename = `prazos-checklist-${filtroPrazo}-${todayIsoDate()}.pdf`;
+  return { blob: doc.output("blob"), filename };
+}
+
+export async function shareOrDownloadPrazosPdf(
+  params: BuildPrazosPdfParams,
+  preferShare: boolean,
+): Promise<"shared" | "downloaded" | "cancelled"> {
+  const { blob, filename } = buildPrazosPdf(params);
+
+  if (preferShare && typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      const file = new File([blob], filename, { type: "application/pdf" });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: "Controle de Prazos - Checklist de Obras",
+          text: PRAZO_FILTER_LABELS[params.filtroPrazo],
+          files: [file],
+        });
+        return "shared";
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return "cancelled";
+      }
+    }
+  }
+
+  triggerPdfDownload(blob, filename);
+  return "downloaded";
+}
+
+export interface BuildTetoOrcamentoPdfParams {
+  orcamentoResumo: SelosOrcamentoResumo;
+  itens: SeloOrcamentoAuditado[];
+  filtroTeto: TetoPrintOption;
+  tetoValor: number;
+  construtoraFiltro: string;
+  localizacaoFiltro?: string;
+}
+
+const TETO_FILTER_LABELS: Record<TetoPrintOption, string> = {
+  todos: "Todos os selos auditados",
+  conformes: "Somente selos conformes (<= teto)",
+  acima: "Somente selos acima do orcado",
+};
+
+export function buildTetoOrcamentoPdf({
+  orcamentoResumo,
+  itens,
+  filtroTeto,
+  tetoValor,
+  construtoraFiltro,
+  localizacaoFiltro = "",
+}: BuildTetoOrcamentoPdfParams): { blob: Blob; filename: string } {
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+  const contentWidth = pageWidth - margin * 2;
+  let y = 0;
+
+  // Cabeçalho rose-700 institucional
+  doc.setFillColor(190, 18, 60);
+  doc.rect(0, 0, pageWidth, 28, "F");
+
+  doc.setTextColor(255, 255, 255);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(15);
+  doc.text("Checklist de Obras - Teto Orcamentario (Coluna W)", margin, 12);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  const filterLabel = `${TETO_FILTER_LABELS[filtroTeto]} | Teto: ${formatCurrencyBRL(tetoValor)}`;
+  const companyLabel = construtoraFiltro
+    ? `Construtora: ${safeText(construtoraFiltro)}`
+    : "Construtora: Todas";
+  const locLabel = localizacaoFiltro ? ` | Local: ${safeText(localizacaoFiltro)}` : "";
+  const generatedLabel = `Gerado em ${new Date().toLocaleDateString("pt-BR")} ${new Date().toLocaleTimeString("pt-BR", {
+    hour: "2-digit",
+    minute: "2-digit",
+  })}`;
+  doc.text(truncateToWidth(doc, `${filterLabel} | ${companyLabel}${locLabel}`, contentWidth), margin, 19);
+  doc.setFontSize(8.2);
+  doc.setTextColor(255, 228, 230);
+  doc.text(generatedLabel, margin, 24);
+
+  y = 35;
+
+  const kpis = [
+    { label: "Auditados (Col. W)", value: String(orcamentoResumo.totalAuditados), color: [15, 23, 42] as const },
+    { label: "Conformes (<= teto)", value: String(orcamentoResumo.totalConformes), color: [23, 107, 77] as const },
+    { label: "Acima do orcado", value: String(orcamentoResumo.totalAcimaTeto), color: [190, 18, 60] as const },
+    {
+      label: "Estouro acumulado",
+      value: formatCurrencyBRL(orcamentoResumo.totalExcedente),
+      color: [190, 18, 60] as const,
+    },
+  ];
+  const kpiGap = 3;
+  const kpiW = (contentWidth - kpiGap * 3) / 4;
+  kpis.forEach((kpi, idx) => {
+    const x = margin + idx * (kpiW + kpiGap);
+    doc.setFillColor(248, 250, 252);
+    doc.setDrawColor(226, 232, 240);
+    doc.roundedRect(x, y, kpiW, 15, 2, 2, "FD");
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(kpi.label, x + 2.5, y + 5);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(idx === 3 ? 10.5 : 12);
+    doc.setTextColor(kpi.color[0], kpi.color[1], kpi.color[2]);
+    doc.text(kpi.value, x + 2.5, y + 12);
+  });
+  y += 22;
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(11.5);
+  doc.text(`${TETO_FILTER_LABELS[filtroTeto]} (${itens.length})`, margin, y);
+  y += 4;
+
+  if (itens.length === 0) {
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text("Nenhum selo encontrado para esta selecao.", margin, y + 5);
+  } else {
+    const drawTetoHeader = () => {
+      doc.setFillColor(241, 245, 249);
+      doc.rect(margin, y, contentWidth, 7.5, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(7.8);
+      doc.setTextColor(71, 85, 105);
+      doc.text("Selo", margin + 2, y + 5);
+      doc.text("Localizacao / Polig.", margin + 20, y + 5);
+      doc.text("Construtora", margin + 68, y + 5);
+      doc.text("Proprietario", margin + 92, y + 5);
+      doc.text("Valor final", margin + 146, y + 5, { align: "right" });
+      doc.text("Dif. Teto", margin + 170, y + 5, { align: "right" });
+      doc.text("%", margin + contentWidth - 2, y + 5, { align: "right" });
+      y += 7.5;
+    };
+
+    drawTetoHeader();
+    itens.forEach((item, idx) => {
+      if (y + 7.5 > pageHeight - 16) {
+        doc.addPage();
+        y = 16;
+        drawTetoHeader();
+      }
+      if (idx % 2 === 1) {
+        doc.setFillColor(248, 250, 252);
+        doc.rect(margin, y, contentWidth, 7, "F");
+      }
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(truncateToWidth(doc, String(item.numeroSelo), 16), margin + 2, y + 4.8);
+
+      doc.setFont("helvetica", "normal");
+      const locText = item.localizacao
+        ? item.poligonal
+          ? `${item.localizacao} (P.${item.poligonal})`
+          : item.localizacao
+        : "Nao informada";
+      doc.text(truncateToWidth(doc, locText, 45), margin + 20, y + 4.8);
+      doc.setTextColor(71, 85, 105);
+      doc.text(truncateToWidth(doc, item.construtora, 21), margin + 68, y + 4.8);
+      doc.text(truncateToWidth(doc, item.proprietario || "-", 31), margin + 92, y + 4.8);
+
+      doc.setFont("helvetica", "bold");
+      doc.setTextColor(15, 23, 42);
+      doc.text(formatCurrencyBRL(item.valorFinalTotal), margin + 146, y + 4.8, { align: "right" });
+
+      if (item.isAcima) {
+        doc.setTextColor(190, 18, 60);
+        doc.text(`+${formatCurrencyBRL(item.excedente)}`, margin + 170, y + 4.8, { align: "right" });
+      } else {
+        doc.setTextColor(23, 107, 77);
+        doc.text(`-${formatCurrencyBRL(Math.abs(item.excedente))}`, margin + 170, y + 4.8, {
+          align: "right",
+        });
+      }
+
+      doc.text(`${formatDecimal(item.percentualTeto, 1)}%`, margin + contentWidth - 2, y + 4.8, {
+        align: "right",
+      });
+
+      doc.setDrawColor(241, 245, 249);
+      doc.line(margin, y + 7, margin + contentWidth, y + 7);
+      y += 7;
+    });
+  }
+
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p += 1) {
+    doc.setPage(p);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(148, 163, 184);
+    doc.text(
+      `Checklist de Obras - Teto Orcamentario - Pagina ${p} de ${totalPages}`,
+      pageWidth / 2,
+      pageHeight - 7,
+      { align: "center" },
+    );
+  }
+
+  const filename = `teto-orcamentario-${filtroTeto}-${todayIsoDate()}.pdf`;
+  return { blob: doc.output("blob"), filename };
+}
+
+export async function shareOrDownloadTetoOrcamentoPdf(
+  params: BuildTetoOrcamentoPdfParams,
+  preferShare: boolean,
+): Promise<"shared" | "downloaded" | "cancelled"> {
+  const { blob, filename } = buildTetoOrcamentoPdf(params);
+
+  if (preferShare && typeof navigator !== "undefined" && typeof navigator.share === "function") {
+    try {
+      const file = new File([blob], filename, { type: "application/pdf" });
+      if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: "Teto Orçamentário - Checklist de Obras",
+          text: TETO_FILTER_LABELS[params.filtroTeto],
+          files: [file],
+        });
+        return "shared";
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        return "cancelled";
+      }
     }
   }
 

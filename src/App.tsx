@@ -568,7 +568,7 @@ export default function App() {
   return (
     <div className={`min-h-screen flex flex-col ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
       {/* Top Bar */}
-      <header className={`sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md ${currentTabTheme.headerBorder}`}>
+      <header className={`sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md ${currentTabTheme.headerBorder} print:hidden`}>
         <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
           <button
             type="button"
@@ -703,7 +703,7 @@ export default function App() {
       </header>
 
       {/* Faixa indicadora da aba ativa (identificação imediata no celular e desktop) */}
-      <div className={`${currentTabTheme.stripBg} px-4 py-1.5 text-xs transition-colors`}>
+      <div className={`${currentTabTheme.stripBg} px-4 py-1.5 text-xs transition-colors print:hidden`}>
         <div className="max-w-6xl mx-auto flex items-center justify-between gap-2">
           <div className={`flex items-center gap-2 font-bold ${currentTabTheme.stripText}`}>
             <span className={`w-2.5 h-2.5 rounded-full ${currentTabTheme.dotBg} shrink-0`} />
@@ -719,7 +719,7 @@ export default function App() {
 
       {/* Banner discreto de conflito ou erro de sincronização */}
       {conflicts.length > 0 && (
-        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950">
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950 print:hidden">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 font-medium">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
@@ -742,7 +742,7 @@ export default function App() {
       )}
 
       {canManageAdmin && syncStatus.errorCount > 0 && conflicts.length === 0 && (
-        <div className="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-900">
+        <div className="bg-red-50 border-b border-red-200 px-4 py-2 text-xs text-red-900 print:hidden">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span>
               {syncStatus.errorCount}{" "}
@@ -773,7 +773,7 @@ export default function App() {
       )}
 
       {canManageAdmin && syncStatus.sheetsMirrorWarning && (
-        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950">
+        <div className="bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-950 print:hidden">
           <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 font-medium">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
@@ -792,7 +792,7 @@ export default function App() {
 
       {/* Conteúdo Principal */}
       <main
-        className={`flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 md:pb-10 ${
+        className={`flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 md:pb-10 print:p-0 print:max-w-none ${
           hideMobileNav ? "pb-6" : "pb-24"
         }`}
       >
@@ -901,7 +901,7 @@ export default function App() {
       <nav
         aria-label="Navegação principal"
         aria-hidden={hideMobileNav}
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe transition-all duration-150 ${
+        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe transition-all duration-150 print:hidden ${
           hideMobileNav ? "translate-y-full opacity-0 pointer-events-none" : "translate-y-0 opacity-100"
         }`}
       >

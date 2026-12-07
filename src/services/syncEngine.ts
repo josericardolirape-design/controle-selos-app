@@ -676,20 +676,37 @@ export class OfflineFirstSyncEngine {
         if (vistRows.length > 0) await this.targetDb.visitorias.bulkPut(vistRows);
         if (pendingVisitorias.length > 0) await this.targetDb.visitorias.bulkPut(pendingVisitorias);
 
-        // Serviços Selos (preserva colW/valorFinal em cache local se o servidor ainda não tiver as colunas col_w_*)
+        // Serviços Selos (preserva colW/valorFinal e metadados enriquecidos caso servidor venha incompleto)
         const existingLocalServicos = await this.targetDb.servicos_selos.toArray();
-        const existingColWById = new Map<string, { colW?: ServicoSeloItem["colW"]; valorFinal?: number | null }>();
-        const existingColWByRow = new Map<number, { colW?: ServicoSeloItem["colW"]; valorFinal?: number | null }>();
+        type LocalEnrichment = {
+          colW?: ServicoSeloItem["colW"];
+          valorFinal?: number | null;
+          localizacaoTratada?: string;
+          poligonalTratada?: string;
+          colunaG?: string;
+          proprietario?: string;
+          selo_id?: string | null;
+        };
+        const existingMetaById = new Map<string, LocalEnrichment>();
+        const existingMetaByRow = new Map<number, LocalEnrichment>();
         for (const locItem of existingLocalServicos) {
           const hasW =
             (typeof locItem.valorFinal === "number" && Number.isFinite(locItem.valorFinal)) ||
             Boolean(locItem.colW?.valorFormatado && locItem.colW.valorFormatado !== "—");
-          if (!hasW) continue;
+          const enrichment: LocalEnrichment = {
+            ...(hasW ? { colW: locItem.colW, valorFinal: locItem.valorFinal } : {}),
+            ...(locItem.localizacaoTratada ? { localizacaoTratada: locItem.localizacaoTratada } : {}),
+            ...(locItem.poligonalTratada ? { poligonalTratada: locItem.poligonalTratada } : {}),
+            ...(locItem.colunaG ? { colunaG: locItem.colunaG } : {}),
+            ...(locItem.proprietario ? { proprietario: locItem.proprietario } : {}),
+            ...(locItem.selo_id ? { selo_id: locItem.selo_id } : {}),
+          };
+          if (Object.keys(enrichment).length === 0) continue;
           if (locItem.id) {
-            existingColWById.set(locItem.id, { colW: locItem.colW, valorFinal: locItem.valorFinal });
+            existingMetaById.set(locItem.id, enrichment);
           }
           if (locItem.rowNumber > 0) {
-            existingColWByRow.set(locItem.rowNumber, { colW: locItem.colW, valorFinal: locItem.valorFinal });
+            existingMetaByRow.set(locItem.rowNumber, enrichment);
           }
         }
 
@@ -702,13 +719,19 @@ export class OfflineFirstSyncEngine {
             const remoteHasW =
               (typeof s.valorFinal === "number" && Number.isFinite(s.valorFinal)) ||
               Boolean(s.colW?.valorFormatado && s.colW.valorFormatado !== "—");
-            const fallbackW = !remoteHasW
-              ? (s.id ? existingColWById.get(s.id) : undefined) ||
-                (s.rowNumber > 0 ? existingColWByRow.get(s.rowNumber) : undefined)
-              : undefined;
+            const fallbackMeta =
+              (s.id ? existingMetaById.get(s.id) : undefined) ||
+              (s.rowNumber > 0 ? existingMetaByRow.get(s.rowNumber) : undefined);
             return toServicoSeloRecord({
               ...s,
-              ...(fallbackW ? { colW: fallbackW.colW, valorFinal: fallbackW.valorFinal } : {}),
+              ...(fallbackMeta && !remoteHasW && fallbackMeta.valorFinal !== undefined
+                ? { colW: fallbackMeta.colW, valorFinal: fallbackMeta.valorFinal }
+                : {}),
+              localizacaoTratada: s.localizacaoTratada || fallbackMeta?.localizacaoTratada || "",
+              poligonalTratada: s.poligonalTratada || fallbackMeta?.poligonalTratada || "",
+              colunaG: s.colunaG || fallbackMeta?.colunaG || "",
+              proprietario: s.proprietario || fallbackMeta?.proprietario || "",
+              selo_id: s.selo_id || fallbackMeta?.selo_id || null,
               _pending: false,
               _conflict: false,
             });

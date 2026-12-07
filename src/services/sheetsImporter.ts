@@ -451,26 +451,38 @@ export async function syncColunaWFromGoogleSheets(params: {
     db.servicos_selos.toArray(),
   ]);
 
-  const targetMap = new Map<string, { localizacao: string; poligonal: string; selo: string }>();
+  const selosById = new Map<string, (typeof allSelos)[number]>();
+  const targetMap = new Map<
+    string,
+    { localizacao: string; poligonal: string; selo: string; seloId?: string | null }
+  >();
   for (const s of allSelos) {
+    if (s.id) selosById.set(s.id, s);
+    if (!s.localizacao.trim() || !s.numero_selo.trim()) continue;
     const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
         localizacao: s.localizacao,
         poligonal: s.poligonal,
         selo: s.numero_selo,
+        seloId: s.id,
       });
     }
   }
   for (const row of allServicos) {
     const seloNum = row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`;
     if (!seloNum.trim()) continue;
-    const key = `${row.localizacao_normalizada}::${row.poligonal_normalizada}::${row.selo_normalizado}`;
+    const linkedSelo = row.selo_id ? selosById.get(row.selo_id) : undefined;
+    const loc = (row.localizacaoTratada || linkedSelo?.localizacao || "").trim();
+    if (!loc) continue;
+    const poly = (row.poligonalTratada || linkedSelo?.poligonal || "").trim();
+    const key = `${row.localizacao_normalizada || loc.toLowerCase()}::${row.poligonal_normalizada || poly.toLowerCase()}::${row.selo_normalizado}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
-        localizacao: row.localizacaoTratada || row.colunaG || "",
-        poligonal: row.poligonalTratada || "",
+        localizacao: loc,
+        poligonal: poly,
         selo: seloNum.trim(),
+        seloId: row.selo_id || linkedSelo?.id || null,
       });
     }
   }
@@ -500,7 +512,7 @@ export async function syncColunaWFromGoogleSheets(params: {
     const results = await Promise.all(
       batch.map(async (target) => {
         try {
-          return await searchServicosSelos(
+          const res = await searchServicosSelos(
             {
               localizacao: target.localizacao,
               poligonal: target.poligonal,
@@ -509,13 +521,14 @@ export async function syncColunaWFromGoogleSheets(params: {
             },
             effectiveUrl,
           );
+          return { target, res };
         } catch {
-          return null;
+          return { target, res: null };
         }
       }),
     );
 
-    for (const res of results) {
+    for (const { target, res } of results) {
       if (!res) continue;
       sealsQueried += 1;
       if (res.versaoScript && !scriptVersion) {
@@ -537,9 +550,39 @@ export async function syncColunaWFromGoogleSheets(params: {
         if (!hasColW) continue;
 
         const existing = gi.rowNumber > 0 ? byRowNumber.get(gi.rowNumber) : undefined;
+        const resolvedLoc =
+          existing?.localizacaoTratada ||
+          gi.localizacaoTratada ||
+          gi.seloAbaSelos?.localizacao ||
+          target.localizacao;
+        const resolvedPoly =
+          existing?.poligonalTratada ||
+          gi.poligonalTratada ||
+          gi.seloAbaSelos?.poligonal ||
+          target.poligonal;
+        const resolvedColunaG =
+          existing?.colunaG ||
+          gi.colunaG ||
+          (resolvedPoly ? `${resolvedPoly} - ${resolvedLoc}` : resolvedLoc);
+        const resolvedProprietario = existing?.proprietario || gi.proprietario || "";
+        const resolvedProprietarioColuna =
+          existing?.proprietarioColuna || gi.proprietarioColuna || "";
+        const resolvedSeloConcatenado =
+          existing?.seloConcatenado || gi.seloConcatenado || target.selo;
+        const resolvedSeloId =
+          existing?.selo_id || gi.selo_id || gi.seloAbaSelos?.id || target.seloId || null;
+
         if (existing) {
           const updated = toServicoSeloRecord({
             ...existing,
+            selo_id: resolvedSeloId,
+            colunaG: resolvedColunaG,
+            localizacaoTratada: resolvedLoc,
+            poligonalTratada: resolvedPoly,
+            proprietario: resolvedProprietario,
+            proprietarioColuna: resolvedProprietarioColuna,
+            seloConcatenado: resolvedSeloConcatenado,
+            seloAbaSelos: existing.seloAbaSelos || gi.seloAbaSelos || null,
             colW: gi.colW || {
               coluna: "W",
               titulo: "Valor final",
@@ -554,6 +597,13 @@ export async function syncColunaWFromGoogleSheets(params: {
           const inserted = toServicoSeloRecord({
             ...gi,
             id: gi.id || `ss_row_${gi.rowNumber}`,
+            selo_id: resolvedSeloId,
+            colunaG: resolvedColunaG,
+            localizacaoTratada: resolvedLoc,
+            poligonalTratada: resolvedPoly,
+            proprietario: resolvedProprietario,
+            proprietarioColuna: resolvedProprietarioColuna,
+            seloConcatenado: resolvedSeloConcatenado,
             valorFinal: parsedValorFinal,
           });
           recordsToPut.set(inserted.id, inserted);

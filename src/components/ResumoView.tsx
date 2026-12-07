@@ -8,6 +8,7 @@ import {
   Clock,
   Download,
   MapPin,
+  Printer,
   RefreshCw,
   Search,
   Share2,
@@ -39,8 +40,12 @@ import {
   SELO_TETO_ORCAMENTO,
 } from "../utils/executiveAnalytics";
 import {
+  shareOrDownloadPrazosPdf,
   shareOrDownloadResumoPdf,
+  shareOrDownloadTetoOrcamentoPdf,
+  type PrazoPrintOption,
   type ResumoLocalizacaoItem,
+  type TetoPrintOption,
 } from "../utils/resumoPdf";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 
@@ -59,7 +64,7 @@ interface ResumoViewProps {
 
 type ResumoSubTab = "geral" | "prazos" | "teto";
 type PrazoFilter = "todos" | "em_atraso" | "dentro_do_prazo";
-type TetoListFilter = "acima" | "todos";
+type TetoListFilter = "todos" | "conformes" | "acima";
 
 function formatDurationEstimate(days: number): string {
   if (days <= 0) return "Concluído";
@@ -100,7 +105,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   // Navegação em sub-abas limpas (2 no celular, 3 no PC)
   const [subTab, setSubTab] = useState<ResumoSubTab>("geral");
   const [prazoFilter, setPrazoFilter] = useState<PrazoFilter>("todos");
+  const [printPrazoOption, setPrintPrazoOption] = useState<PrazoPrintOption>("todos");
+  const [printIncluirPrevisoes, setPrintIncluirPrevisoes] = useState(true);
   const [tetoListFilter, setTetoListFilter] = useState<TetoListFilter>("acima");
+  const [printTetoOption, setPrintTetoOption] = useState<TetoPrintOption>("todos");
   const [searchTeto, setSearchTeto] = useState("");
 
   // Sincronização direta da Coluna W da planilha (PC apenas)
@@ -305,23 +313,38 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     });
   }, [isDesktop, allServicosCache, selosAtivos, areas, construtora, localizacao]);
 
-  const selosOrcamentoFiltrados = useMemo(() => {
-    if (!orcamentoResumo) return [];
-    const baseList =
-      tetoListFilter === "acima"
-        ? orcamentoResumo.selosAcimaTeto
-        : orcamentoResumo.todosAuditados;
-    const term = normalizeText(searchTeto);
-    if (!term) return baseList;
-    return baseList.filter(
-      (item) =>
-        normalizeText(item.numeroSelo).includes(term) ||
-        normalizeArea(item.localizacao).includes(normalizeArea(term)) ||
-        normalizeText(item.poligonal).includes(term) ||
-        normalizeText(item.proprietario).includes(term) ||
-        normalizeText(item.construtora).includes(term),
-    );
-  }, [orcamentoResumo, tetoListFilter, searchTeto]);
+  const filterOrcamentoList = useCallback(
+    (mode: TetoListFilter) => {
+      if (!orcamentoResumo) return [];
+      const baseList =
+        mode === "acima"
+          ? orcamentoResumo.selosAcimaTeto
+          : mode === "conformes"
+            ? orcamentoResumo.selosConformes
+            : orcamentoResumo.todosAuditados;
+      const term = normalizeText(searchTeto);
+      if (!term) return baseList;
+      return baseList.filter(
+        (item) =>
+          normalizeText(item.numeroSelo).includes(term) ||
+          normalizeArea(item.localizacao).includes(normalizeArea(term)) ||
+          normalizeText(item.poligonal).includes(term) ||
+          normalizeText(item.proprietario).includes(term) ||
+          normalizeText(item.construtora).includes(term),
+      );
+    },
+    [orcamentoResumo, searchTeto],
+  );
+
+  const selosOrcamentoFiltrados = useMemo(
+    () => filterOrcamentoList(tetoListFilter),
+    [filterOrcamentoList, tetoListFilter],
+  );
+
+  const selosOrcamentoParaImpressao = useMemo(
+    () => filterOrcamentoList(printTetoOption),
+    [filterOrcamentoList, printTetoOption],
+  );
 
   const previsoesContrato = useMemo(() => {
     if (!isDesktop) return null;
@@ -349,6 +372,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     if (prazoFilter === "todos") return controlePrazos.itens;
     return controlePrazos.itens.filter((i) => i.statusPrazo === prazoFilter);
   }, [controlePrazos.itens, prazoFilter]);
+
+  const prazosParaImpressao = useMemo(() => {
+    if (printPrazoOption === "todos") return controlePrazos.itens;
+    return controlePrazos.itens.filter((i) => i.statusPrazo === printPrazoOption);
+  }, [controlePrazos.itens, printPrazoOption]);
 
   const handleSyncColunaW = useCallback(async () => {
     if (syncingColW || !isOnline) return;
@@ -438,8 +466,75 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     }
   };
 
+  const handleExportPrazosPdf = async (preferShare: boolean) => {
+    if (exportingPdf) return;
+    setExportingPdf(true);
+    setPdfFeedback(null);
+    try {
+      const result = await shareOrDownloadPrazosPdf(
+        {
+          controlePrazos,
+          previsoesContrato: isDesktop ? previsoesContrato : null,
+          incluirPrevisoes: isDesktop && printIncluirPrevisoes,
+          filtroPrazo: printPrazoOption,
+          construtoraFiltro: construtora,
+          localizacaoFiltro: localizacao,
+        },
+        preferShare,
+      );
+      if (result === "shared") {
+        setPdfFeedback("Relatório de prazos em PDF pronto para envio.");
+      } else if (result === "downloaded") {
+        setPdfFeedback("PDF de previsão e prazos baixado com sucesso.");
+      }
+      if (result !== "cancelled") {
+        window.setTimeout(() => setPdfFeedback(null), 4000);
+      }
+    } catch {
+      setPdfFeedback("Não foi possível gerar o PDF de prazos neste dispositivo.");
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleExportTetoPdf = async (preferShare: boolean) => {
+    if (!isDesktop || !orcamentoResumo || exportingPdf) return;
+    setExportingPdf(true);
+    setPdfFeedback(null);
+    try {
+      const result = await shareOrDownloadTetoOrcamentoPdf(
+        {
+          orcamentoResumo,
+          itens: selosOrcamentoParaImpressao,
+          filtroTeto: printTetoOption,
+          tetoValor: SELO_TETO_ORCAMENTO,
+          construtoraFiltro: construtora,
+          localizacaoFiltro: localizacao,
+        },
+        preferShare,
+      );
+      if (result === "shared") {
+        setPdfFeedback("Relatório do teto orçamentário pronto para envio.");
+      } else if (result === "downloaded") {
+        setPdfFeedback("PDF do teto orçamentário baixado com sucesso.");
+      }
+      if (result !== "cancelled") {
+        window.setTimeout(() => setPdfFeedback(null), 4000);
+      }
+    } catch {
+      setPdfFeedback("Não foi possível gerar o PDF do teto orçamentário.");
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handlePrintPage = () => {
+    window.print();
+  };
+
   return (
-    <div className="space-y-5">
+    <>
+      <div className="space-y-5 print:hidden">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-semibold tracking-wider text-blue-700 uppercase">
@@ -457,6 +552,14 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
         {data && activeSubTab === "geral" && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handlePrintPage}
+              className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 transition-colors"
+            >
+              <Printer className="w-4 h-4" />
+              <span>Imprimir</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleExportPdf(true)}
@@ -951,6 +1054,109 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       {/* ABA: PREVISÕES & PRAZOS (No PC mostra previsões + controle de prazos; no Celular mostra controle de prazos limpo) */}
       {activeSubTab === "prazos" && (
         <div className="space-y-5">
+          {/* Barra de Impressão e PDF — Previsão & Prazos */}
+          <section className="bg-white rounded-2xl border border-blue-200 p-4 sm:p-5 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold tracking-wider text-blue-700 uppercase">
+                  Impressão e PDF · Previsão de prazo
+                </p>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Escolha os selos que deseja imprimir ou exportar em PDF.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrintPage}
+                  className="min-h-[40px] px-3.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                >
+                  <Printer className="w-4 h-4" />
+                  <span>Imprimir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportPrazosPdf(false)}
+                  disabled={exportingPdf}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{exportingPdf ? "Gerando..." : "Baixar PDF"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExportPrazosPdf(true)}
+                  disabled={exportingPdf}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 disabled:opacity-60 text-blue-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Enviar PDF</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-slate-100">
+              <div
+                role="radiogroup"
+                aria-label="Seleção de impressão de prazos"
+                className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1 w-full sm:w-auto sm:min-w-[340px]"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printPrazoOption === "todos"}
+                  onClick={() => setPrintPrazoOption("todos")}
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printPrazoOption === "todos"
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  Todos ({controlePrazos.totalEmAndamento})
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printPrazoOption === "em_atraso"}
+                  onClick={() => setPrintPrazoOption("em_atraso")}
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printPrazoOption === "em_atraso"
+                      ? "bg-rose-600 text-white shadow-xs"
+                      : "text-rose-700 hover:bg-rose-50"
+                  }`}
+                >
+                  Em atraso ({controlePrazos.emAtrasoCount})
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printPrazoOption === "dentro_do_prazo"}
+                  onClick={() => setPrintPrazoOption("dentro_do_prazo")}
+                  className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printPrazoOption === "dentro_do_prazo"
+                      ? "bg-[#176b4d] text-white shadow-xs"
+                      : "text-[#176b4d] hover:bg-emerald-50"
+                  }`}
+                >
+                  No prazo ({controlePrazos.dentroPrazoCount})
+                </button>
+              </div>
+
+              {isDesktop && previsoesContrato && (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={printIncluirPrevisoes}
+                    onChange={(e) => setPrintIncluirPrevisoes(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                  />
+                  <span>Incluir tabela de previsão de término (áreas e empresa)</span>
+                </label>
+              )}
+            </div>
+          </section>
+
           {isDesktop && previsoesContrato && (
             <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
               <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1358,6 +1564,90 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
           )}
 
+          {/* Barra de Impressão e PDF — Teto Orçamentário */}
+          <div className="rounded-xl border border-rose-200 bg-rose-50/35 p-3.5 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs font-bold text-rose-900 whitespace-nowrap">
+                Impressão e PDF:
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Seleção de impressão do teto orçamentário"
+                className="grid grid-cols-3 gap-1 rounded-xl bg-white border border-rose-200/80 p-1"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printTetoOption === "todos"}
+                  onClick={() => setPrintTetoOption("todos")}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printTetoOption === "todos"
+                      ? "bg-slate-900 text-white shadow-xs"
+                      : "text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  Auditados ({orcamentoResumo.totalAuditados})
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printTetoOption === "conformes"}
+                  onClick={() => setPrintTetoOption("conformes")}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printTetoOption === "conformes"
+                      ? "bg-[#176b4d] text-white shadow-xs"
+                      : "text-[#176b4d] hover:bg-emerald-50"
+                  }`}
+                >
+                  Conformes ({orcamentoResumo.totalConformes})
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={printTetoOption === "acima"}
+                  onClick={() => setPrintTetoOption("acima")}
+                  className={`min-h-[34px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
+                    printTetoOption === "acima"
+                      ? "bg-rose-600 text-white shadow-xs"
+                      : "text-rose-700 hover:bg-rose-50"
+                  }`}
+                >
+                  Acima do orçado ({orcamentoResumo.totalAcimaTeto})
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handlePrintPage}
+                disabled={orcamentoResumo.totalAuditados === 0}
+                className="min-h-[38px] px-3.5 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Imprimir</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportTetoPdf(false)}
+                disabled={exportingPdf || orcamentoResumo.totalAuditados === 0}
+                className="min-h-[38px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{exportingPdf ? "Gerando..." : "Baixar PDF"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleExportTetoPdf(true)}
+                disabled={exportingPdf || orcamentoResumo.totalAuditados === 0}
+                className="min-h-[38px] px-3.5 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-50 text-rose-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Enviar PDF</span>
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
               <div className="text-xs font-medium text-slate-500">Selos auditados (Col. W)</div>
@@ -1436,7 +1726,29 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-slate-100 p-1">
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setTetoListFilter("todos")}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                      tetoListFilter === "todos"
+                        ? "bg-white text-slate-900 shadow-xs"
+                        : "text-slate-600"
+                    }`}
+                  >
+                    Auditados ({orcamentoResumo.totalAuditados})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTetoListFilter("conformes")}
+                    className={`min-h-[38px] px-3 rounded-lg text-xs font-bold transition-colors ${
+                      tetoListFilter === "conformes"
+                        ? "bg-[#176b4d] text-white shadow-xs"
+                        : "text-[#176b4d]"
+                    }`}
+                  >
+                    Conformes ({orcamentoResumo.totalConformes})
+                  </button>
                   <button
                     type="button"
                     onClick={() => setTetoListFilter("acima")}
@@ -1447,17 +1759,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     }`}
                   >
                     Acima do orçado ({orcamentoResumo.totalAcimaTeto})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTetoListFilter("todos")}
-                    className={`min-h-[38px] px-3 rounded-lg text-xs font-bold transition-colors ${
-                      tetoListFilter === "todos"
-                        ? "bg-white text-slate-900 shadow-xs"
-                        : "text-slate-600"
-                    }`}
-                  >
-                    Todos auditados ({orcamentoResumo.totalAuditados})
                   </button>
                 </div>
 
@@ -1476,7 +1777,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               {selosOrcamentoFiltrados.length === 0 ? (
                 <p className="text-xs text-slate-500 py-4 text-center">
                   {tetoListFilter === "acima" && orcamentoResumo.totalAcimaTeto === 0
-                    ? "Nenhum selo acima do teto. Selecione 'Todos auditados' para ver os selos conformes."
+                    ? "Nenhum selo acima do teto. Selecione 'Auditados' ou 'Conformes' para ver os selos dentro do orçamento."
                     : "Nenhum selo corresponde ao filtro informado."}
                 </p>
               ) : (
@@ -1521,7 +1822,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               </span>
                             </td>
                             <td className="py-3 px-3">
-                              <div className="font-semibold text-slate-900">{item.localizacao}</div>
+                              {item.localizacao ? (
+                                <div className="font-semibold text-slate-900">{item.localizacao}</div>
+                              ) : (
+                                <div className="font-medium text-slate-500">Localização não informada</div>
+                              )}
                               <div className="flex items-center gap-1.5 mt-0.5 text-xs text-slate-500">
                                 <span
                                   className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${compTheme.badgeClass}`}
@@ -1571,6 +1876,396 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           )}
         </section>
       )}
-    </div>
+      </div>
+
+      {/* VERSÃO FORMATADA EXCLUSIVA PARA IMPRESSÃO (window.print) */}
+      <div className="hidden print:block space-y-4 text-slate-900 bg-white">
+        {activeSubTab === "geral" && data && (
+          <div className="space-y-4">
+            <div className="border-b-2 border-[#176b4d] pb-3 flex items-end justify-between">
+              <div>
+                <h1 className="text-xl font-bold text-[#176b4d]">Checklist de Obras — Resumo Geral</h1>
+                <p className="text-xs text-slate-600">
+                  Período: {formatDateBR(data.resumo.inicio)} a {formatDateBR(data.resumo.fim)} ·{" "}
+                  {construtora || "Todas as construtoras"}
+                  {localizacao ? ` · ${localizacao}` : ""}
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Gerado em {new Date().toLocaleDateString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-6 gap-2 text-center">
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Finalizados</div>
+                <div className="text-base font-bold font-mono-tabular">{data.resumo.finalizados}</div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Em andam.</div>
+                <div className="text-base font-bold font-mono-tabular">{totalEmAndamento}</div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Total selos</div>
+                <div className="text-base font-bold font-mono-tabular">{data.resumo.total_selos ?? 0}</div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">% Executado</div>
+                <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
+                  {data.resumo.percentual_executado !== null && data.resumo.percentual_executado !== undefined
+                    ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
+                    : "—"}
+                </div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Média efetivo</div>
+                <div className="text-base font-bold font-mono-tabular">
+                  {formatDecimal(data.resumo.media_efetivo, 2)}
+                </div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Tempo médio</div>
+                <div className="text-base font-bold font-mono-tabular">
+                  {data.resumo.tempo_medio_execucao !== null && data.resumo.tempo_medio_execucao !== undefined
+                    ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+                    : "—"}
+                </div>
+              </div>
+            </div>
+
+            {resumoPorLocalizacao.length > 0 && (
+              <div>
+                <h2 className="text-sm font-bold mb-1.5">Resumo por Localização</h2>
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100">
+                      <th className="py-1.5 px-2">Localização</th>
+                      <th className="py-1.5 px-2">Construtora</th>
+                      <th className="py-1.5 px-2 text-right">Finaliz.</th>
+                      <th className="py-1.5 px-2 text-right">Em andam.</th>
+                      <th className="py-1.5 px-2 text-right">Média (d)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {resumoPorLocalizacao.map((loc) => (
+                      <tr key={loc.localizacao}>
+                        <td className="py-1 px-2 font-semibold">{loc.localizacao}</td>
+                        <td className="py-1 px-2">{loc.construtora}</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">{loc.finalizados}</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">{loc.emAndamento}</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">
+                          {loc.mediaDias !== null ? formatDecimal(loc.mediaDias, 1) : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeSubTab === "prazos" && (
+          <div className="space-y-4">
+            <div className="border-b-2 border-blue-700 pb-3 flex items-end justify-between">
+              <div>
+                <h1 className="text-xl font-bold text-blue-800">
+                  Checklist de Obras — Previsão e Controle de Prazos
+                </h1>
+                <p className="text-xs text-slate-600">
+                  Seleção:{" "}
+                  {printPrazoOption === "todos"
+                    ? "Todos os selos em andamento"
+                    : printPrazoOption === "em_atraso"
+                      ? "Somente selos em atraso"
+                      : "Somente selos no prazo"}{" "}
+                  · {construtora || "Todas as construtoras"}
+                  {localizacao ? ` · ${localizacao}` : ""}
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Gerado em {new Date().toLocaleDateString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Em andamento</div>
+                <div className="text-base font-bold font-mono-tabular">{controlePrazos.totalEmAndamento}</div>
+              </div>
+              <div className="border border-rose-300 rounded-lg p-2">
+                <div className="text-[10px] text-rose-700">Em atraso</div>
+                <div className="text-base font-bold font-mono-tabular text-rose-700">
+                  {controlePrazos.emAtrasoCount}
+                </div>
+              </div>
+              <div className="border border-emerald-300 rounded-lg p-2">
+                <div className="text-[10px] text-[#176b4d]">No prazo</div>
+                <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
+                  {controlePrazos.dentroPrazoCount}
+                </div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Sem média</div>
+                <div className="text-base font-bold font-mono-tabular">{controlePrazos.semReferenciaCount}</div>
+              </div>
+            </div>
+
+            {isDesktop && printIncluirPrevisoes && previsoesContrato && (
+              <>
+                {previsoesContrato.porConstrutora.length > 0 && (
+                  <div>
+                    <h2 className="text-sm font-bold mb-1.5">Previsão Global de Contrato por Construtora</h2>
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-300 bg-slate-100">
+                          <th className="py-1.5 px-2">Construtora</th>
+                          <th className="py-1.5 px-2 text-right">Entregues / Est.</th>
+                          <th className="py-1.5 px-2 text-right">Restantes</th>
+                          <th className="py-1.5 px-2 text-right">Tempo médio</th>
+                          <th className="py-1.5 px-2 text-right">Ritmo</th>
+                          <th className="py-1.5 px-2 text-right">Previsão</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {previsoesContrato.porConstrutora.map((c) => (
+                          <tr key={c.construtora}>
+                            <td className="py-1 px-2 font-semibold">{c.construtora}</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {c.finalizados}/{c.totalEstimado}
+                            </td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">{c.restantes}</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {c.tempoMedioExecucaoDias !== null
+                                ? `${formatDecimal(c.tempoMedioExecucaoDias, 1)} d`
+                                : "—"}
+                            </td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {c.mediaDiasPorEntrega !== null
+                                ? `${formatDecimal(c.mediaDiasPorEntrega, 2)} d/s`
+                                : "—"}
+                            </td>
+                            <td className="py-1 px-2 text-right font-bold text-blue-800">
+                              {c.concluido
+                                ? "Concluído"
+                                : c.dataPrevisaoIso
+                                  ? formatDateBR(c.dataPrevisaoIso)
+                                  : "Sem histórico"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {previsoesContrato.porArea.length > 0 && (
+                  <div>
+                    <h2 className="text-sm font-bold mb-1.5">Previsão de Término por Área</h2>
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-300 bg-slate-100">
+                          <th className="py-1.5 px-2">Área / Localização</th>
+                          <th className="py-1.5 px-2">Construtora</th>
+                          <th className="py-1.5 px-2 text-right">Entreg. / Est.</th>
+                          <th className="py-1.5 px-2 text-right">Rest.</th>
+                          <th className="py-1.5 px-2 text-right">Média</th>
+                          <th className="py-1.5 px-2 text-right">Previsão</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {previsoesContrato.porArea.map((a) => (
+                          <tr key={a.localizacao}>
+                            <td className="py-1 px-2 font-semibold">{a.localizacao}</td>
+                            <td className="py-1 px-2">{a.construtora}</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {a.finalizados}/{a.totalEstimado}
+                            </td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">{a.restantes}</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {a.tempoMedioExecucaoDias !== null
+                                ? `${formatDecimal(a.tempoMedioExecucaoDias, 1)} d`
+                                : "—"}
+                            </td>
+                            <td className="py-1 px-2 text-right font-bold text-blue-800">
+                              {a.concluida
+                                ? "Concluída"
+                                : a.dataPrevisaoIso
+                                  ? formatDateBR(a.dataPrevisaoIso)
+                                  : "Aguardando"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            )}
+
+            <div>
+              <h2 className="text-sm font-bold mb-1.5">
+                Controle de Prazos ({prazosParaImpressao.length} selos)
+              </h2>
+              {prazosParaImpressao.length === 0 ? (
+                <p className="text-xs text-slate-500">Nenhum selo encontrado para esta seleção.</p>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100">
+                      <th className="py-1.5 px-2">Selo</th>
+                      <th className="py-1.5 px-2">Localização</th>
+                      <th className="py-1.5 px-2">Construtora</th>
+                      <th className="py-1.5 px-2">Polig.</th>
+                      <th className="py-1.5 px-2">Início</th>
+                      <th className="py-1.5 px-2 text-right">Em exec.</th>
+                      <th className="py-1.5 px-2 text-right">Média</th>
+                      <th className="py-1.5 px-2 text-right">Situação</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {prazosParaImpressao.map((item) => (
+                      <tr key={item.id}>
+                        <td className="py-1 px-2 font-bold font-mono-tabular">Selo {item.numeroSelo}</td>
+                        <td className="py-1 px-2">{item.localizacao}</td>
+                        <td className="py-1 px-2">{item.construtora}</td>
+                        <td className="py-1 px-2">{item.poligonal}</td>
+                        <td className="py-1 px-2 font-mono-tabular">{formatDateBR(item.dataInicio)}</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">{item.diasEmAndamento} d</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">
+                          {item.mediaReferenciaDias !== null
+                            ? `${formatDecimal(item.mediaReferenciaDias, 1)} d`
+                            : "—"}
+                        </td>
+                        <td className="py-1 px-2 text-right font-bold">
+                          {item.statusPrazo === "em_atraso" ? (
+                            <span className="text-rose-700">
+                              Em atraso (+{formatDecimal(item.diferencaDias ?? 0, 1)} d)
+                            </span>
+                          ) : item.statusPrazo === "dentro_do_prazo" ? (
+                            <span className="text-[#176b4d]">No prazo</span>
+                          ) : (
+                            <span className="text-slate-500">Sem média</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isDesktop && activeSubTab === "teto" && orcamentoResumo && (
+          <div className="space-y-4">
+            <div className="border-b-2 border-rose-700 pb-3 flex items-end justify-between">
+              <div>
+                <h1 className="text-xl font-bold text-rose-800">
+                  Checklist de Obras — Teto Orçamentário (Coluna W)
+                </h1>
+                <p className="text-xs text-slate-600">
+                  Seleção:{" "}
+                  {printTetoOption === "todos"
+                    ? "Todos os selos auditados"
+                    : printTetoOption === "conformes"
+                      ? "Somente selos conformes (≤ teto)"
+                      : "Somente selos acima do orçado"}{" "}
+                  · Teto: {formatCurrencyBRL(SELO_TETO_ORCAMENTO)} ·{" "}
+                  {construtora || "Todas as construtoras"}
+                  {localizacao ? ` · ${localizacao}` : ""}
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Gerado em {new Date().toLocaleDateString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Auditados (Col. W)</div>
+                <div className="text-base font-bold font-mono-tabular">{orcamentoResumo.totalAuditados}</div>
+              </div>
+              <div className="border border-emerald-300 rounded-lg p-2">
+                <div className="text-[10px] text-[#176b4d]">Conformes (≤ teto)</div>
+                <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
+                  {orcamentoResumo.totalConformes}
+                </div>
+              </div>
+              <div className="border border-rose-300 rounded-lg p-2">
+                <div className="text-[10px] text-rose-700">Acima do orçado</div>
+                <div className="text-base font-bold font-mono-tabular text-rose-700">
+                  {orcamentoResumo.totalAcimaTeto}
+                </div>
+              </div>
+              <div className="border border-rose-300 rounded-lg p-2">
+                <div className="text-[10px] text-rose-700">Estouro acumulado</div>
+                <div className="text-sm font-bold font-mono-tabular text-rose-700">
+                  {formatCurrencyBRL(orcamentoResumo.totalExcedente)}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h2 className="text-sm font-bold mb-1.5">
+                {printTetoOption === "todos"
+                  ? "Todos os selos auditados"
+                  : printTetoOption === "conformes"
+                    ? "Selos conformes (≤ teto)"
+                    : "Selos acima do orçado"}{" "}
+                ({selosOrcamentoParaImpressao.length})
+              </h2>
+              {selosOrcamentoParaImpressao.length === 0 ? (
+                <p className="text-xs text-slate-500">Nenhum selo encontrado para esta seleção.</p>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100">
+                      <th className="py-1.5 px-2">Selo</th>
+                      <th className="py-1.5 px-2">Localização / Polig.</th>
+                      <th className="py-1.5 px-2">Construtora</th>
+                      <th className="py-1.5 px-2">Proprietário</th>
+                      <th className="py-1.5 px-2 text-right">Valor final</th>
+                      <th className="py-1.5 px-2 text-right">Situação vs Teto</th>
+                      <th className="py-1.5 px-2 text-right">% Teto</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {selosOrcamentoParaImpressao.map((item) => (
+                      <tr key={item.key}>
+                        <td className="py-1 px-2 font-bold font-mono-tabular">Selo {item.numeroSelo}</td>
+                        <td className="py-1 px-2">
+                          {item.localizacao || "Não informada"}
+                          {item.poligonal ? ` · Pol. ${item.poligonal}` : ""}
+                        </td>
+                        <td className="py-1 px-2">{item.construtora}</td>
+                        <td className="py-1 px-2">{item.proprietario || "—"}</td>
+                        <td className="py-1 px-2 text-right font-bold font-mono-tabular">
+                          {formatCurrencyBRL(item.valorFinalTotal)}
+                        </td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">
+                          {item.isAcima ? (
+                            <span className="font-bold text-rose-700">
+                              +{formatCurrencyBRL(item.excedente)}
+                            </span>
+                          ) : (
+                            <span className="font-semibold text-[#176b4d]">
+                              Folga {formatCurrencyBRL(Math.abs(item.excedente))}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1 px-2 text-right font-bold font-mono-tabular">
+                          {formatDecimal(item.percentualTeto, 1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </>
   );
 };
