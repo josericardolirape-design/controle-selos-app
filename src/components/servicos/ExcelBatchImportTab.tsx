@@ -506,7 +506,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <strong>serviços selos</strong> adicionando automaticamente as colunas{" "}
               <strong>T (Adição), U (Supressão), V (Saldo = Q+T-U), W (Valor final = V*R)</strong>{" "}
               e <strong>X (Log)</strong>, verifique duplicidades contra o aplicativo e sincronize no
-              Supabase. Disponível para todos os usuários no PC.
+              Supabase. Operação exclusiva para Administrador no PC (via Fila &amp; Sync).
             </p>
           </div>
           {allRows.length > 0 && (

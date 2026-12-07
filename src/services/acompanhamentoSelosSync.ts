@@ -81,7 +81,23 @@ export async function fetchLiveSelosAndAreasFromSupabase(
 
   const [areasRaw, polysRaw, selosRaw] = await Promise.all([
     fetchPaged("areas", "id, legacy_id, nome, construtora, version, updated_at"),
-    fetchPaged("poligonais", "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at"),
+    (async () => {
+      try {
+        return await fetchPaged(
+          "poligonais",
+          "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at",
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/qtd_selos_previstos/i.test(msg)) {
+          return fetchPaged(
+            "poligonais",
+            "id, legacy_id, area_id, localizacao, poligonal, version, updated_at",
+          );
+        }
+        throw err;
+      }
+    })(),
     fetchPaged(
       "selos",
       "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",

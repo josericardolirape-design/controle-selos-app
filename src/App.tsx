@@ -912,7 +912,6 @@ export default function App() {
               onCreateServicoSelo={handleCreateServicoSelo}
               canManageScript={canManageAdmin}
               syncVersion={syncVersion}
-              onBatchSyncComplete={refreshFromDexie}
               onSearchFocusChange={setIsLocationSearching}
               initialLookup={servicosLookupTarget}
             />
@@ -933,6 +932,11 @@ export default function App() {
               syncStatus={syncStatus}
               userProfile={userProfile}
               gasBackupUrl={gasUrl}
+              areas={cache.areas}
+              poligonaisPorArea={cache.poligonaisPorArea}
+              selosReferencia={
+                cache.selosTodos && cache.selosTodos.length > 0 ? cache.selosTodos : selosEmAndamento
+              }
               onSyncNow={() => triggerSync(true)}
               onRemoveItem={async (clientOpId) => {
                 await syncEngine.removeOutboxItem(clientOpId);

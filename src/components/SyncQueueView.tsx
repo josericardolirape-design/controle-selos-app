@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -17,21 +17,37 @@ import {
   UploadCloud,
   Wifi,
 } from "lucide-react";
+import { useIsDesktop } from "../hooks/useIsDesktop";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
-import { DEFAULT_GAS_URL, isValidGasUrl } from "../services/checklistClient";
+import { DEFAULT_GAS_URL, getStoredResponsavelLog, isValidGasUrl } from "../services/checklistClient";
 import {
   importFromGoogleSheetsBackup,
   type SheetsMigrationProgress,
   type SheetsMigrationSummary,
 } from "../services/sheetsImporter";
-import type { SyncOutboxItem, SyncStatusState, UserProfile } from "../types/checklist";
+import type {
+  AreaItem,
+  SeloItem,
+  SyncOutboxItem,
+  SyncStatusState,
+  UserProfile,
+} from "../types/checklist";
 import { PWAInstallButton } from "./PWAInstallButton";
+
+const ExcelBatchImportTab = lazy(() =>
+  import("./servicos/ExcelBatchImportTab").then((m) => ({
+    default: m.ExcelBatchImportTab,
+  })),
+);
 
 interface SyncQueueViewProps {
   outbox: SyncOutboxItem[];
   syncStatus: SyncStatusState;
   userProfile: UserProfile | null;
   gasBackupUrl: string;
+  areas?: AreaItem[];
+  poligonaisPorArea?: Record<string, string[]>;
+  selosReferencia?: SeloItem[];
   onSyncNow: () => Promise<void>;
   onRemoveItem: (clientOpId: string) => Promise<void>;
   onOpenConflictModal: () => void;
@@ -45,6 +61,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   syncStatus,
   userProfile,
   gasBackupUrl,
+  areas = [],
+  poligonaisPorArea = {},
+  selosReferencia = [],
   onSyncNow,
   onRemoveItem,
   onOpenConflictModal,
@@ -52,6 +71,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   onMigrationComplete,
   onSignOut,
 }) => {
+  const isDesktop = useIsDesktop();
+  const [syncSubTab, setSyncSubTab] = useState<"fila" | "importar_excel">("fila");
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
@@ -67,6 +88,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  useEffect(() => {
+    if ((!isDesktop || !isAdmin) && syncSubTab === "importar_excel") {
+      setSyncSubTab("fila");
+    }
+  }, [isDesktop, isAdmin, syncSubTab]);
 
   useEffect(() => {
     if (!showRawScript || rawScriptCode) return;
@@ -204,6 +231,61 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       </div>
 
+      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões vs Importar Excel */}
+      {isAdmin && isDesktop && (
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+          <button
+            type="button"
+            onClick={() => setSyncSubTab("fila")}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+              syncSubTab === "fila"
+                ? "bg-white text-slate-900 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <RefreshCw className="w-4 h-4 text-[#176b4d]" />
+            <span>Fila &amp; Conexões</span>
+            {pendingOrErrorItems.length > 0 && (
+              <span className="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800">
+                {pendingOrErrorItems.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSyncSubTab("importar_excel")}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+              syncSubTab === "importar_excel"
+                ? "bg-white text-[#5b21b6] shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4 text-[#5b21b6]" />
+            <span>Importar Excel (PC · Administrador)</span>
+          </button>
+        </div>
+      )}
+
+      {isAdmin && isDesktop && syncSubTab === "importar_excel" ? (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando importador Excel (Administrador)...
+            </div>
+          }
+        >
+          <ExcelBatchImportTab
+            responsavel={userProfile?.nome || getStoredResponsavelLog() || "Administrador"}
+            isOnline={syncStatus.online}
+            selosReferencia={selosReferencia}
+            areas={areas}
+            poligonaisPorArea={poligonaisPorArea}
+            onBatchSyncComplete={onMigrationComplete}
+          />
+        </Suspense>
+      ) : (
+        <>
       {/* Resumo de Status + Conta */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
@@ -551,6 +633,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </form>
           )}
         </section>
+      )}
+        </>
       )}
     </div>
   );
