@@ -32,6 +32,7 @@ import {
   computeSelosOrcamentoResumo,
 } from "../utils/executiveAnalytics";
 import { buildPrazosPdf, buildTetoOrcamentoPdf } from "../utils/resumoPdf";
+import { searchGlobalSelos } from "../utils/globalSealSearch";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -1377,6 +1378,68 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const grouped = groupServicosComAlteracao(alterados);
     expect(grouped).toHaveLength(1);
     expect(grouped[0].itens).toHaveLength(1);
+  });
+
+  it("13. searchGlobalSelos lista todas as áreas com mesmo número de selo para desambiguação e prioriza em andamento", () => {
+    const areas: AreaItem[] = [
+      { id: "a1", nome: "Campina do Barreto", construtora: "Multiset", version: 1 },
+      { id: "a2", nome: "Mustardinha", construtora: "Elite", version: 1 },
+      { id: "a3", nome: "Dois Unidos I", construtora: "Multiset", version: 1 },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "s-fin",
+        numero_selo: "012",
+        localizacao: "Mustardinha",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-10-01",
+        data_fim: "2026-10-20",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "s-open",
+        numero_selo: "012",
+        localizacao: "Campina do Barreto",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-11-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-prefix",
+        numero_selo: "012A",
+        localizacao: "Dois Unidos I",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-11-15",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "s-del",
+        numero_selo: "012",
+        localizacao: "Dois Unidos I",
+        poligonal: "Poligonal 3",
+        data_inicio: "2026-11-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        deleted_at: "2026-11-20T00:00:00Z",
+      },
+    ];
+
+    const matches = searchGlobalSelos({ query: "012", selos, areas });
+    expect(matches).toHaveLength(3);
+    // Exato + em andamento primeiro
+    expect(matches[0].selo.id).toBe("s-open");
+    expect(matches[0].construtora).toBe("Multiset");
+    // Exato + finalizado antes de prefixo parcial
+    expect(matches[1].selo.id).toBe("s-fin");
+    expect(matches[1].construtora).toBe("Elite");
+    // Prefixo parcial por último
+    expect(matches[2].selo.id).toBe("s-prefix");
   });
 });
 

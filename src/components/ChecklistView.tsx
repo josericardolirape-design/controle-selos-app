@@ -11,6 +11,7 @@ import {
   Minus,
   Plus,
   Search,
+  Tag,
   Trash2,
   Users,
   X,
@@ -25,6 +26,7 @@ import {
   todayIsoDate,
 } from "../services/checklistClient";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
+import { searchGlobalSelos } from "../utils/globalSealSearch";
 
 interface ChecklistViewProps {
   areas: AreaItem[];
@@ -97,6 +99,10 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [locQuery, setLocQuery] = useState("");
   const [showSuggestions, setShowSuggestions] = useState(false);
   const searchBoxRef = useRef<HTMLDivElement>(null);
+  const [globalSealQuery, setGlobalSealQuery] = useState("");
+  const [showGlobalSealSuggestions, setShowGlobalSealSuggestions] = useState(false);
+  const [globalSealHint, setGlobalSealHint] = useState<string | null>(null);
+  const globalSealBoxRef = useRef<HTMLDivElement>(null);
   const [selectedLocalizacao, setSelectedLocalizacao] = useState("");
   const [selectedPoligonal, setSelectedPoligonal] = useState("");
 
@@ -171,6 +177,22 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       .slice(0, 15)
       .map((item) => item.area);
   }, [areas, locQuery, selectedLocalizacao]);
+
+  const allSelosForGlobalSearch = useMemo(
+    () => (selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento),
+    [selosTodos, selosEmAndamento],
+  );
+
+  const globalSealMatches = useMemo(
+    () =>
+      searchGlobalSelos({
+        query: globalSealQuery,
+        selos: allSelosForGlobalSearch,
+        areas,
+        limit: 20,
+      }),
+    [globalSealQuery, allSelosForGlobalSearch, areas],
+  );
 
   const hasExactAreaMatch = useMemo(() => {
     const q = normalizeArea(locQuery);
@@ -307,9 +329,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   }, [selectedLocalizacao, selectedPoligonal, isConnected, onRefreshSelos]);
 
   useEffect(() => {
-    onSearchFocusChange?.(showSuggestions);
+    onSearchFocusChange?.(showSuggestions || showGlobalSealSuggestions);
     return () => onSearchFocusChange?.(false);
-  }, [showSuggestions, onSearchFocusChange]);
+  }, [showSuggestions, showGlobalSealSuggestions, onSearchFocusChange]);
 
   useEffect(() => {
     if (!showSuggestions) return;
@@ -322,11 +344,23 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     return () => document.removeEventListener("pointerdown", handlePointerDown);
   }, [showSuggestions]);
 
+  useEffect(() => {
+    if (!showGlobalSealSuggestions) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (globalSealBoxRef.current && !globalSealBoxRef.current.contains(event.target as Node)) {
+        setShowGlobalSealSuggestions(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [showGlobalSealSuggestions]);
+
   const handleSelectArea = (area: AreaItem) => {
     const areaKey = normalizeArea(area.nome);
     setSelectedLocalizacao(area.nome);
     setLocQuery(area.nome);
     setShowSuggestions(false);
+    setSeloFilter("");
     const knownPolys = new Set<string>();
     (poligonaisPorArea[areaKey] || []).forEach((p) => {
       const c = String(p || "").trim();
@@ -342,6 +376,34 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setSelectedPoligonal(polys[0]);
     } else if (!polys.some((p) => normalizeText(p) === normalizeText(selectedPoligonal))) {
       setSelectedPoligonal("");
+    }
+  };
+
+  const handleSelectGlobalSelo = (selo: SeloItem) => {
+    const areaKey = normalizeArea(selo.localizacao);
+    const matchedArea = areas.find((a) => normalizeArea(a.nome) === areaKey);
+    const resolvedLoc = matchedArea?.nome || selo.localizacao;
+
+    const knownPolys = poligonaisPorArea[areaKey] || [];
+    const matchedPoly = knownPolys.find(
+      (p) => normalizeText(p) === normalizeText(selo.poligonal),
+    );
+    const resolvedPoly = matchedPoly || selo.poligonal;
+
+    setSelectedLocalizacao(resolvedLoc);
+    setLocQuery(resolvedLoc);
+    setSelectedPoligonal(resolvedPoly);
+    setShowSuggestions(false);
+    setShowGlobalSealSuggestions(false);
+    setGlobalSealHint(null);
+    setGlobalSealQuery("");
+    setVisibleSealCount(10);
+
+    if (selo.status === "em_andamento") {
+      setSeloFilter(selo.numero_selo);
+    } else {
+      setSeloFilter("");
+      openSealModal(selo, false);
     }
   };
 
@@ -574,6 +636,140 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
 
           {mode === "pesquisar" ? (
             <div className="space-y-4">
+              {/* Busca Global por Número do Selo (com desambiguação por área/poligonal) */}
+              <div ref={globalSealBoxRef} className="relative">
+                <label
+                  htmlFor="global-seal-search"
+                  className="block text-sm font-semibold text-slate-800 mb-1.5"
+                >
+                  Buscar selo direto (todas as áreas)
+                </label>
+                <div className="relative">
+                  <Tag className="w-4 h-4 text-[#176b4d] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="global-seal-search"
+                    type="text"
+                    value={globalSealQuery}
+                    onFocus={() => setShowGlobalSealSuggestions(true)}
+                    onChange={(e) => {
+                      setGlobalSealQuery(e.target.value);
+                      setShowGlobalSealSuggestions(true);
+                      setGlobalSealHint(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && globalSealQuery.trim()) {
+                        e.preventDefault();
+                        if (globalSealMatches.length === 1) {
+                          handleSelectGlobalSelo(globalSealMatches[0].selo);
+                        } else if (globalSealMatches.length > 1) {
+                          setShowGlobalSealSuggestions(true);
+                          setGlobalSealHint(
+                            `Encontrado em ${globalSealMatches.length} locais — escolha a área abaixo.`,
+                          );
+                        }
+                      }
+                    }}
+                    placeholder="Digite o nº do selo (ex.: 104, H6)..."
+                    autoComplete="off"
+                    className="w-full min-h-[48px] rounded-xl border border-emerald-200 bg-emerald-50/40 pl-10 pr-10 text-base font-mono-tabular text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:bg-white focus:border-[#176b4d] focus:outline-none focus:ring-2 focus:ring-[#176b4d]/20 transition-colors"
+                  />
+                  {globalSealQuery && (
+                    <button
+                      type="button"
+                      aria-label="Limpar busca global de selo"
+                      onClick={() => {
+                        setGlobalSealQuery("");
+                        setGlobalSealHint(null);
+                        setShowGlobalSealSuggestions(false);
+                      }}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+
+                {globalSealHint && (
+                  <p className="mt-1.5 text-xs font-semibold text-amber-800">{globalSealHint}</p>
+                )}
+
+                {showGlobalSealSuggestions && globalSealQuery.trim() && (
+                  <div className="mt-1.5 max-h-72 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-lg divide-y divide-slate-100 z-30 relative">
+                    {globalSealMatches.length === 0 ? (
+                      <div className="px-3.5 py-3 text-xs text-slate-500">
+                        Nenhum selo encontrado com &ldquo;{globalSealQuery.trim()}&rdquo;.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="px-3.5 py-2 bg-slate-50 text-[11px] font-semibold text-slate-600">
+                          {globalSealMatches.length === 1
+                            ? "1 selo encontrado — toque para abrir"
+                            : `${globalSealMatches.length} selos encontrados — escolha a área e poligonal:`}
+                        </div>
+                        {globalSealMatches.map(({ selo, construtora }) => {
+                          const compTheme = getConstrutoraTheme(construtora);
+                          const isOpen = selo.status === "em_andamento";
+                          return (
+                            <button
+                              key={selo.id}
+                              type="button"
+                              onClick={() => handleSelectGlobalSelo(selo)}
+                              className="w-full min-h-[54px] px-3.5 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-emerald-50/50 active:bg-emerald-50 transition-colors"
+                            >
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-sm font-bold font-mono-tabular text-slate-900">
+                                    Selo {selo.numero_selo}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                      isOpen
+                                        ? "bg-amber-50 text-amber-800 border border-amber-200"
+                                        : "bg-slate-100 text-slate-600"
+                                    }`}
+                                  >
+                                    {isOpen ? "Em andamento" : "Finalizado"}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${compTheme.badgeClass}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                    <span>{construtora}</span>
+                                  </span>
+                                  <span className="font-semibold text-slate-800 truncate">
+                                    {selo.localizacao}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono-tabular">
+                                    Poligonal {selo.poligonal}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500 font-mono-tabular">
+                                  Início {formatDateBR(selo.data_inicio)}
+                                  {selo.data_fim ? ` · Fim ${formatDateBR(selo.data_fim)}` : ""}
+                                  {selo.pendencia ? ` · Pendência: ${selo.pendencia}` : ""}
+                                </div>
+                              </div>
+                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                            </button>
+                          );
+                        })}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="relative flex items-center gap-2">
+                <div className="flex-1 h-px bg-slate-100" />
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  ou selecione por localização
+                </span>
+                <div className="flex-1 h-px bg-slate-100" />
+              </div>
+
               {/* Campo de Localização com autocomplete instantâneo local */}
               <div ref={searchBoxRef} className="relative">
                 <label
@@ -962,14 +1158,26 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 {/* Filtros da lista (busca por número + ordenação) */}
                 {(totalOpenSelosCount > 0 || seloFilter) && (
                   <div className="grid grid-cols-1 sm:grid-cols-[1fr_220px] gap-2.5">
-                    <input
-                      type="text"
-                      aria-label="Filtrar número do selo em andamento"
-                      value={seloFilter}
-                      onChange={(e) => setSeloFilter(e.target.value)}
-                      placeholder="Filtrar número do selo em andamento..."
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                    />
+                    <div className="relative">
+                      <input
+                        type="text"
+                        aria-label="Filtrar número do selo em andamento"
+                        value={seloFilter}
+                        onChange={(e) => setSeloFilter(e.target.value)}
+                        placeholder="Filtrar número do selo em andamento..."
+                        className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                      />
+                      {seloFilter && (
+                        <button
+                          type="button"
+                          aria-label="Limpar filtro do selo"
+                          onClick={() => setSeloFilter("")}
+                          className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
                     <select
                       aria-label="Ordenar selos em andamento"
                       value={sealSort}
