@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -17,7 +17,6 @@ import {
   UploadCloud,
   Wifi,
 } from "lucide-react";
-import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
 import { DEFAULT_GAS_URL, isValidGasUrl } from "../services/checklistClient";
 import {
@@ -57,6 +56,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [showRawScript, setShowRawScript] = useState(false);
+  const [rawScriptCode, setRawScriptCode] = useState("");
   const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
@@ -68,7 +68,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
 
+  useEffect(() => {
+    if (!showRawScript || rawScriptCode) return;
+    let active = true;
+    void import("../data/optimizedAppsScript").then((m) => {
+      if (active) setRawScriptCode(m.OPTIMIZED_APPS_SCRIPT_CODE);
+    });
+    return () => {
+      active = false;
+    };
+  }, [showRawScript, rawScriptCode]);
+
   const handleCopyScript = async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
     try {
       await navigator.clipboard.writeText(OPTIMIZED_APPS_SCRIPT_CODE);
       setCopiedScript(true);
@@ -92,7 +104,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     }
   };
 
-  const handleDownloadScript = () => {
+  const handleDownloadScript = async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
     const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
       type: "text/plain;charset=utf-8",
     });
@@ -413,7 +426,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={handleDownloadScript}
+                onClick={() => void handleDownloadScript()}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 shrink-0"
               >
                 <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
@@ -527,7 +540,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   </p>
                   <textarea
                     readOnly
-                    value={OPTIMIZED_APPS_SCRIPT_CODE}
+                    value={rawScriptCode || "Carregando código v2.8..."}
                     onFocus={(e) => e.currentTarget.select()}
                     onClick={(e) => e.currentTarget.select()}
                     rows={8}

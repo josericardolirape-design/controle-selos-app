@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckSquare,
@@ -14,10 +14,19 @@ import { AuthLoginView } from "./components/AuthLoginView";
 import { ChecklistView } from "./components/ChecklistView";
 import { ConflictResolutionModal } from "./components/ConflictResolutionModal";
 import { PWAInstallButton } from "./components/PWAInstallButton";
-import { ResumoView } from "./components/ResumoView";
-import { ServicosSelosView } from "./components/ServicosSelosView";
-import { SyncQueueView } from "./components/SyncQueueView";
 import { useIsDesktop } from "./hooks/useIsDesktop";
+
+const ResumoView = lazy(() =>
+  import("./components/ResumoView").then((m) => ({ default: m.ResumoView })),
+);
+const ServicosSelosView = lazy(() =>
+  import("./components/ServicosSelosView").then((m) => ({
+    default: m.ServicosSelosView,
+  })),
+);
+const SyncQueueView = lazy(() =>
+  import("./components/SyncQueueView").then((m) => ({ default: m.SyncQueueView })),
+);
 import {
   db,
   loadLocalSnapshot,
@@ -174,6 +183,13 @@ export default function App() {
     lastError: null,
   });
   const [showConflictModal, setShowConflictModal] = useState(false);
+  const [servicosLookupTarget, setServicosLookupTarget] = useState<{
+    localizacao: string;
+    poligonal: string;
+    numeroSelo: string;
+    requestId: number;
+  } | null>(null);
+  const lookupRequestCounterRef = useRef(0);
 
   const [isLocationSearching, setIsLocationSearching] = useState(false);
   const [isInputFocused, setIsInputFocused] = useState(false);
@@ -181,6 +197,26 @@ export default function App() {
   const blurTimerRef = useRef<number | null>(null);
 
   const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
+
+  const selosEmAndamento = useMemo(
+    () =>
+      cache.selosTodos && cache.selosTodos.length > 0
+        ? cache.selosTodos.filter((s) => s.status === "em_andamento")
+        : cache.selosEmAndamento,
+    [cache.selosTodos, cache.selosEmAndamento],
+  );
+
+  const handleInspectSeloServicos = useCallback(
+    (target: { localizacao: string; poligonal: string; numeroSelo: string }) => {
+      lookupRequestCounterRef.current += 1;
+      setServicosLookupTarget({
+        ...target,
+        requestId: lookupRequestCounterRef.current,
+      });
+      setActiveTab("servicos_selos");
+    },
+    [],
+  );
 
   const gasUrlRef = useRef(gasUrl);
   useEffect(() => {
@@ -802,7 +838,7 @@ export default function App() {
             construtoras={cache.construtoras}
             poligonaisPorArea={cache.poligonaisPorArea}
             poligonaisDetalhadas={cache.poligonaisDetalhadas}
-            selosEmAndamento={cache.selosEmAndamento}
+            selosEmAndamento={selosEmAndamento}
             selosTodos={cache.selosTodos}
             isConnected={isOnline && supabaseReady}
             canManageCadastrosAndDeletes={canManageAdmin}
@@ -819,65 +855,94 @@ export default function App() {
         )}
 
         {activeTab === "resumo" && (
-          <ResumoView
-            construtoras={cache.construtoras}
-            areas={cache.areas}
-            poligonaisDetalhadas={cache.poligonaisDetalhadas}
-            selosEmAndamento={cache.selosEmAndamento}
-            selosTodos={cache.selosTodos}
-            gasUrl={gasUrl}
-            isOnline={isOnline}
-            isConnected={isOnline && supabaseReady}
-            syncVersion={syncVersion}
-            onOpenSetup={() => void triggerSync(true)}
-          />
+          <Suspense
+            fallback={
+              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                <RefreshCw className="w-4 h-4 animate-spin text-blue-700" />
+                <span>Carregando resumo...</span>
+              </div>
+            }
+          >
+            <ResumoView
+              construtoras={cache.construtoras}
+              areas={cache.areas}
+              poligonaisDetalhadas={cache.poligonaisDetalhadas}
+              selosEmAndamento={selosEmAndamento}
+              selosTodos={cache.selosTodos}
+              gasUrl={gasUrl}
+              isOnline={isOnline}
+              isConnected={isOnline && supabaseReady}
+              syncVersion={syncVersion}
+              onOpenSetup={() => void triggerSync(true)}
+              onInspectSeloServicos={handleInspectSeloServicos}
+            />
+          </Suspense>
         )}
 
         {activeTab === "servicos_selos" && (
-          <ServicosSelosView
-            gasUrl={gasUrl}
-            areas={cache.areas}
-            poligonaisPorArea={cache.poligonaisPorArea}
-            selosEmAndamento={cache.selosEmAndamento}
-            selosTodos={cache.selosTodos}
-            isConnected={Boolean(gasUrl.trim())}
-            isOnline={isOnline}
-            defaultResponsavel={userProfile?.nome || ""}
-            supportsServicosSelos={cache.supportsServicosSelos}
-            servicosSelosParserVersion={cache.servicosSelosParserVersion}
-            onMarkSupportsServicosSelos={(supported, parserVersion) =>
-              setCache((prev) => ({
-                ...prev,
-                supportsServicosSelos: supported,
-                servicosSelosParserVersion:
-                  parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
-              }))
+          <Suspense
+            fallback={
+              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                <RefreshCw className="w-4 h-4 animate-spin text-[#5b21b6]" />
+                <span>Carregando serviços...</span>
+              </div>
             }
-            onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
-            onUpdateServicoSelo={handleUpdateServicoSelo}
-            onCreateServicoSelo={handleCreateServicoSelo}
-            canManageScript={canManageAdmin}
-            syncVersion={syncVersion}
-            onSearchFocusChange={setIsLocationSearching}
-          />
+          >
+            <ServicosSelosView
+              gasUrl={gasUrl}
+              areas={cache.areas}
+              poligonaisPorArea={cache.poligonaisPorArea}
+              selosEmAndamento={selosEmAndamento}
+              selosTodos={cache.selosTodos}
+              isConnected={Boolean(gasUrl.trim())}
+              isOnline={isOnline}
+              defaultResponsavel={userProfile?.nome || ""}
+              supportsServicosSelos={cache.supportsServicosSelos}
+              servicosSelosParserVersion={cache.servicosSelosParserVersion}
+              onMarkSupportsServicosSelos={(supported, parserVersion) =>
+                setCache((prev) => ({
+                  ...prev,
+                  supportsServicosSelos: supported,
+                  servicosSelosParserVersion:
+                    parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
+                }))
+              }
+              onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
+              onUpdateServicoSelo={handleUpdateServicoSelo}
+              onCreateServicoSelo={handleCreateServicoSelo}
+              canManageScript={canManageAdmin}
+              syncVersion={syncVersion}
+              onSearchFocusChange={setIsLocationSearching}
+              initialLookup={servicosLookupTarget}
+            />
+          </Suspense>
         )}
 
         {activeTab === "sync" && canManageAdmin && (
-          <SyncQueueView
-            outbox={outbox}
-            syncStatus={syncStatus}
-            userProfile={userProfile}
-            gasBackupUrl={gasUrl}
-            onSyncNow={() => triggerSync(true)}
-            onRemoveItem={async (clientOpId) => {
-              await syncEngine.removeOutboxItem(clientOpId);
-              await refreshFromDexie();
-            }}
-            onOpenConflictModal={() => setShowConflictModal(true)}
-            onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
-            onMigrationComplete={refreshFromDexie}
-            onSignOut={handleSignOut}
-          />
+          <Suspense
+            fallback={
+              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                <RefreshCw className="w-4 h-4 animate-spin text-amber-700" />
+                <span>Carregando fila e sincronização...</span>
+              </div>
+            }
+          >
+            <SyncQueueView
+              outbox={outbox}
+              syncStatus={syncStatus}
+              userProfile={userProfile}
+              gasBackupUrl={gasUrl}
+              onSyncNow={() => triggerSync(true)}
+              onRemoveItem={async (clientOpId) => {
+                await syncEngine.removeOutboxItem(clientOpId);
+                await refreshFromDexie();
+              }}
+              onOpenConflictModal={() => setShowConflictModal(true)}
+              onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
+              onMigrationComplete={refreshFromDexie}
+              onSignOut={handleSignOut}
+            />
+          </Suspense>
         )}
       </main>
 

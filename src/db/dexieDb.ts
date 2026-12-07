@@ -187,8 +187,9 @@ export function toVistoriaRecord(item: VistoriaItem): VistoriaRecord {
 export function toServicoSeloRecord(item: ServicoSeloItem): ServicoSeloRecord {
   const id = item.id || `ss_row_${item.rowNumber}`;
   const seloMerged = item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`;
+  const { seloAbaSelos: _omitSeloAbaSelos, ...restItem } = item;
   return {
-    ...item,
+    ...restItem,
     id,
     localizacao_normalizada: normalizeArea(item.localizacaoTratada || ""),
     poligonal_normalizada: normalizeText(item.poligonalTratada || ""),
@@ -547,6 +548,17 @@ export async function queryOfflineServicosSelos(
       proprietarioCol: matchedItems.find((i) => i.proprietarioColuna)?.proprietarioColuna || "H",
     },
   };
+}
+
+export async function queryOfflineServicosAlterados(
+  targetDb: ChecklistDexieDB,
+): Promise<ServicoSeloRecord[]> {
+  return targetDb.servicos_selos
+    .filter(
+      (item) =>
+        Math.abs(Number(item.adicao ?? 0)) > 0 || Math.abs(Number(item.supressao ?? 0)) > 0,
+    )
+    .toArray();
 }
 
 export async function migrateLegacyLocalStorageIfNeeded(

@@ -5,6 +5,8 @@ import {
   BarChart3,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Download,
   MapPin,
@@ -12,7 +14,9 @@ import {
   RefreshCw,
   Search,
   Share2,
+  SlidersHorizontal,
   TrendingUp,
+  Wrench,
 } from "lucide-react";
 import { computeOfflineResumo, db } from "../db/dexieDb";
 import { useIsDesktop } from "../hooks/useIsDesktop";
@@ -39,13 +43,10 @@ import {
   computeSelosOrcamentoResumo,
   SELO_TETO_ORCAMENTO,
 } from "../utils/executiveAnalytics";
-import {
-  shareOrDownloadPrazosPdf,
-  shareOrDownloadResumoPdf,
-  shareOrDownloadTetoOrcamentoPdf,
-  type PrazoPrintOption,
-  type ResumoLocalizacaoItem,
-  type TetoPrintOption,
+import type {
+  PrazoPrintOption,
+  ResumoLocalizacaoItem,
+  TetoPrintOption,
 } from "../utils/resumoPdf";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 
@@ -60,11 +61,18 @@ interface ResumoViewProps {
   isConnected: boolean;
   syncVersion?: number;
   onOpenSetup: () => void;
+  onInspectSeloServicos?: (target: {
+    localizacao: string;
+    poligonal: string;
+    numeroSelo: string;
+  }) => void;
 }
 
 type ResumoSubTab = "geral" | "prazos" | "teto";
 type PrazoFilter = "todos" | "em_atraso" | "dentro_do_prazo";
 type TetoListFilter = "todos" | "conformes" | "acima";
+
+const LIST_PAGE_SIZE = 25;
 
 function formatDurationEstimate(days: number): string {
   if (days <= 0) return "Concluído";
@@ -88,6 +96,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   isConnected,
   syncVersion = 0,
   onOpenSetup,
+  onInspectSeloServicos,
 }) => {
   const isDesktop = useIsDesktop();
   const [inicio, setInicio] = useState(firstDayOfMonthIso);
@@ -97,10 +106,21 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [data, setData] = useState<ResumoResponse | null>(null);
   const [allSelosCache, setAllSelosCache] = useState<SeloItem[]>([]);
   const [allServicosCache, setAllServicosCache] = useState<ServicoSeloItem[]>([]);
+  const [servicosTetoLoaded, setServicosTetoLoaded] = useState(false);
+  const [loadingServicosTeto, setLoadingServicosTeto] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
+
+  // Filtros recolhíveis no celular para liberar visão imediata dos KPIs
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
+  const showFilterBody = isDesktop || filtersExpanded;
+
+  // Paginação progressiva para listas longas
+  const [visibleFinalizadosCount, setVisibleFinalizadosCount] = useState(LIST_PAGE_SIZE);
+  const [visiblePrazosCount, setVisiblePrazosCount] = useState(LIST_PAGE_SIZE);
+  const [visibleTetoCount, setVisibleTetoCount] = useState(LIST_PAGE_SIZE);
 
   // Navegação em sub-abas limpas (2 no celular, 3 no PC)
   const [subTab, setSubTab] = useState<ResumoSubTab>("geral");
@@ -146,11 +166,23 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     }
   }, [localizacoesDisponiveis, localizacao]);
 
+  useEffect(() => {
+    setVisibleFinalizadosCount(LIST_PAGE_SIZE);
+  }, [inicio, fim, construtora, localizacao, syncVersion]);
+
+  useEffect(() => {
+    setVisiblePrazosCount(LIST_PAGE_SIZE);
+  }, [prazoFilter, construtora, localizacao, syncVersion]);
+
+  useEffect(() => {
+    setVisibleTetoCount(LIST_PAGE_SIZE);
+  }, [tetoListFilter, searchTeto, construtora, localizacao, syncVersion]);
+
   const loadResumo = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [res, selosDexie, servicosDexie] = await Promise.all([
+      const [res, selosDexie] = await Promise.all([
         computeOfflineResumo(db, {
           inicio,
           fim,
@@ -158,11 +190,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           localizacao: localizacao || undefined,
         }),
         db.selos.filter((s) => !s.deleted_at).toArray(),
-        db.servicos_selos.toArray(),
       ]);
       setData(res);
       setAllSelosCache(selosDexie);
-      setAllServicosCache(servicosDexie);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao calcular resumo local.");
     } finally {
@@ -170,9 +200,29 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     }
   }, [inicio, fim, construtora, localizacao]);
 
+  const loadServicosTeto = useCallback(async () => {
+    if (!isDesktop || activeSubTab !== "teto") {
+      setAllServicosCache([]);
+      setServicosTetoLoaded(false);
+      return;
+    }
+    setLoadingServicosTeto(true);
+    try {
+      const servicosDexie = await db.servicos_selos.toArray();
+      setAllServicosCache(servicosDexie);
+      setServicosTetoLoaded(true);
+    } finally {
+      setLoadingServicosTeto(false);
+    }
+  }, [isDesktop, activeSubTab]);
+
   useEffect(() => {
     void loadResumo();
   }, [loadResumo, areas, selosEmAndamento, syncVersion]);
+
+  useEffect(() => {
+    void loadServicosTeto();
+  }, [loadServicosTeto, syncVersion]);
 
   const selosAtivos = useMemo(
     () => (allSelosCache.length > 0 ? allSelosCache : selosTodos || selosEmAndamento),
@@ -378,50 +428,69 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     return controlePrazos.itens.filter((i) => i.statusPrazo === printPrazoOption);
   }, [controlePrazos.itens, printPrazoOption]);
 
-  const handleSyncColunaW = useCallback(async () => {
-    if (syncingColW || !isOnline) return;
-    setSyncingColW(true);
-    setColWMessage(null);
-    setColWProgress("Iniciando leitura da Coluna W na Google Planilha...");
-    try {
-      const summary = await syncColunaWFromGoogleSheets({
-        gasUrl,
-        supabase: getSupabaseClient(),
-        onProgress: setColWProgress,
-      });
-      await loadResumo();
-      if (summary.needsScriptUpdate && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
-        setColWMessage({
-          type: "warning",
-          text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.8 (aba Fila & Sync) e clique aqui novamente.`,
+  const handleSyncColunaW = useCallback(
+    async (onlyMissing = true) => {
+      if (syncingColW || !isOnline) return;
+      setSyncingColW(true);
+      setColWMessage(null);
+      setColWProgress(
+        onlyMissing
+          ? "Verificando selos pendentes da Coluna W na Google Planilha..."
+          : "Iniciando leitura completa da Coluna W na Google Planilha...",
+      );
+      try {
+        const summary = await syncColunaWFromGoogleSheets({
+          gasUrl,
+          supabase: getSupabaseClient(),
+          onlyMissing,
+          onProgress: setColWProgress,
         });
-      } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
+        await loadServicosTeto();
+        if (onlyMissing && summary.sealsQueried === 0 && summary.skippedAlreadySyncedCount > 0) {
+          setColWMessage({
+            type: "success",
+            text: `Todos os ${summary.skippedAlreadySyncedCount} selos já possuem Coluna W sincronizada localmente. Use "Reatualizar tudo" se houve alteração de preços na planilha.`,
+          });
+        } else if (summary.needsScriptUpdate && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
+          setColWMessage({
+            type: "warning",
+            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.8 (aba Fila & Sync) e clique aqui novamente.`,
+          });
+        } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
+          setColWMessage({
+            type: "warning",
+            text: `Consultados ${summary.sealsQueried} selos na planilha, mas nenhuma linha retornou valor numérico na Coluna W. Verifique se a fórmula da Coluna W está preenchida na aba 'serviços selos'.`,
+          });
+        } else {
+          const skippedInfo =
+            summary.skippedAlreadySyncedCount > 0
+              ? ` · ${summary.skippedAlreadySyncedCount} já sincronizados ignorados`
+              : "";
+          setColWMessage({
+            type: "success",
+            text: `Coluna W atualizada em ${summary.rowsUpdated + summary.rowsInserted} serviços (${summary.sealsQueried} selos consultados${skippedInfo}).`,
+          });
+        }
+      } catch (err) {
         setColWMessage({
-          type: "warning",
-          text: `Consultados ${summary.sealsQueried} selos na planilha, mas nenhuma linha retornou valor numérico na Coluna W. Verifique se a fórmula da Coluna W está preenchida na aba 'serviços selos'.`,
+          type: "error",
+          text: err instanceof Error ? err.message : "Não foi possível ler a Coluna W da planilha.",
         });
-      } else {
-        setColWMessage({
-          type: "success",
-          text: `Coluna W atualizada diretamente da planilha em ${summary.rowsUpdated + summary.rowsInserted} serviços (${summary.sealsQueried} selos verificados).`,
-        });
+      } finally {
+        setSyncingColW(false);
+        setColWProgress("");
       }
-    } catch (err) {
-      setColWMessage({
-        type: "error",
-        text: err instanceof Error ? err.message : "Não foi possível ler a Coluna W da planilha.",
-      });
-    } finally {
-      setSyncingColW(false);
-      setColWProgress("");
-    }
-  }, [syncingColW, isOnline, gasUrl, loadResumo]);
+    },
+    [syncingColW, isOnline, gasUrl, loadServicosTeto],
+  );
 
-  // Ao abrir Teto Orçamentário no PC pela primeira vez, busca Coluna W automaticamente se ainda faltar
+  // Ao abrir Teto Orçamentário no PC pela primeira vez, busca Coluna W pendente automaticamente
   useEffect(() => {
     if (
       isDesktop &&
       activeSubTab === "teto" &&
+      servicosTetoLoaded &&
+      !loadingServicosTeto &&
       isOnline &&
       Boolean(gasUrl?.trim()) &&
       orcamentoResumo &&
@@ -430,9 +499,19 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       !syncingColW
     ) {
       autoSyncedColWRef.current = true;
-      void handleSyncColunaW();
+      void handleSyncColunaW(true);
     }
-  }, [isDesktop, activeSubTab, isOnline, gasUrl, orcamentoResumo, syncingColW, handleSyncColunaW]);
+  }, [
+    isDesktop,
+    activeSubTab,
+    servicosTetoLoaded,
+    loadingServicosTeto,
+    isOnline,
+    gasUrl,
+    orcamentoResumo,
+    syncingColW,
+    handleSyncColunaW,
+  ]);
 
   const filtroSubtitulo = [construtora, localizacao].filter(Boolean).join(" · ");
 
@@ -441,6 +520,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     setExportingPdf(true);
     setPdfFeedback(null);
     try {
+      const { shareOrDownloadResumoPdf } = await import("../utils/resumoPdf");
       const result = await shareOrDownloadResumoPdf(
         {
           data,
@@ -471,6 +551,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     setExportingPdf(true);
     setPdfFeedback(null);
     try {
+      const { shareOrDownloadPrazosPdf } = await import("../utils/resumoPdf");
       const result = await shareOrDownloadPrazosPdf(
         {
           controlePrazos,
@@ -502,6 +583,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     setExportingPdf(true);
     setPdfFeedback(null);
     try {
+      const { shareOrDownloadTetoOrcamentoPdf } = await import("../utils/resumoPdf");
       const result = await shareOrDownloadTetoOrcamentoPdf(
         {
           orcamentoResumo,
@@ -653,10 +735,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         </div>
       )}
 
-      {/* Filtros */}
+      {/* Filtros (recolhidos por padrão no celular para mostrar os KPIs imediatamente) */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-        <div className="flex items-center justify-between gap-3">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="min-w-0">
             <p className="text-xs font-semibold tracking-wider text-blue-700 uppercase">
               {activeSubTab === "prazos"
                 ? "Filtro de obras e previsões"
@@ -667,103 +749,144 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             <h2 className="text-base font-bold text-slate-900">
               {activeSubTab === "geral" ? "Período" : "Localização e construtora"}
             </h2>
+            {!showFilterBody && (
+              <p className="text-xs text-slate-500 font-mono-tabular truncate mt-0.5">
+                {activeSubTab === "geral"
+                  ? `${formatDateBR(inicio)} – ${formatDateBR(fim)}`
+                  : "Todas as obras"}
+                {construtora ? ` · ${construtora}` : ""}
+                {localizacao ? ` · ${localizacao}` : ""}
+              </p>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              if (isConnected) onOpenSetup();
-              void loadResumo();
-            }}
-            disabled={loading}
-            className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2 disabled:opacity-60"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
-            <span>{loading ? "Atualizando..." : "Atualizar"}</span>
-          </button>
-        </div>
-
-        <div
-          className={`grid grid-cols-1 sm:grid-cols-2 ${
-            activeSubTab === "geral" ? "lg:grid-cols-4" : "lg:grid-cols-2"
-          } gap-4`}
-        >
-          {activeSubTab === "geral" && (
-            <>
-              <div>
-                <label htmlFor="resumo-inicio" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Data de início
-                </label>
-                <input
-                  id="resumo-inicio"
-                  type="date"
-                  value={inicio}
-                  onChange={(e) => setInicio(e.target.value)}
-                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="resumo-fim" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                  Data de fim
-                </label>
-                <input
-                  id="resumo-fim"
-                  type="date"
-                  value={fim}
-                  onChange={(e) => setFim(e.target.value)}
-                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                />
-              </div>
-            </>
-          )}
-          <div>
-            <label
-              htmlFor="resumo-construtora"
-              className="block text-xs font-semibold text-slate-700 mb-1.5"
+          <div className="flex items-center gap-2 shrink-0">
+            {!isDesktop && (
+              <button
+                type="button"
+                onClick={() => setFiltersExpanded((prev) => !prev)}
+                className="min-h-[40px] px-3 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-xs font-semibold text-blue-800 flex items-center gap-1.5"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>{filtersExpanded ? "Ocultar" : "Filtros"}</span>
+                {filtersExpanded ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (isConnected) onOpenSetup();
+                void loadResumo();
+                if (isDesktop && activeSubTab === "teto") {
+                  void loadServicosTeto();
+                }
+              }}
+              disabled={loading || loadingServicosTeto}
+              className="min-h-[40px] sm:min-h-[44px] px-3 sm:px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 sm:gap-2 disabled:opacity-60"
             >
-              Estratificar detalhamento por construtora
-            </label>
-            <select
-              id="resumo-construtora"
-              value={construtora}
-              onChange={(e) => setConstrutora(e.target.value)}
-              className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-            >
-              <option value="">Todas as construtoras</option>
-              {construtoras.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label
-              htmlFor="resumo-localizacao"
-              className="block text-xs font-semibold text-slate-700 mb-1.5"
-            >
-              Filtrar por localização (opcional)
-            </label>
-            <select
-              id="resumo-localizacao"
-              value={localizacao}
-              onChange={(e) => setLocalizacao(e.target.value)}
-              className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-            >
-              <option value="">Todas as localizações</option>
-              {localizacoesDisponiveis.map((loc) => (
-                <option key={loc} value={loc}>
-                  {loc}
-                </option>
-              ))}
-            </select>
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loading || loadingServicosTeto ? "animate-spin" : ""}`}
+              />
+              <span>{loading || loadingServicosTeto ? "Atualizando..." : "Atualizar"}</span>
+            </button>
           </div>
         </div>
 
-        {activeSubTab === "geral" && (
-          <p className="text-xs text-slate-500">
-            O período considera a data de fim dos selos e a data das visitorias. O resumo total construtoras soma
-            todas as construtoras; o filtro altera o detalhamento por localização e selos abaixo.
-          </p>
+        {showFilterBody && (
+          <>
+            <div
+              className={`grid grid-cols-1 sm:grid-cols-2 ${
+                activeSubTab === "geral" ? "lg:grid-cols-4" : "lg:grid-cols-2"
+              } gap-4`}
+            >
+              {activeSubTab === "geral" && (
+                <>
+                  <div>
+                    <label
+                      htmlFor="resumo-inicio"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Data de início
+                    </label>
+                    <input
+                      id="resumo-inicio"
+                      type="date"
+                      value={inicio}
+                      onChange={(e) => setInicio(e.target.value)}
+                      className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="resumo-fim"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Data de fim
+                    </label>
+                    <input
+                      id="resumo-fim"
+                      type="date"
+                      value={fim}
+                      onChange={(e) => setFim(e.target.value)}
+                      className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                    />
+                  </div>
+                </>
+              )}
+              <div>
+                <label
+                  htmlFor="resumo-construtora"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Estratificar detalhamento por construtora
+                </label>
+                <select
+                  id="resumo-construtora"
+                  value={construtora}
+                  onChange={(e) => setConstrutora(e.target.value)}
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                >
+                  <option value="">Todas as construtoras</option>
+                  {construtoras.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label
+                  htmlFor="resumo-localizacao"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  Filtrar por localização (opcional)
+                </label>
+                <select
+                  id="resumo-localizacao"
+                  value={localizacao}
+                  onChange={(e) => setLocalizacao(e.target.value)}
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                >
+                  <option value="">Todas as localizações</option>
+                  {localizacoesDisponiveis.map((loc) => (
+                    <option key={loc} value={loc}>
+                      {loc}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {activeSubTab === "geral" && (
+              <p className="text-xs text-slate-500">
+                O período considera a data de fim dos selos e a data das visitorias. O resumo total construtoras soma
+                todas as construtoras; o filtro altera o detalhamento por localização e selos abaixo.
+              </p>
+            )}
+          </>
         )}
 
         {error && (
@@ -1012,39 +1135,50 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 Nenhum selo finalizado para o filtro selecionado.
               </p>
             ) : (
-              <div className="divide-y divide-slate-100">
-                {data.finalizados.map((selo, idx) => {
-                  const compTheme = getConstrutoraTheme(selo.construtora);
-                  return (
-                    <div
-                      key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}
-                      className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0 space-y-1">
-                        <div className="text-sm font-bold text-slate-900">
-                          <span className="font-mono-tabular">Selo {selo.numero_selo}</span>{" "}
-                          <span className="text-slate-400 font-normal">·</span>{" "}
-                          <span>{selo.localizacao}</span>
+              <div className="space-y-3">
+                <div className="divide-y divide-slate-100">
+                  {data.finalizados.slice(0, visibleFinalizadosCount).map((selo, idx) => {
+                    const compTheme = getConstrutoraTheme(selo.construtora);
+                    return (
+                      <div
+                        key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}
+                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="text-sm font-bold text-slate-900">
+                            <span className="font-mono-tabular">Selo {selo.numero_selo}</span>{" "}
+                            <span className="text-slate-400 font-normal">·</span>{" "}
+                            <span>{selo.localizacao}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                              <span>{selo.construtora}</span>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{selo.poligonal}</span>
+                          </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                          <span
-                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
-                          >
-                            <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                            <span>{selo.construtora}</span>
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{selo.poligonal}</span>
+                        <div className="text-xs text-slate-600 font-mono-tabular shrink-0">
+                          {formatDateBR(selo.data_inicio)} → {formatDateBR(selo.data_fim)}{" "}
+                          <span aria-hidden="true">·</span> {selo.duracao_dias}{" "}
+                          {selo.duracao_dias === 1 ? "dia" : "dias"}
                         </div>
                       </div>
-                      <div className="text-xs text-slate-600 font-mono-tabular shrink-0">
-                        {formatDateBR(selo.data_inicio)} → {formatDateBR(selo.data_fim)}{" "}
-                        <span aria-hidden="true">·</span> {selo.duracao_dias}{" "}
-                        {selo.duracao_dias === 1 ? "dia" : "dias"}
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
+                {data.finalizados.length > visibleFinalizadosCount && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleFinalizadosCount((c) => c + LIST_PAGE_SIZE)}
+                    className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
+                  >
+                    Mostrar mais ({data.finalizados.length - visibleFinalizadosCount} restantes)
+                  </button>
+                )}
               </div>
             )}
           </section>
@@ -1369,24 +1503,42 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
 
             <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-3.5 space-y-0.5">
+              <button
+                type="button"
+                onClick={() => setPrazoFilter("todos")}
+                className={`text-left rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-3.5 space-y-0.5 transition-all hover:bg-slate-100/70 ${
+                  prazoFilter === "todos" ? "ring-2 ring-slate-400/70" : ""
+                }`}
+              >
                 <div className="text-[11px] sm:text-xs font-medium text-slate-500">Em andam.</div>
                 <div className="text-xl sm:text-2xl font-bold font-mono-tabular text-slate-900">
                   {controlePrazos.totalEmAndamento}
                 </div>
-              </div>
-              <div className="rounded-xl border border-rose-200 bg-rose-50/70 p-3 sm:p-3.5 space-y-0.5">
+              </button>
+              <button
+                type="button"
+                onClick={() => setPrazoFilter("em_atraso")}
+                className={`text-left rounded-xl border border-rose-200 bg-rose-50/70 p-3 sm:p-3.5 space-y-0.5 transition-all hover:bg-rose-100/60 ${
+                  prazoFilter === "em_atraso" ? "ring-2 ring-rose-500/70" : ""
+                }`}
+              >
                 <div className="text-[11px] sm:text-xs font-semibold text-rose-700">Em atraso</div>
                 <div className="text-xl sm:text-2xl font-bold font-mono-tabular text-rose-700">
                   {controlePrazos.emAtrasoCount}
                 </div>
-              </div>
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 sm:p-3.5 space-y-0.5">
+              </button>
+              <button
+                type="button"
+                onClick={() => setPrazoFilter("dentro_do_prazo")}
+                className={`text-left rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 sm:p-3.5 space-y-0.5 transition-all hover:bg-emerald-100/60 ${
+                  prazoFilter === "dentro_do_prazo" ? "ring-2 ring-emerald-600/70" : ""
+                }`}
+              >
                 <div className="text-[11px] sm:text-xs font-semibold text-emerald-700">No prazo</div>
                 <div className="text-xl sm:text-2xl font-bold font-mono-tabular text-emerald-700">
                   {controlePrazos.dentroPrazoCount}
                 </div>
-              </div>
+              </button>
             </div>
 
             <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1 max-w-md">
@@ -1428,86 +1580,97 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 Nenhum selo em andamento para o filtro selecionado.
               </p>
             ) : (
-              <div className={isDesktop ? "grid grid-cols-1 md:grid-cols-2 gap-3" : "space-y-2.5"}>
-                {prazosFiltrados.map((item) => {
-                  const compTheme = getConstrutoraTheme(item.construtora);
-                  const isAtraso = item.statusPrazo === "em_atraso";
-                  const isNoPrazo = item.statusPrazo === "dentro_do_prazo";
-                  return (
-                    <article
-                      key={item.id}
-                      className={`rounded-2xl border bg-white p-4 space-y-3 border-l-4 ${
-                        isAtraso
-                          ? "border-rose-200 border-l-rose-600"
-                          : isNoPrazo
-                            ? "border-emerald-200 border-l-[#176b4d]"
-                            : "border-slate-200 border-l-slate-400"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <div className="text-sm font-bold text-slate-900">
-                            <span className="font-mono-tabular">Selo {item.numeroSelo}</span>{" "}
-                            <span className="text-slate-400 font-normal">·</span>{" "}
-                            <span>{item.localizacao}</span>
+              <div className="space-y-3">
+                <div className={isDesktop ? "grid grid-cols-1 md:grid-cols-2 gap-3" : "space-y-2.5"}>
+                  {prazosFiltrados.slice(0, visiblePrazosCount).map((item) => {
+                    const compTheme = getConstrutoraTheme(item.construtora);
+                    const isAtraso = item.statusPrazo === "em_atraso";
+                    const isNoPrazo = item.statusPrazo === "dentro_do_prazo";
+                    return (
+                      <article
+                        key={item.id}
+                        className={`rounded-2xl border bg-white p-4 space-y-3 border-l-4 ${
+                          isAtraso
+                            ? "border-rose-200 border-l-rose-600"
+                            : isNoPrazo
+                              ? "border-emerald-200 border-l-[#176b4d]"
+                              : "border-slate-200 border-l-slate-400"
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="text-sm font-bold text-slate-900">
+                              <span className="font-mono-tabular">Selo {item.numeroSelo}</span>{" "}
+                              <span className="text-slate-400 font-normal">·</span>{" "}
+                              <span>{item.localizacao}</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                <span>{item.construtora}</span>
+                              </span>
+                              <span>·</span>
+                              <span>Poligonal {item.poligonal}</span>
+                            </div>
                           </div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
-                            >
-                              <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                              <span>{item.construtora}</span>
+
+                          {isAtraso ? (
+                            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold">
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              <span>
+                                Em atraso (+{formatDecimal(item.diferencaDias ?? 0, 1)} d)
+                              </span>
                             </span>
-                            <span>·</span>
-                            <span>Poligonal {item.poligonal}</span>
-                          </div>
+                          ) : isNoPrazo ? (
+                            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Dentro do prazo</span>
+                            </span>
+                          ) : (
+                            <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-semibold">
+                              <span>Sem média</span>
+                            </span>
+                          )}
                         </div>
 
-                        {isAtraso ? (
-                          <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold">
-                            <AlertTriangle className="w-3.5 h-3.5" />
-                            <span>
-                              Em atraso (+{formatDecimal(item.diferencaDias ?? 0, 1)} d)
-                            </span>
-                          </span>
-                        ) : isNoPrazo ? (
-                          <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Dentro do prazo</span>
-                          </span>
-                        ) : (
-                          <span className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 text-[11px] font-semibold">
-                            <span>Sem média</span>
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">
-                        <div>
-                          <div className="text-[11px] text-slate-500">Em execução</div>
-                          <div className="font-bold font-mono-tabular text-slate-900">
-                            {item.diasEmAndamento} {item.diasEmAndamento === 1 ? "dia" : "dias"}{" "}
-                            <span className="font-normal text-slate-500">
-                              (desde {formatDateBR(item.dataInicio)})
-                            </span>
+                        <div className="grid grid-cols-2 gap-3 pt-2 border-t border-slate-100 text-xs">
+                          <div>
+                            <div className="text-[11px] text-slate-500">Em execução</div>
+                            <div className="font-bold font-mono-tabular text-slate-900">
+                              {item.diasEmAndamento} {item.diasEmAndamento === 1 ? "dia" : "dias"}{" "}
+                              <span className="font-normal text-slate-500">
+                                (desde {formatDateBR(item.dataInicio)})
+                              </span>
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[11px] text-slate-500">
+                              {item.origemMedia === "construtora"
+                                ? "Média da construtora"
+                                : "Média da localização"}
+                            </div>
+                            <div className="font-bold font-mono-tabular text-slate-800">
+                              {item.mediaReferenciaDias !== null
+                                ? `${formatDecimal(item.mediaReferenciaDias, 1)} dias`
+                                : "Sem histórico"}
+                            </div>
                           </div>
                         </div>
-                        <div>
-                          <div className="text-[11px] text-slate-500">
-                            {item.origemMedia === "construtora"
-                              ? "Média da construtora"
-                              : "Média da localização"}
-                          </div>
-                          <div className="font-bold font-mono-tabular text-slate-800">
-                            {item.mediaReferenciaDias !== null
-                              ? `${formatDecimal(item.mediaReferenciaDias, 1)} dias`
-                              : "Sem histórico"}
-                          </div>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
+                      </article>
+                    );
+                  })}
+                </div>
+                {prazosFiltrados.length > visiblePrazosCount && (
+                  <button
+                    type="button"
+                    onClick={() => setVisiblePrazosCount((c) => c + LIST_PAGE_SIZE)}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
+                  >
+                    Mostrar mais ({prazosFiltrados.length - visiblePrazosCount} restantes)
+                  </button>
+                )}
               </div>
             )}
           </section>
@@ -1530,17 +1693,28 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={() => void handleSyncColunaW()}
-              disabled={syncingColW || !isOnline}
-              className="min-h-[42px] px-4 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 shrink-0 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncingColW ? "animate-spin" : ""}`} />
-              <span>
-                {syncingColW ? "Lendo Coluna W..." : "Buscar Col. W da Planilha"}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleSyncColunaW(true)}
+                disabled={syncingColW || !isOnline}
+                className="min-h-[42px] px-4 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncingColW ? "animate-spin" : ""}`} />
+                <span>
+                  {syncingColW ? "Lendo Coluna W..." : "Buscar pendentes (Col. W)"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSyncColunaW(false)}
+                disabled={syncingColW || !isOnline}
+                title="Reconsulta todos os selos na Google Planilha mesmo os que já têm Coluna W local"
+                className="min-h-[42px] px-3.5 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 disabled:opacity-60 text-rose-800 text-xs font-semibold transition-colors"
+              >
+                Reatualizar tudo
+              </button>
+            </div>
           </div>
 
           {colWProgress && (
@@ -1649,24 +1823,38 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
 
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+            <button
+              type="button"
+              onClick={() => setTetoListFilter("todos")}
+              className={`text-left rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1 transition-all hover:bg-slate-100/70 ${
+                tetoListFilter === "todos" ? "ring-2 ring-slate-400/70" : ""
+              }`}
+            >
               <div className="text-xs font-medium text-slate-500">Selos auditados (Col. W)</div>
               <div className="text-2xl font-bold font-mono-tabular text-slate-900">
                 {orcamentoResumo.totalAuditados}
               </div>
-            </div>
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1">
+            </button>
+            <button
+              type="button"
+              onClick={() => setTetoListFilter("conformes")}
+              className={`text-left rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-1 transition-all hover:bg-emerald-100/60 ${
+                tetoListFilter === "conformes" ? "ring-2 ring-emerald-600/70" : ""
+              }`}
+            >
               <div className="text-xs font-semibold text-emerald-700">Conformes (≤ teto)</div>
               <div className="text-2xl font-bold font-mono-tabular text-emerald-700">
                 {orcamentoResumo.totalConformes}
               </div>
-            </div>
-            <div
-              className={`rounded-xl border p-3.5 space-y-1 ${
+            </button>
+            <button
+              type="button"
+              onClick={() => setTetoListFilter("acima")}
+              className={`text-left rounded-xl border p-3.5 space-y-1 transition-all ${
                 orcamentoResumo.totalAcimaTeto > 0
-                  ? "border-rose-200 bg-rose-50/70"
-                  : "border-slate-200 bg-slate-50/70"
-              }`}
+                  ? "border-rose-200 bg-rose-50/70 hover:bg-rose-100/60"
+                  : "border-slate-200 bg-slate-50/70 hover:bg-slate-100/70"
+              } ${tetoListFilter === "acima" ? "ring-2 ring-rose-500/70" : ""}`}
             >
               <div
                 className={`text-xs font-semibold ${
@@ -1682,7 +1870,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               >
                 {orcamentoResumo.totalAcimaTeto}
               </div>
-            </div>
+            </button>
             <div
               className={`rounded-xl border p-3.5 space-y-1 ${
                 orcamentoResumo.totalExcedente > 0
@@ -1707,11 +1895,16 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
           </div>
 
-          {orcamentoResumo.totalAuditados === 0 ? (
+          {loadingServicosTeto && !servicosTetoLoaded ? (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-600 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-rose-700 shrink-0" />
+              <span>Carregando base local de serviços dos selos...</span>
+            </div>
+          ) : orcamentoResumo.totalAuditados === 0 ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
               {orcamentoResumo.semValorFinalCount > 0
-                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar Col. W da Planilha" acima (com o Apps Script v2.8 implantado na planilha) para carregar os valores.`
-                : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar Col. W da Planilha' para carregar da Google Planilha."}
+                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.8 implantado na planilha) para carregar os valores.`
+                : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar pendentes (Col. W)' para carregar da Google Planilha."}
             </div>
           ) : (
             <div className="space-y-3">
@@ -1781,95 +1974,132 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     : "Nenhum selo corresponde ao filtro informado."}
                 </p>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse min-w-[780px]">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
-                        <th className="py-2.5 px-3">Selo</th>
-                        <th className="py-2.5 px-3">Localização / Poligonal</th>
-                        <th className="py-2.5 px-3">Proprietário</th>
-                        <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
-                        <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
-                        <th className="py-2.5 px-3 text-right">% do teto</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-sm">
-                      {selosOrcamentoFiltrados.map((item) => {
-                        const compTheme = getConstrutoraTheme(item.construtora);
-                        return (
-                          <tr
-                            key={item.key}
-                            className={item.isAcima ? "hover:bg-rose-50/40" : "hover:bg-slate-50/70"}
-                          >
-                            <td className="py-3 px-3">
-                              <div className="font-bold font-mono-tabular text-slate-900">
-                                Selo {item.numeroSelo}
-                              </div>
-                              <span
-                                className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold mt-0.5 ${
-                                  item.status === "finalizado"
-                                    ? "bg-slate-100 text-slate-700"
-                                    : item.status === "em_andamento"
-                                      ? "bg-amber-50 text-amber-800 border border-amber-200"
-                                      : "bg-slate-100 text-slate-500"
-                                }`}
-                              >
-                                {item.status === "finalizado"
-                                  ? "Finalizado"
-                                  : item.status === "em_andamento"
-                                    ? "Em andamento"
-                                    : `${item.qtdItens} itens`}
-                              </span>
-                            </td>
-                            <td className="py-3 px-3">
-                              {item.localizacao ? (
-                                <div className="font-semibold text-slate-900">{item.localizacao}</div>
-                              ) : (
-                                <div className="font-medium text-slate-500">Localização não informada</div>
-                              )}
-                              <div className="flex items-center gap-1.5 mt-0.5 text-xs text-slate-500">
+                <div className="space-y-3">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse min-w-[820px]">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
+                          <th className="py-2.5 px-3">Selo</th>
+                          <th className="py-2.5 px-3">Localização / Poligonal</th>
+                          <th className="py-2.5 px-3">Proprietário</th>
+                          <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
+                          <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
+                          <th className="py-2.5 px-3 text-right">% do teto</th>
+                          {onInspectSeloServicos && (
+                            <th className="py-2.5 px-3 text-right">Serviços</th>
+                          )}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {selosOrcamentoFiltrados.slice(0, visibleTetoCount).map((item) => {
+                          const compTheme = getConstrutoraTheme(item.construtora);
+                          const canInspect =
+                            Boolean(onInspectSeloServicos) &&
+                            Boolean(item.localizacao) &&
+                            Boolean(item.numeroSelo);
+                          return (
+                            <tr
+                              key={item.key}
+                              className={item.isAcima ? "hover:bg-rose-50/40" : "hover:bg-slate-50/70"}
+                            >
+                              <td className="py-3 px-3">
+                                <div className="font-bold font-mono-tabular text-slate-900">
+                                  Selo {item.numeroSelo}
+                                </div>
                                 <span
-                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${compTheme.badgeClass}`}
+                                  className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold mt-0.5 ${
+                                    item.status === "finalizado"
+                                      ? "bg-slate-100 text-slate-700"
+                                      : item.status === "em_andamento"
+                                        ? "bg-amber-50 text-amber-800 border border-amber-200"
+                                        : "bg-slate-100 text-slate-500"
+                                  }`}
                                 >
-                                  <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                                  <span>{item.construtora}</span>
+                                  {item.status === "finalizado"
+                                    ? "Finalizado"
+                                    : item.status === "em_andamento"
+                                      ? "Em andamento"
+                                      : `${item.qtdItens} itens`}
                                 </span>
-                                {item.poligonal && <span>· Poligonal {item.poligonal}</span>}
-                              </div>
-                            </td>
-                            <td className="py-3 px-3 text-xs text-slate-700">
-                              {item.proprietario || "—"}
-                            </td>
-                            <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
-                              {formatCurrencyBRL(item.valorFinalTotal)}
-                            </td>
-                            <td className="py-3 px-3 text-right font-mono-tabular">
-                              {item.isAcima ? (
-                                <span className="font-bold text-rose-700">
-                                  Acima +{formatCurrencyBRL(item.excedente)}
+                              </td>
+                              <td className="py-3 px-3">
+                                {item.localizacao ? (
+                                  <div className="font-semibold text-slate-900">{item.localizacao}</div>
+                                ) : (
+                                  <div className="font-medium text-slate-500">Localização não informada</div>
+                                )}
+                                <div className="flex items-center gap-1.5 mt-0.5 text-xs text-slate-500">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${compTheme.badgeClass}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                    <span>{item.construtora}</span>
+                                  </span>
+                                  {item.poligonal && <span>· Poligonal {item.poligonal}</span>}
+                                </div>
+                              </td>
+                              <td className="py-3 px-3 text-xs text-slate-700">
+                                {item.proprietario || "—"}
+                              </td>
+                              <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
+                                {formatCurrencyBRL(item.valorFinalTotal)}
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono-tabular">
+                                {item.isAcima ? (
+                                  <span className="font-bold text-rose-700">
+                                    Acima +{formatCurrencyBRL(item.excedente)}
+                                  </span>
+                                ) : (
+                                  <span className="font-semibold text-emerald-700">
+                                    Conforme (folga {formatCurrencyBRL(Math.abs(item.excedente))})
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 px-3 text-right">
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-bold font-mono-tabular ${
+                                    item.isAcima
+                                      ? "bg-rose-50 border-rose-200 text-rose-800"
+                                      : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                                  }`}
+                                >
+                                  {formatDecimal(item.percentualTeto, 1)}%
                                 </span>
-                              ) : (
-                                <span className="font-semibold text-emerald-700">
-                                  Conforme (folga {formatCurrencyBRL(Math.abs(item.excedente))})
-                                </span>
+                              </td>
+                              {onInspectSeloServicos && (
+                                <td className="py-3 px-3 text-right">
+                                  <button
+                                    type="button"
+                                    disabled={!canInspect}
+                                    onClick={() =>
+                                      onInspectSeloServicos({
+                                        localizacao: item.localizacao,
+                                        poligonal: item.poligonal || "1",
+                                        numeroSelo: item.numeroSelo,
+                                      })
+                                    }
+                                    className="min-h-[34px] px-2.5 rounded-lg border border-violet-200 bg-violet-50/80 hover:bg-violet-100 disabled:opacity-40 text-[#5b21b6] text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                  >
+                                    <Wrench className="w-3 h-3" />
+                                    <span>Ver serviços</span>
+                                  </button>
+                                </td>
                               )}
-                            </td>
-                            <td className="py-3 px-3 text-right">
-                              <span
-                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-bold font-mono-tabular ${
-                                  item.isAcima
-                                    ? "bg-rose-50 border-rose-200 text-rose-800"
-                                    : "bg-emerald-50 border-emerald-200 text-emerald-800"
-                                }`}
-                              >
-                                {formatDecimal(item.percentualTeto, 1)}%
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {selosOrcamentoFiltrados.length > visibleTetoCount && (
+                    <button
+                      type="button"
+                      onClick={() => setVisibleTetoCount((c) => c + LIST_PAGE_SIZE)}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
+                    >
+                      Mostrar mais ({selosOrcamentoFiltrados.length - visibleTetoCount} restantes)
+                    </button>
+                  )}
                 </div>
               )}
             </div>

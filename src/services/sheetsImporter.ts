@@ -434,6 +434,8 @@ export async function importFromGoogleSheetsBackup(params: {
 
 export interface SyncColunaWSummary {
   sealsQueried: number;
+  skippedAlreadySyncedCount: number;
+  totalTargets: number;
   rowsUpdated: number;
   rowsInserted: number;
   needsScriptUpdate: boolean;
@@ -443,6 +445,7 @@ export interface SyncColunaWSummary {
 export async function syncColunaWFromGoogleSheets(params: {
   gasUrl?: string;
   supabase?: SupabaseClient | null;
+  onlyMissing?: boolean;
   onProgress?: (detail: string) => void;
 }): Promise<SyncColunaWSummary> {
   const effectiveUrl = (params.gasUrl || DEFAULT_GAS_URL).trim();
@@ -476,7 +479,7 @@ export async function syncColunaWFromGoogleSheets(params: {
     const loc = (row.localizacaoTratada || linkedSelo?.localizacao || "").trim();
     if (!loc) continue;
     const poly = (row.poligonalTratada || linkedSelo?.poligonal || "").trim();
-    const key = `${row.localizacao_normalizada || loc.toLowerCase()}::${row.poligonal_normalizada || poly.toLowerCase()}::${row.selo_normalizado}`;
+    const key = `${row.localizacao_normalizada || normalizeArea(loc)}::${row.poligonal_normalizada || normalizeText(poly)}::${row.selo_normalizado || normalizeSeal(seloNum)}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
         localizacao: loc,
@@ -488,13 +491,33 @@ export async function syncColunaWFromGoogleSheets(params: {
   }
 
   const byRowNumber = new Map<number, (typeof allServicos)[number]>();
+  const syncedBySeloId = new Set<string>();
+  const syncedByCompositeKey = new Set<string>();
   for (const row of allServicos) {
     if (row.rowNumber > 0) {
       byRowNumber.set(row.rowNumber, row);
     }
+    const hasValorFinal =
+      typeof row.valorFinal === "number" &&
+      Number.isFinite(row.valorFinal);
+    const hasLoc = Boolean((row.localizacaoTratada || row.colunaG || "").trim());
+    if (hasValorFinal && hasLoc) {
+      if (row.selo_id) syncedBySeloId.add(row.selo_id);
+      const rKey = `${row.localizacao_normalizada}::${row.poligonal_normalizada}::${row.selo_normalizado}`;
+      syncedByCompositeKey.add(rKey);
+    }
   }
 
-  const targets = Array.from(targetMap.values());
+  const allTargets = Array.from(targetMap.values());
+  const targets = params.onlyMissing
+    ? allTargets.filter((target) => {
+        if (target.seloId && syncedBySeloId.has(target.seloId)) return false;
+        const tKey = `${normalizeArea(target.localizacao)}::${normalizeText(target.poligonal)}::${normalizeSeal(target.selo)}`;
+        return !syncedByCompositeKey.has(tKey);
+      })
+    : allTargets;
+  const skippedAlreadySyncedCount = allTargets.length - targets.length;
+
   let sealsQueried = 0;
   let rowsUpdated = 0;
   let rowsInserted = 0;
@@ -582,7 +605,6 @@ export async function syncColunaWFromGoogleSheets(params: {
             proprietario: resolvedProprietario,
             proprietarioColuna: resolvedProprietarioColuna,
             seloConcatenado: resolvedSeloConcatenado,
-            seloAbaSelos: existing.seloAbaSelos || gi.seloAbaSelos || null,
             colW: gi.colW || {
               coluna: "W",
               titulo: "Valor final",
@@ -639,6 +661,8 @@ export async function syncColunaWFromGoogleSheets(params: {
 
   return {
     sealsQueried,
+    skippedAlreadySyncedCount,
+    totalTargets: allTargets.length,
     rowsUpdated,
     rowsInserted,
     needsScriptUpdate,

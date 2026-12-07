@@ -5,6 +5,7 @@ import {
   computeOfflineResumo,
   createChecklistDb,
   loadLocalSnapshot,
+  queryOfflineServicosAlterados,
   queryOfflineServicosSelos,
   toAreaRecord,
   toSeloRecord,
@@ -1300,6 +1301,82 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       expect(pdf.blob.size).toBeGreaterThan(500);
       expect(pdf.filename).toContain(entry.opt);
     }
+  });
+
+  it("12. toServicoSeloRecord não grava seloAbaSelos aninhado e queryOfflineServicosAlterados retorna apenas serviços alterados", async () => {
+    const db = createChecklistDb(`test-opt-${Date.now()}-${Math.random()}`);
+    await db.selos.put(
+      toSeloRecord({
+        id: "s-opt-1",
+        numero_selo: "B10",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-12-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      }),
+    );
+
+    const recSemAlteracao = toServicoSeloRecord({
+      id: "ss-sem-alt",
+      rowNumber: 10,
+      localizacaoTratada: "Mustardinha",
+      poligonalTratada: "1",
+      proprietario: "João",
+      colunaI: "B",
+      colunaJ: "10",
+      seloConcatenado: "B10",
+      chaveConcatenada: "Mustardinha|1|B10",
+      colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "CERÂMICA", valorFormatado: "CERÂMICA" },
+      colP: { coluna: "P", titulo: "Qtd", valor: "10", valorFormatado: "10" },
+      colQ: { coluna: "Q", titulo: "Total", valor: "500", valorFormatado: "500" },
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+      seloAbaSelos: {
+        id: "s-opt-1",
+        numero_selo: "B10",
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        data_inicio: "2026-12-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    });
+
+    expect("seloAbaSelos" in recSemAlteracao).toBe(false);
+
+    const recComAlteracao = toServicoSeloRecord({
+      ...recSemAlteracao,
+      id: "ss-com-alt",
+      rowNumber: 11,
+      adicao: 2.5,
+      supressao: 0,
+    });
+
+    await db.servicos_selos.bulkPut([recSemAlteracao, recComAlteracao]);
+
+    const alterados = await queryOfflineServicosAlterados(db);
+    expect(alterados).toHaveLength(1);
+    expect(alterados[0].id).toBe("ss-com-alt");
+
+    const buscados = await queryOfflineServicosSelos(db, {
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      selo: "B10",
+    });
+    expect(buscados.itens).toHaveLength(2);
+    expect(buscados.itens[0].seloAbaSelos?.numero_selo).toBe("B10");
+
+    const grouped = groupServicosComAlteracao(alterados);
+    expect(grouped).toHaveLength(1);
+    expect(grouped[0].itens).toHaveLength(1);
   });
 });
 

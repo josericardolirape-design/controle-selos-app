@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Calculator,
@@ -7,21 +7,15 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
   FileBarChart2,
-  FileDown,
   FileSpreadsheet,
   GitCompareArrows,
   History,
   Layers,
-  Link2,
   MapPin,
-  Pencil,
   Plus,
   PlusCircle,
-  RefreshCw,
   Search,
-  Share2,
   ShieldCheck,
   Tag,
   TrendingUp,
@@ -29,8 +23,13 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import { db, getMetaValue, queryOfflineServicosSelos, setMetaValue } from "../db/dexieDb";
-import { OPTIMIZED_APPS_SCRIPT_CODE } from "../data/optimizedAppsScript";
+import {
+  db,
+  getMetaValue,
+  queryOfflineServicosAlterados,
+  queryOfflineServicosSelos,
+  setMetaValue,
+} from "../db/dexieDb";
 import { useIsDesktop } from "../hooks/useIsDesktop";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import {
@@ -46,20 +45,26 @@ import {
   parseMoneyValue,
   searchServicosSelos,
   setStoredResponsavelLog,
-  testGasConnection,
   updateServicoSeloRow,
 } from "../services/checklistClient";
-import {
-  downloadServicosReportCsv,
-  groupServicosComAlteracao,
-  shareOrDownloadServicosReportPdf,
-} from "../utils/servicosReportPdf";
+import { groupServicosComAlteracao } from "../utils/servicosGroup";
 import type {
   AreaItem,
   SeloItem,
   ServicoCatalogoItem,
   ServicoSeloItem,
 } from "../types/checklist";
+
+const AppsScriptHelperCard = lazy(() =>
+  import("./servicos/AppsScriptHelperCard").then((m) => ({
+    default: m.AppsScriptHelperCard,
+  })),
+);
+const ServicosReportTab = lazy(() =>
+  import("./servicos/ServicosReportTab").then((m) => ({
+    default: m.ServicosReportTab,
+  })),
+);
 
 const SERVICOS_CATALOGO_META_KEY = "servicos_catalogo_v2";
 const SELO_TETO_ORCAMENTO = 16200;
@@ -117,6 +122,12 @@ interface ServicosSelosViewProps {
   canManageScript?: boolean;
   syncVersion?: number;
   onSearchFocusChange?: (focused: boolean) => void;
+  initialLookup?: {
+    localizacao: string;
+    poligonal: string;
+    numeroSelo: string;
+    requestId: number;
+  } | null;
 }
 
 function formatNumInputDisplay(value: number | null): string {
@@ -175,6 +186,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   canManageScript = true,
   syncVersion = 0,
   onSearchFocusChange,
+  initialLookup = null,
 }) => {
   const isDesktop = useIsDesktop();
   const [viewTab, setViewTab] = useState<"pesquisa" | "relatorio">("pesquisa");
@@ -207,16 +219,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 4);
   const [needsScriptUpdate, setNeedsScriptUpdate] = useState(scriptOutdated);
   const [showScriptHelper, setShowScriptHelper] = useState(false);
-  const [copiedCode, setCopiedCode] = useState(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
-
-  // Teste e troca rápida da URL /exec do Apps Script
-  const [customGasUrl, setCustomGasUrl] = useState(gasUrl);
-  const [testingUrl, setTestingUrl] = useState(false);
-  const [urlStatusMsg, setUrlStatusMsg] = useState<{
-    ok: boolean;
-    text: string;
-  } | null>(null);
 
   // Bottom-sheet modal for editing Adição / Supressão
   const [activeItem, setActiveItem] = useState<ServicoSeloItem | null>(null);
@@ -263,10 +266,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [reportLoading, setReportLoading] = useState(false);
   const [reportSearch, setReportSearch] = useState("");
   const [reportTypeFilter, setReportTypeFilter] = useState<"todos" | "adicao" | "supressao">("todos");
-  const [exportingPdf, setExportingPdf] = useState(false);
-  const [reportActionMsg, setReportActionMsg] = useState<string | null>(null);
 
   const locBoxRef = useRef<HTMLDivElement>(null);
+  const lastHandledLookupIdRef = useRef<number | null>(null);
 
   const selosBase = useMemo(
     () => (selosTodos.length > 0 ? selosTodos : selosEmAndamento),
@@ -276,12 +278,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const loadReportItems = useCallback(async () => {
     setReportLoading(true);
     try {
-      const all = await db.servicos_selos.toArray();
-      setAllCachedServicos(all);
-      const changed = all.filter(
-        (item) =>
-          Math.abs(Number(item.adicao ?? 0)) > 0 || Math.abs(Number(item.supressao ?? 0)) > 0,
-      );
+      const changed = await queryOfflineServicosAlterados(db);
       setReportItems(changed);
     } finally {
       setReportLoading(false);
@@ -291,6 +288,21 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   useEffect(() => {
     void loadReportItems();
   }, [loadReportItems, syncVersion, viewTab]);
+
+  // Carrega o histórico completo de serviços em memória somente enquanto o modal de criação estiver aberto
+  useEffect(() => {
+    if (!showCreateModal) {
+      setAllCachedServicos([]);
+      return;
+    }
+    let active = true;
+    void db.servicos_selos.toArray().then((rows) => {
+      if (active) setAllCachedServicos(rows);
+    });
+    return () => {
+      active = false;
+    };
+  }, [showCreateModal]);
 
   useEffect(() => {
     let active = true;
@@ -319,10 +331,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   useEffect(() => {
     setNeedsScriptUpdate(scriptOutdated);
   }, [scriptOutdated]);
-
-  useEffect(() => {
-    setCustomGasUrl(gasUrl);
-  }, [gasUrl]);
 
   useEffect(() => {
     onSearchFocusChange?.(showLocSuggestions);
@@ -673,24 +681,24 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
   };
 
-  const handleSearch = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    setSearchError(null);
-    setSuccessNotice(null);
-    setShowLocSuggestions(false);
-    setExpandedTipos({});
+  const executeSearch = useCallback(
+    async (rawLoc: string, rawPoly: string, rawSelo: string) => {
+      setSearchError(null);
+      setSuccessNotice(null);
+      setShowLocSuggestions(false);
+      setExpandedTipos({});
 
-    const locTrim = String(localizacaoQuery ?? "").trim();
-    const polyTrim = String(poligonal ?? "").trim();
-    const seloTrim = String(selo ?? "").trim();
+      const locTrim = String(rawLoc ?? "").trim();
+      const polyTrim = String(rawPoly ?? "").trim();
+      const seloTrim = String(rawSelo ?? "").trim();
 
-    if (!locTrim && !seloTrim && !polyTrim) {
-      setSearchError("Informe a localização, a poligonal ou o número do selo para pesquisar.");
-      return;
-    }
+      if (!locTrim && !seloTrim && !polyTrim) {
+        setSearchError("Informe a localização, a poligonal ou o número do selo para pesquisar.");
+        return;
+      }
 
-    setSearching(true);
-    try {
+      setSearching(true);
+      try {
       // 1. Consulta offline-first diretamente no IndexedDB (Dexie.js)
       const localRes = await queryOfflineServicosSelos(db, {
         localizacao: locTrim,
@@ -825,10 +833,33 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       setResults([]);
       setTotalEncontrados(0);
       setSelosCruzadosAba([]);
-    } finally {
-      setSearching(false);
-    }
+      } finally {
+        setSearching(false);
+      }
+    },
+    [gasUrl, isConnected, isOnline, onMarkSupportsServicosSelos, servicosSelosParserVersion],
+  );
+
+  const handleSearch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    await executeSearch(localizacaoQuery, poligonal, selo);
   };
+
+  useEffect(() => {
+    if (!initialLookup) return;
+    if (lastHandledLookupIdRef.current === initialLookup.requestId) return;
+    lastHandledLookupIdRef.current = initialLookup.requestId;
+    setViewTab("pesquisa");
+    setLocalizacaoQuery(initialLookup.localizacao);
+    setPoligonal(initialLookup.poligonal);
+    setSelo(initialLookup.numeroSelo);
+    setShowLocSuggestions(false);
+    void executeSearch(
+      initialLookup.localizacao,
+      initialLookup.poligonal,
+      initialLookup.numeroSelo,
+    );
+  }, [initialLookup, executeSearch]);
 
   const openEditModal = (item: ServicoSeloItem) => {
     setActiveItem(item);
@@ -842,95 +873,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     if (savingRow) return;
     setActiveItem(null);
     setModalError(null);
-  };
-
-  const handleCopyScript = async () => {
-    try {
-      await navigator.clipboard.writeText(OPTIMIZED_APPS_SCRIPT_CODE);
-      setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 2500);
-    } catch {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = OPTIMIZED_APPS_SCRIPT_CODE;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        const copied = document.execCommand("copy");
-        document.body.removeChild(ta);
-        setCopiedCode(copied);
-        if (copied) {
-          window.setTimeout(() => setCopiedCode(false), 2500);
-        }
-      } catch {
-        setCopiedCode(false);
-      }
-    }
-  };
-
-  const handleDownloadScript = () => {
-    const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "checklist-obras-apps-script-v2.8.gs";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleTestOrSwitchUrl = async (overrideTarget?: string) => {
-    const candidate = String(overrideTarget ?? customGasUrl).trim();
-    if (!isValidGasUrl(candidate)) {
-      setUrlStatusMsg({
-        ok: false,
-        text: "URL inválida. Cole o link completo https://script.google.com/macros/s/.../exec",
-      });
-      return;
-    }
-    setTestingUrl(true);
-    setUrlStatusMsg(null);
-    try {
-      const health = await testGasConnection(candidate);
-      const isNewUrl = candidate !== gasUrl;
-      if (isNewUrl) {
-        await onUpdateGasUrl(candidate);
-      }
-      const isV27 =
-        health.version.startsWith("2.8") ||
-        health.version.startsWith("2.7") ||
-        health.version.startsWith("2.6") ||
-        health.version.startsWith("2.5") ||
-        Boolean(health.supportsCreateServicoSelo);
-      setUrlStatusMsg({
-        ok: isV27,
-        text: isV27
-          ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
-          : `Esta URL está respondendo na versão "${health.version}". Atualize para a versão 2.8 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
-      });
-      if (isV27) {
-        onMarkSupportsServicosSelos(
-          true,
-          health.version.startsWith("2.8") || health.version.startsWith("2.7") ? 5 : 4,
-        );
-        setNeedsScriptUpdate(false);
-      }
-    } catch (err) {
-      setUrlStatusMsg({
-        ok: false,
-        text:
-          err instanceof Error
-            ? err.message
-            : "Não foi possível validar a versão nesta URL do Apps Script.",
-      });
-    } finally {
-      setTestingUrl(false);
-    }
   };
 
   // Registros do selo atualmente selecionado no modal "Incluir Novo Serviço"
@@ -1617,39 +1559,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     };
   }, [filteredReportGroups, filteredReportItems.length]);
 
-  const handleExportPdf = async () => {
-    setExportingPdf(true);
-    setReportActionMsg(null);
-    try {
-      const filterDescParts: string[] = [];
-      if (reportTypeFilter === "adicao") filterDescParts.push("Somente Adição");
-      if (reportTypeFilter === "supressao") filterDescParts.push("Somente Supressão");
-      if (reportSearch.trim()) filterDescParts.push(`Busca: "${reportSearch.trim()}"`);
-
-      const outcome = await shareOrDownloadServicosReportPdf(
-        {
-          groups: filteredReportGroups,
-          filtroResumo:
-            filterDescParts.length > 0
-              ? filterDescParts.join(" | ")
-              : "Todos os selos com adição ou supressão",
-        },
-        true,
-      );
-      if (outcome === "shared") setReportActionMsg("PDF compartilhado com sucesso.");
-      else if (outcome === "downloaded") setReportActionMsg("PDF gerado e baixado.");
-    } finally {
-      setExportingPdf(false);
-    }
-  };
-
-  const handleExportCsv = () => {
-    downloadServicosReportCsv(filteredReportGroups, {
-      somenteQuantidades: !isDesktop,
-    });
-    setReportActionMsg("Planilha CSV exportada com sucesso.");
-  };
-
   return (
     <div className="space-y-4">
       {/* Navegação interna: Pesquisa/Lançamentos vs Relatório */}
@@ -1712,123 +1621,27 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.7) — visível apenas para Administrador */}
+      {/* Banner de atualização do Apps Script (v2.8) — visível apenas para Administrador */}
       {canManageScript && (needsScriptUpdate || showScriptHelper) && (
-        <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2.5">
-              <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-              <div className="space-y-1.5">
-                <h3 className="text-sm font-bold text-amber-950">
-                  Apps Script v2.8 (catálogo com valores, Coluna W, novos serviços e previstos)
-                </h3>
-                <p className="text-xs text-amber-900 leading-relaxed">
-                  A versão <strong>v2.8</strong> traz as quantidades e catálogo da aba{" "}
-                  <strong>serviços</strong>, lê os dados completos da aba{" "}
-                  <strong>serviços selos</strong>{" "}
-                  {isDesktop
-                    ? `(incluindo Coluna W para conferir o teto de R$ 16.200,00 por selo)`
-                    : `(no celular exibe somente quantidades)`}
-                  , grava a quantidade prevista na aba <strong>Poligonais</strong> e inclui novos
-                  serviços sem sobrescrever fórmulas.
-                </p>
-                <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5">
-                  <li>
-                    Copie o código abaixo, abra <strong>Extensões &gt; Apps Script</strong> na
-                    planilha, substitua tudo e salve.
-                  </li>
-                  <li>
-                    Para manter a mesma URL: <strong>Implantar &gt; Gerenciar implantações &gt;
-                    Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>.
-                  </li>
-                  <li>
-                    Se você clicou em <em>Nova implantação</em>, cole a nova URL{" "}
-                    <code className="font-mono-tabular">/exec</code> abaixo.
-                  </li>
-                </ol>
-              </div>
+        <Suspense
+          fallback={
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900">
+              Carregando assistente do Apps Script...
             </div>
-            {!needsScriptUpdate && (
-              <button
-                type="button"
-                onClick={() => setShowScriptHelper(false)}
-                aria-label="Fechar aviso"
-                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-amber-800 hover:bg-amber-100"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyScript()}
-              className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
-            >
-              {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedCode ? "Código v2.8 copiado!" : "Copiar Apps Script v2.8"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleDownloadScript}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/70 text-amber-950 text-xs font-semibold flex items-center gap-2 transition-colors"
-            >
-              <FileDown className="w-4 h-4" />
-              <span>Baixar arquivo .gs</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleTestOrSwitchUrl(gasUrl)}
-              disabled={testingUrl}
-              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white border border-amber-300 hover:bg-amber-100/70 disabled:opacity-60 text-amber-950 text-xs font-semibold flex items-center gap-2 transition-colors"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${testingUrl ? "animate-spin" : ""}`} />
-              <span>{testingUrl ? "Verificando..." : "Verificar versão atual"}</span>
-            </button>
-          </div>
-
-          <div className="pt-2 border-t border-amber-200/80 space-y-2">
-            <label
-              htmlFor="ss-gas-url"
-              className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-950"
-            >
-              <Link2 className="w-3.5 h-3.5 text-amber-800" />
-              <span>URL /exec conectada (cole aqui se criou uma Nova implantação)</span>
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                id="ss-gas-url"
-                type="url"
-                value={customGasUrl}
-                onChange={(e) => setCustomGasUrl(e.target.value)}
-                placeholder="https://script.google.com/macros/s/.../exec"
-                className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-amber-300 bg-white text-xs font-mono-tabular text-slate-900 focus:border-[#5b21b6] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void handleTestOrSwitchUrl()}
-                disabled={testingUrl}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-60 text-white text-xs font-semibold shrink-0"
-              >
-                {customGasUrl.trim() !== gasUrl ? "Testar e conectar URL" : "Testar URL"}
-              </button>
-            </div>
-            {urlStatusMsg && (
-              <p
-                className={`text-xs font-medium rounded-lg px-3 py-2 border ${
-                  urlStatusMsg.ok
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-900"
-                    : "bg-red-50 border-red-200 text-red-900"
-                }`}
-              >
-                {urlStatusMsg.text}
-              </p>
-            )}
-          </div>
-        </section>
+          }
+        >
+          <AppsScriptHelperCard
+            isDesktop={isDesktop}
+            gasUrl={gasUrl}
+            needsScriptUpdate={needsScriptUpdate}
+            onClose={() => setShowScriptHelper(false)}
+            onUpdateGasUrl={onUpdateGasUrl}
+            onScriptValidated={(parserVersion) => {
+              onMarkSupportsServicosSelos(true, parserVersion);
+              setNeedsScriptUpdate(false);
+            }}
+          />
+        </Suspense>
       )}
 
       {viewTab === "pesquisa" && (
@@ -2739,238 +2552,26 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       )}
 
       {viewTab === "relatorio" && (
-        <section className="space-y-4">
-          {/* Cabeçalho e Ações do Relatório */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
-                  <FileBarChart2 className="w-5 h-5 text-[#176b4d]" />
-                  <span>Relatório de Adição e Supressão por Selo</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Lista todos os selos que tiveram adição ou supressão (incluindo serviços lançados pelo app offline/online).
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleExportPdf()}
-                  disabled={exportingPdf || filteredReportGroups.length === 0}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>{exportingPdf ? "Gerando PDF..." : "Compartilhar / PDF"}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExportCsv}
-                  disabled={filteredReportGroups.length === 0}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-                  <span>Exportar CSV</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Filtros */}
-            <div className="flex flex-col sm:flex-row gap-2.5">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={reportSearch}
-                  onChange={(e) => setReportSearch(e.target.value)}
-                  placeholder="Filtrar por selo, localização, poligonal, proprietário ou serviço..."
-                  className="w-full min-h-[44px] pl-10 pr-9 py-2 rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:border-[#176b4d] focus:outline-none text-xs text-slate-900"
-                />
-                {reportSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setReportSearch("")}
-                    aria-label="Limpar busca do relatório"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[32px] min-w-[32px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 shrink-0">
-                {(
-                  [
-                    { id: "todos", label: "Todos" },
-                    { id: "adicao", label: "Adição" },
-                    { id: "supressao", label: "Supressão" },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setReportTypeFilter(opt.id)}
-                    className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold transition-colors ${
-                      reportTypeFilter === opt.id
-                        ? "bg-white text-slate-900 shadow-sm"
-                        : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {reportActionMsg && (
-              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2 text-xs text-emerald-900 font-medium flex items-center gap-2">
-                <Check className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>{reportActionMsg}</span>
-              </div>
-            )}
-          </div>
-
-          {/* KPIs */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
-              <span className="text-[11px] font-semibold text-slate-500 block">
-                Selos alterados
-              </span>
-              <span className="text-xl font-bold text-slate-900 font-mono-tabular">
-                {reportTotals.selos}
-              </span>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-3.5">
-              <span className="text-[11px] font-semibold text-slate-500 block">
-                Serviços alterados
-              </span>
-              <span className="text-xl font-bold text-slate-900 font-mono-tabular">
-                {reportTotals.servicos}
-              </span>
-            </div>
-            <div className="bg-white rounded-2xl border border-emerald-200 p-3.5">
-              <span className="text-[11px] font-semibold text-emerald-700 block">
-                Total Adição
-              </span>
-              <span className="text-xl font-bold text-emerald-800 font-mono-tabular">
-                +{formatNumInputDisplay(reportTotals.adicao)}
-              </span>
-            </div>
-            <div className="bg-white rounded-2xl border border-amber-200 p-3.5">
-              <span className="text-[11px] font-semibold text-amber-700 block">
-                Total Supressão
-              </span>
-              <span className="text-xl font-bold text-amber-800 font-mono-tabular">
-                -{formatNumInputDisplay(reportTotals.supressao)}
-              </span>
-            </div>
-          </div>
-
-          {/* Lista agrupada por selo */}
-          {reportLoading ? (
+        <Suspense
+          fallback={
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
-              Carregando alterações registradas...
+              Carregando relatório...
             </div>
-          ) : filteredReportGroups.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-2">
-              <p className="text-sm font-semibold text-slate-800">
-                Nenhum selo com adição ou supressão encontrada
-              </p>
-              <p className="text-xs text-slate-500">
-                Lance uma adição ou supressão na aba de pesquisa ou inclua um novo serviço para aparecer neste relatório.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredReportGroups.map((group) => (
-                <article
-                  key={group.key}
-                  className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-slate-100">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2.5 py-0.5 rounded-lg bg-[#176b4d]/10 text-[#176b4d] text-xs font-bold font-mono-tabular">
-                          Selo {group.numeroSelo}
-                        </span>
-                        <h3 className="text-sm font-bold text-slate-900">
-                          {group.localizacao} · Poligonal {group.poligonal}
-                        </h3>
-                      </div>
-                      <p className="text-xs text-slate-500 mt-1">
-                        Proprietário: {group.proprietario || "Não informado"}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2 text-xs font-bold font-mono-tabular">
-                      <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800">
-                        Adição: +{formatNumInputDisplay(group.totalAdicao)}
-                      </span>
-                      <span className="px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800">
-                        Supressão: -{formatNumInputDisplay(group.totalSupressao)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="divide-y divide-slate-100">
-                    {group.itens.map((item) => (
-                      <div
-                        key={item.id || item.rowNumber}
-                        className="py-2.5 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-xs font-bold text-slate-900">
-                              {[item.colM.valorFormatado, item.colO.valorFormatado]
-                                .filter(Boolean)
-                                .join(" · ") || "Serviço"}
-                            </span>
-                            <span
-                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
-                                item.rowNumber > 0
-                                  ? "bg-slate-50 border-slate-200 text-slate-600"
-                                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
-                              }`}
-                            >
-                              {item.rowNumber > 0
-                                ? `Planilha · Linha ${item.rowNumber}`
-                                : "Incluído no app"}
-                            </span>
-                            {item._pending && (
-                              <span className="text-[10px] font-semibold text-amber-700">
-                                · Na fila
-                              </span>
-                            )}
-                          </div>
-                          {item.logRegistro && (
-                            <p className="text-[11px] text-slate-500 break-words">
-                              {item.logRegistro.split(/\r?\n/)[0]}
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-xs font-bold text-emerald-800 font-mono-tabular">
-                            +{formatNumInputDisplay(item.adicao)}
-                          </span>
-                          <span className="text-xs font-bold text-amber-800 font-mono-tabular">
-                            -{formatNumInputDisplay(item.supressao)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => openEditModal(item)}
-                            className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span>Editar</span>
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
+          }
+        >
+          <ServicosReportTab
+            isDesktop={isDesktop}
+            reportLoading={reportLoading}
+            reportSearch={reportSearch}
+            onReportSearchChange={setReportSearch}
+            reportTypeFilter={reportTypeFilter}
+            onReportTypeFilterChange={setReportTypeFilter}
+            filteredReportGroups={filteredReportGroups}
+            reportTotals={reportTotals}
+            onEditItem={openEditModal}
+            formatNumInputDisplay={formatNumInputDisplay}
+          />
+        </Suspense>
       )}
 
       {/* Modal / Bottom Sheet para Adição e Supressão */}
