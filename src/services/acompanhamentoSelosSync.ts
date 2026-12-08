@@ -159,8 +159,7 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
       r.mappedAreaName &&
       r.mappedAreaId &&
       (r.reconciliationStatus === "novo_no_app" ||
-        r.reconciliationStatus === "complemento_conclusao" ||
-        r.reconciliationStatus === "divergente_app_prevalece"),
+        r.reconciliationStatus === "complemento_conclusao"),
   );
 
   if (selected.length === 0) {
@@ -169,10 +168,12 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
 
   onProgress?.({ current: 0, total: selected.length, label: "Validando dados atuais no Supabase..." });
 
-  // Consulta selos e poligonais atuais no Supabase para evitar qualquer duplicidade
+  // Consulta selos e poligonais atuais no Supabase para evitar qualquer duplicidade ou sobrescrita
   const live = await fetchLiveSelosAndAreasFromSupabase(supabase);
   const existingSealKeys = new Set<string>();
+  const liveSeloById = new Map<string, SeloItem>();
   for (const s of live.selos) {
+    if (s.id) liveSeloById.set(s.id, s);
     existingSealKeys.add(
       `${normalizeArea(s.localizacao)}::${normalizeText(s.poligonal)}::${normalizeSeal(s.numero_selo)}`,
     );
@@ -197,8 +198,14 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
       }
       seenBatchKeys.add(k);
       novosToInsert.push(r);
-    } else if (r.appSelo?.id) {
-      updatesToApply.push(r);
+    } else if (r.reconciliationStatus === "complemento_conclusao" && r.appSelo?.id && r.effectiveDataFim) {
+      // Só preenche data de conclusão se no servidor o selo AINDA estiver em andamento sem data_fim
+      const liveSelo = liveSeloById.get(r.appSelo.id);
+      if (liveSelo && liveSelo.status === "em_andamento" && !liveSelo.data_fim) {
+        updatesToApply.push(r);
+      } else {
+        skippedDuplicateCount += 1;
+      }
     }
   }
 
@@ -305,19 +312,19 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
     });
   }
 
-  // Atualiza complementos / alterações aprovadas explicitamente pelo usuário
+  // Preenche apenas data de conclusão que ainda estava vazia no aplicativo (nunca altera data_inicio nem pendência)
   for (const r of updatesToApply) {
-    if (!r.appSelo?.id) continue;
+    if (!r.appSelo?.id || !r.effectiveDataFim) continue;
     const { data, error } = await supabase
       .from("selos")
       .update({
-        data_inicio: r.effectiveDataInicio,
         data_fim: r.effectiveDataFim,
-        status: r.effectiveStatus,
+        status: "finalizado",
       })
       .eq("id", r.appSelo.id)
+      .is("data_fim", null)
       .select("*")
-      .single();
+      .maybeSingle();
 
     if (error) {
       failedCount += 1;

@@ -75,6 +75,60 @@ function extractPolyCore(value: string): string {
   return norm.replace(/\b0+(?=\d)/g, "");
 }
 
+function resolveAreaByLocationName(
+  locRaw: string,
+  areas: AreaItem[],
+  areaByKey: Map<string, AreaItem>,
+): AreaItem | undefined {
+  const locKey = normalizeArea(locRaw);
+  if (!locKey) return undefined;
+
+  const exact = areaByKey.get(locKey);
+  if (exact) return exact;
+
+  const segments = String(locRaw || "")
+    .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // Avalia do último segmento após hífens/barras para o primeiro
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segKey = normalizeArea(segments[i]);
+    if (!segKey) continue;
+    const matched = areaByKey.get(segKey);
+    if (matched) return matched;
+  }
+
+  // Fallback por inclusão controlada entre área oficial e segmentos com >= 4 caracteres
+  let bestArea: AreaItem | undefined;
+  let bestScore = 0;
+  const candidateKeys = [
+    ...segments
+      .slice()
+      .reverse()
+      .map((s) => normalizeArea(s))
+      .filter((k) => k.length >= 4),
+    ...(locKey.length >= 4 ? [locKey] : []),
+  ];
+
+  for (const cand of candidateKeys) {
+    for (const area of areas) {
+      const aNorm = normalizeArea(area.nome);
+      if (!aNorm || aNorm.length < 4) continue;
+      if (aNorm === cand) return area;
+      if (aNorm.includes(cand) || cand.includes(aNorm)) {
+        const ratio = Math.min(aNorm.length, cand.length) / Math.max(aNorm.length, cand.length);
+        if (ratio >= 0.45 && ratio > bestScore) {
+          bestScore = ratio;
+          bestArea = area;
+        }
+      }
+    }
+  }
+
+  return bestArea;
+}
+
 export function computeSelosOrcamentoResumo(params: {
   servicos: ServicoSeloItem[];
   selos: SeloItem[];
@@ -118,13 +172,10 @@ export function computeSelosOrcamentoResumo(params: {
     if (selo?.area_id && areaById.has(selo.area_id)) {
       return areaById.get(selo.area_id);
     }
-    const locKey = normalizeArea(locRaw);
-    if (locKey && areaByKey.has(locKey)) {
-      return areaByKey.get(locKey);
-    }
+    const matchedByLoc = resolveAreaByLocationName(locRaw, params.areas, areaByKey);
+    if (matchedByLoc) return matchedByLoc;
     if (selo?.localizacao) {
-      const seloLocKey = normalizeArea(selo.localizacao);
-      if (areaByKey.has(seloLocKey)) return areaByKey.get(seloLocKey);
+      return resolveAreaByLocationName(selo.localizacao, params.areas, areaByKey);
     }
     return undefined;
   };
@@ -154,39 +205,31 @@ export function computeSelosOrcamentoResumo(params: {
 
     if (!locRaw && item.colunaG) {
       const colG = String(item.colunaG).trim();
-      if (areaByKey.has(normalizeArea(colG))) {
-        locRaw = colG;
+      const directColGArea = resolveAreaByLocationName(colG, params.areas, areaByKey);
+      const parts = colG
+        .replace(/[\u2012\u2013\u2014\u2015\u2212]/g, "-")
+        .split(/\s*-\s*/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length > 1) {
+        if (!polyRaw) polyRaw = parts[0];
+        locRaw = directColGArea?.nome || parts[parts.length - 1] || colG;
       } else {
-        const sepIdx = colG.indexOf(" - ");
-        if (sepIdx > 0) {
-          const prefix = colG.slice(0, sepIdx).trim();
-          const suffix = colG.slice(sepIdx + 3).trim();
-          if (areaByKey.has(normalizeArea(suffix))) {
-            locRaw = suffix;
-            if (!polyRaw) polyRaw = prefix;
-          } else if (areaByKey.has(normalizeArea(prefix))) {
-            locRaw = prefix;
-            if (!polyRaw) polyRaw = suffix;
-          } else {
-            locRaw = suffix || colG;
-          }
-        } else {
-          locRaw = colG;
-        }
+        locRaw = directColGArea?.nome || colG;
       }
     }
 
     if ((!locRaw || !polyRaw) && item.chaveConcatenada && item.chaveConcatenada.includes("|")) {
       const parts = item.chaveConcatenada.split("|").map((p) => p.trim());
       if (!locRaw) {
-        const matchedPart = parts.find((p) => p && areaByKey.has(normalizeArea(p)));
+        const matchedPart = parts.find((p) => p && resolveAreaByLocationName(p, params.areas, areaByKey));
         locRaw = matchedPart || parts[0] || "";
         if (!polyRaw && parts[0] && matchedPart && matchedPart !== parts[0]) {
           polyRaw = parts[0];
         }
       }
       if (!polyRaw && parts[1]) {
-        polyRaw = areaByKey.has(normalizeArea(parts[1])) ? parts[0] || "" : parts[1];
+        polyRaw = resolveAreaByLocationName(parts[1], params.areas, areaByKey) ? parts[0] || "" : parts[1];
       }
     }
 
@@ -195,7 +238,8 @@ export function computeSelosOrcamentoResumo(params: {
     ).trim();
     const sealKey = normalizeSeal(seloRaw);
 
-    let locKey = normalizeArea(locRaw);
+    const preArea = resolveAreaByLocationName(locRaw, params.areas, areaByKey);
+    let locKey = normalizeArea(preArea?.nome || locRaw);
     let polyCore = extractPolyCore(polyRaw) || normalizeText(polyRaw);
 
     // Resolve o selo correspondente na aba Selos usando múltiplos caminhos confiáveis
@@ -228,7 +272,7 @@ export function computeSelosOrcamentoResumo(params: {
 
     if (!locKey && !sealKey) continue;
 
-    const area = findAreaForLocOrSelo(locRaw, matchedSelo);
+    const area = findAreaForLocOrSelo(locRaw, matchedSelo) || preArea;
     const resolvedLoc = area?.nome || matchedSelo?.localizacao || locRaw;
     const resolvedLocKey = normalizeArea(resolvedLoc);
     const comp = area?.construtora || "Sem construtora";
@@ -405,7 +449,7 @@ export function computePrevisoesContrato(params: {
   }
 
   const companyFor = (loc: string) =>
-    areaByKey.get(normalizeArea(loc))?.construtora || "Sem construtora";
+    resolveAreaByLocationName(loc, params.areas, areaByKey)?.construtora || "Sem construtora";
 
   // Contagem de selos registrados por poligonal
   const regByPoly = new Map<string, number>();
@@ -731,7 +775,7 @@ export function computeControlePrazosSelos(params: {
     areaByKey.set(normalizeArea(a.nome), a);
   }
   const companyFor = (loc: string) =>
-    areaByKey.get(normalizeArea(loc))?.construtora || "Sem construtora";
+    resolveAreaByLocationName(loc, params.areas, areaByKey)?.construtora || "Sem construtora";
 
   const areaStats = new Map<string, { sum: number; count: number }>();
   const compStats = new Map<string, { sum: number; count: number }>();

@@ -152,11 +152,15 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setProgressPct(5);
       setProgressText(`Preparando leitura de ${excelFiles.length} arquivos...`);
 
-      const parsed = await parseExcelFilesBatch(excelFiles, ({ current, total, fileName }) => {
-        const pct = Math.min(65, Math.round((current / Math.max(1, total)) * 65));
-        setProgressPct(pct);
-        setProgressText(`Lendo arquivo ${current} de ${total}: ${fileName}`);
-      });
+      const parsed = await parseExcelFilesBatch(
+        excelFiles,
+        ({ current, total, fileName }) => {
+          const pct = Math.min(65, Math.round((current / Math.max(1, total)) * 65));
+          setProgressPct(pct);
+          setProgressText(`Lendo arquivo ${current} de ${total}: ${fileName}`);
+        },
+        areas.map((a) => a.nome),
+      );
 
       setFilesProcessed(parsed.filesProcessed);
       setFilesWithRows(parsed.filesWithRows);
@@ -195,7 +199,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setProgressPct(100);
       setProgressText("");
     },
-    [supabase],
+    [areas, supabase],
   );
 
   const handleReset = () => {

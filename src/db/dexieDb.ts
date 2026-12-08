@@ -282,8 +282,19 @@ export async function computeOfflineResumo(
   for (const area of areas) {
     companyByAreaKey.set(area.nome_normalizado, area.construtora || "Sem construtora");
   }
-  const companyFor = (localizacao: string) =>
-    companyByAreaKey.get(normalizeArea(localizacao)) || "Sem construtora";
+  const companyFor = (localizacao: string) => {
+    const exact = companyByAreaKey.get(normalizeArea(localizacao));
+    if (exact) return exact;
+    const segs = String(localizacao || "")
+      .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (let i = segs.length - 1; i >= 0; i -= 1) {
+      const matched = companyByAreaKey.get(normalizeArea(segs[i]));
+      if (matched) return matched;
+    }
+    return "Sem construtora";
+  };
 
   const start = params.inicio <= params.fim ? params.inicio : params.fim;
   const end = params.inicio <= params.fim ? params.fim : params.inicio;

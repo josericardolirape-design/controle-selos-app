@@ -7,6 +7,7 @@ import {
   type ServicoSeloRecord,
   type VistoriaRecord,
   generateUuid,
+  getMetaValue,
   setMetaValue,
   toAreaRecord,
   toPoligonalRecord,
@@ -78,7 +79,13 @@ export interface RemotePullPayload {
     updated_at?: string;
   }>;
   servicos_selos: ServicoSeloItem[];
+  servicosIncremental?: boolean;
+  servicosMaxUpdatedAt?: string | null;
   gas_webapp_url?: string | null;
+}
+
+export interface RemotePullOptions {
+  servicosUpdatedAfter?: string | null;
 }
 
 export interface SyncTransport {
@@ -89,7 +96,7 @@ export interface SyncTransport {
     force_overwrite: boolean;
     payload: Record<string, unknown>;
   }): Promise<SyncRpcResponse>;
-  pullAll(): Promise<RemotePullPayload>;
+  pullAll(options?: RemotePullOptions): Promise<RemotePullPayload>;
   updateServicoLegacyRowNumber?(id: string, rowNumber: number): Promise<void>;
 }
 
@@ -187,7 +194,7 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
       return data as SyncRpcResponse;
     },
 
-    async pullAll() {
+    async pullAll(options?: RemotePullOptions) {
       const fetchTable = async (table: string, selectCols: string) => {
         const rows: Record<string, unknown>[] = [];
         const pageSize = 1000;
@@ -196,6 +203,34 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           const { data, error } = await client
             .from(table)
             .select(selectCols)
+            .range(from, from + pageSize - 1);
+          if (error) throw new Error(error.message);
+          if (!data || data.length === 0) break;
+          rows.push(...(data as unknown as Record<string, unknown>[]));
+          if (data.length < pageSize) break;
+          from += pageSize;
+        }
+        return rows;
+      };
+
+      const servicosUpdatedAfter =
+        typeof options?.servicosUpdatedAfter === "string" &&
+        options.servicosUpdatedAfter.trim().length > 0
+          ? options.servicosUpdatedAfter.trim()
+          : null;
+
+      const fetchServicosIncremental = async (selectCols: string) => {
+        const rows: Record<string, unknown>[] = [];
+        const pageSize = 1000;
+        let from = 0;
+        while (true) {
+          let query = client.from("servicos_selos").select(selectCols);
+          if (servicosUpdatedAfter) {
+            query = query.gte("updated_at", servicosUpdatedAfter);
+          }
+          const { data, error } = await query
+            .order("updated_at", { ascending: true })
+            .order("id", { ascending: true })
             .range(from, from + pageSize - 1);
           if (error) throw new Error(error.message);
           if (!data || data.length === 0) break;
@@ -232,13 +267,11 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           ),
           (async () => {
             try {
-              return await fetchTable(
-                "servicos_selos",
+              return await fetchServicosIncremental(
                 "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
               );
             } catch {
-              return await fetchTable(
-                "servicos_selos",
+              return await fetchServicosIncremental(
                 "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
               );
             }
@@ -257,6 +290,14 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
             }
           })(),
         ]);
+
+      let servicosMaxUpdatedAt: string | null = servicosUpdatedAfter;
+      for (const r of servicosRaw) {
+        const u = r.updated_at ? String(r.updated_at) : null;
+        if (u && (!servicosMaxUpdatedAt || u > servicosMaxUpdatedAt)) {
+          servicosMaxUpdatedAt = u;
+        }
+      }
 
       return {
         areas: areasRaw.map((r) => ({
@@ -310,6 +351,8 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           updated_at: String(r.updated_at || ""),
         })),
         servicos_selos: servicosRaw.map(mapServerServicoSeloRow),
+        servicosIncremental: Boolean(servicosUpdatedAfter),
+        servicosMaxUpdatedAt,
         gas_webapp_url: gasUrlValue,
       };
     },
@@ -676,8 +719,7 @@ export class OfflineFirstSyncEngine {
         if (vistRows.length > 0) await this.targetDb.visitorias.bulkPut(vistRows);
         if (pendingVisitorias.length > 0) await this.targetDb.visitorias.bulkPut(pendingVisitorias);
 
-        // Serviços Selos (preserva colW/valorFinal e metadados enriquecidos caso servidor venha incompleto)
-        const existingLocalServicos = await this.targetDb.servicos_selos.toArray();
+        // Serviços Selos (incremental sem apagar toda a tabela local quando servicosIncremental=true)
         type LocalEnrichment = {
           colW?: ServicoSeloItem["colW"];
           valorFinal?: number | null;
@@ -686,10 +728,14 @@ export class OfflineFirstSyncEngine {
           colunaG?: string;
           proprietario?: string;
           selo_id?: string | null;
+          _pending?: boolean;
+          _conflict?: boolean;
         };
         const existingMetaById = new Map<string, LocalEnrichment>();
         const existingMetaByRow = new Map<number, LocalEnrichment>();
-        for (const locItem of existingLocalServicos) {
+        const incrementalMode = Boolean(payload.servicosIncremental);
+
+        const buildEnrichment = (locItem: ServicoSeloRecord): LocalEnrichment | null => {
           const hasW =
             (typeof locItem.valorFinal === "number" && Number.isFinite(locItem.valorFinal)) ||
             Boolean(locItem.colW?.valorFormatado && locItem.colW.valorFormatado !== "—");
@@ -700,21 +746,46 @@ export class OfflineFirstSyncEngine {
             ...(locItem.colunaG ? { colunaG: locItem.colunaG } : {}),
             ...(locItem.proprietario ? { proprietario: locItem.proprietario } : {}),
             ...(locItem.selo_id ? { selo_id: locItem.selo_id } : {}),
+            ...(locItem._pending ? { _pending: true } : {}),
+            ...(locItem._conflict ? { _conflict: true } : {}),
           };
-          if (Object.keys(enrichment).length === 0) continue;
-          if (locItem.id) {
-            existingMetaById.set(locItem.id, enrichment);
+          return Object.keys(enrichment).length > 0 ? enrichment : null;
+        };
+
+        if (incrementalMode) {
+          if (payload.servicos_selos.length > 0) {
+            const incomingIds = payload.servicos_selos
+              .map((s) => s.id)
+              .filter((id): id is string => Boolean(id));
+            const existingSubset =
+              incomingIds.length > 0
+                ? await this.targetDb.servicos_selos.bulkGet(incomingIds)
+                : [];
+            for (const locItem of existingSubset) {
+              if (!locItem) continue;
+              const enrichment = buildEnrichment(locItem);
+              if (!enrichment) continue;
+              if (locItem.id) existingMetaById.set(locItem.id, enrichment);
+              if (locItem.rowNumber > 0) existingMetaByRow.set(locItem.rowNumber, enrichment);
+            }
           }
-          if (locItem.rowNumber > 0) {
-            existingMetaByRow.set(locItem.rowNumber, enrichment);
+        } else {
+          const existingLocalServicos = await this.targetDb.servicos_selos.toArray();
+          for (const locItem of existingLocalServicos) {
+            const enrichment = buildEnrichment(locItem);
+            if (!enrichment) continue;
+            if (locItem.id) existingMetaById.set(locItem.id, enrichment);
+            if (locItem.rowNumber > 0) existingMetaByRow.set(locItem.rowNumber, enrichment);
           }
         }
 
-        const pendingServicos = await this.targetDb.servicos_selos
-          .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
-          .toArray();
         const servRows: ServicoSeloRecord[] = payload.servicos_selos
-          .filter((s) => !protectedEntityIds.has(s.id || ""))
+          .filter((s) => {
+            if (!s.id || protectedEntityIds.has(s.id)) return false;
+            const localMeta = existingMetaById.get(s.id);
+            if (localMeta?._pending || localMeta?._conflict) return false;
+            return true;
+          })
           .map((s) => {
             const remoteHasW =
               (typeof s.valorFinal === "number" && Number.isFinite(s.valorFinal)) ||
@@ -736,9 +807,27 @@ export class OfflineFirstSyncEngine {
               _conflict: false,
             });
           });
-        await this.targetDb.servicos_selos.clear();
-        if (servRows.length > 0) await this.targetDb.servicos_selos.bulkPut(servRows);
-        if (pendingServicos.length > 0) await this.targetDb.servicos_selos.bulkPut(pendingServicos);
+
+        if (incrementalMode) {
+          if (servRows.length > 0) await this.targetDb.servicos_selos.bulkPut(servRows);
+        } else {
+          const pendingServicos = await this.targetDb.servicos_selos
+            .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
+            .toArray();
+          await this.targetDb.servicos_selos.clear();
+          if (servRows.length > 0) await this.targetDb.servicos_selos.bulkPut(servRows);
+          if (pendingServicos.length > 0) await this.targetDb.servicos_selos.bulkPut(pendingServicos);
+        }
+
+        const nextServicosCursor =
+          payload.servicosMaxUpdatedAt ||
+          payload.servicos_selos.reduce<string | null>((max, s) => {
+            const u = s.updated_at ? String(s.updated_at) : null;
+            return u && (!max || u > max) ? u : max;
+          }, null);
+        if (nextServicosCursor) {
+          await setMetaValue(this.targetDb, "servicos_last_pulled_at", nextServicosCursor);
+        }
 
         const nowIso = new Date().toISOString();
         this.lastSyncedAt = nowIso;
@@ -747,7 +836,9 @@ export class OfflineFirstSyncEngine {
     );
   }
 
-  async syncNow(options: { skipPull?: boolean; forceRetryAll?: boolean } = {}): Promise<SyncStatusState> {
+  async syncNow(
+    options: { skipPull?: boolean; forceRetryAll?: boolean; forceFullServicosPull?: boolean } = {},
+  ): Promise<SyncStatusState> {
     if (this.syncPromise) return this.syncPromise;
 
     this.syncPromise = this.runSyncInternal(options).finally(() => {
@@ -759,6 +850,7 @@ export class OfflineFirstSyncEngine {
   private async runSyncInternal(options: {
     skipPull?: boolean;
     forceRetryAll?: boolean;
+    forceFullServicosPull?: boolean;
   }): Promise<SyncStatusState> {
     const transport = this.getTransport();
     if (!this.isOnlineFn() || !transport) {
@@ -837,7 +929,14 @@ export class OfflineFirstSyncEngine {
       }
 
       if (!options.skipPull) {
-        const pulled = await transport.pullAll();
+        const existingServicosCount = await this.targetDb.servicos_selos.count();
+        const servicosCursor =
+          !options.forceFullServicosPull && existingServicosCount > 0
+            ? await getMetaValue<string>(this.targetDb, "servicos_last_pulled_at")
+            : null;
+        const pulled = await transport.pullAll({
+          servicosUpdatedAfter: servicosCursor ?? null,
+        });
         if (pulled.gas_webapp_url && isValidGasUrl(pulled.gas_webapp_url)) {
           this.onGasUrlPulled?.(pulled.gas_webapp_url);
         } else if (!pulled.gas_webapp_url) {

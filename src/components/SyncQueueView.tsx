@@ -10,6 +10,7 @@ import {
   FileDown,
   FileSpreadsheet,
   GitMerge,
+  Layers,
   LogOut,
   RefreshCw,
   ShieldCheck,
@@ -27,6 +28,7 @@ import {
 } from "../services/sheetsImporter";
 import type {
   AreaItem,
+  PoligonalItem,
   SeloItem,
   SyncOutboxItem,
   SyncStatusState,
@@ -40,18 +42,31 @@ const ExcelBatchImportTab = lazy(() =>
   })),
 );
 
+const BulkPrevistosManagerTab = lazy(() =>
+  import("./sync/BulkPrevistosManagerTab").then((m) => ({
+    default: m.BulkPrevistosManagerTab,
+  })),
+);
+
 interface SyncQueueViewProps {
   outbox: SyncOutboxItem[];
   syncStatus: SyncStatusState;
   userProfile: UserProfile | null;
   gasBackupUrl: string;
   areas?: AreaItem[];
+  poligonaisDetalhadas?: PoligonalItem[];
   poligonaisPorArea?: Record<string, string[]>;
   selosReferencia?: SeloItem[];
   onSyncNow: () => Promise<void>;
   onRemoveItem: (clientOpId: string) => Promise<void>;
   onOpenConflictModal: () => void;
   onUpdateGasBackupUrl: (nextUrl: string) => void;
+  onCreateCadastro?: (payload: {
+    localizacao: string;
+    poligonal: string;
+    construtora: string;
+    qtd_selos_previstos?: number | null;
+  }) => Promise<void>;
   onMigrationComplete: () => Promise<void>;
   onSignOut: () => Promise<void>;
 }
@@ -62,17 +77,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   userProfile,
   gasBackupUrl,
   areas = [],
+  poligonaisDetalhadas = [],
   poligonaisPorArea = {},
   selosReferencia = [],
   onSyncNow,
   onRemoveItem,
   onOpenConflictModal,
   onUpdateGasBackupUrl,
+  onCreateCadastro,
   onMigrationComplete,
   onSignOut,
 }) => {
   const isDesktop = useIsDesktop();
-  const [syncSubTab, setSyncSubTab] = useState<"fila" | "importar_excel">("fila");
+  const [syncSubTab, setSyncSubTab] = useState<"fila" | "previstos" | "importar_excel">("fila");
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
@@ -90,7 +107,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
 
   useEffect(() => {
-    if ((!isDesktop || !isAdmin) && syncSubTab === "importar_excel") {
+    if ((!isDesktop || !isAdmin) && (syncSubTab === "importar_excel" || syncSubTab === "previstos")) {
       setSyncSubTab("fila");
     }
   }, [isDesktop, isAdmin, syncSubTab]);
@@ -159,8 +176,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     window.setTimeout(() => setUrlSavedNotice(null), 5000);
   };
 
-  const handleRunMigration = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runGoogleSheetsImport = async (skipServicosSelos: boolean) => {
     setMigrationError(null);
     setMigrationSummary(null);
 
@@ -187,6 +203,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       const summary = await importFromGoogleSheetsBackup({
         supabase,
         gasUrl: url,
+        skipServicosSelos,
         onProgress: setMigrationProgress,
       });
       setMigrationSummary(summary);
@@ -199,6 +216,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       setMigrating(false);
       setMigrationProgress(null);
     }
+  };
+
+  const handleRunMigration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runGoogleSheetsImport(false);
   };
 
   return (
@@ -231,9 +253,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       </div>
 
-      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões vs Importar Excel */}
+      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões | Qtd. Prevista | Importar Excel */}
       {isAdmin && isDesktop && (
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+        <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
           <button
             type="button"
             onClick={() => setSyncSubTab("fila")}
@@ -254,6 +276,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
           <button
             type="button"
+            onClick={() => setSyncSubTab("previstos")}
+            className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
+              syncSubTab === "previstos"
+                ? "bg-white text-blue-800 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <Layers className="w-4 h-4 text-blue-700" />
+            <span>Qtd. Prevista por Área (PC)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSyncSubTab("importar_excel")}
             className={`min-h-[44px] px-3 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors ${
               syncSubTab === "importar_excel"
@@ -267,7 +302,30 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       )}
 
-      {isAdmin && isDesktop && syncSubTab === "importar_excel" ? (
+      {isAdmin && isDesktop && syncSubTab === "previstos" ? (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando editor de quantidades previstas em bloco...
+            </div>
+          }
+        >
+          <BulkPrevistosManagerTab
+            areas={areas}
+            poligonaisDetalhadas={poligonaisDetalhadas}
+            poligonaisPorArea={poligonaisPorArea}
+            selosReferencia={selosReferencia}
+            isOnline={syncStatus.online}
+            onCreateCadastro={
+              onCreateCadastro ||
+              (async () => {
+                throw new Error("Cadastro direto indisponível nesta sessão.");
+              })
+            }
+            onRefreshData={onMigrationComplete}
+          />
+        </Suspense>
+      ) : isAdmin && isDesktop && syncSubTab === "importar_excel" ? (
         <Suspense
           fallback={
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
@@ -500,6 +558,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
+                disabled={migrating || !supabaseReady || !syncStatus.online}
+                onClick={() => void runGoogleSheetsImport(true)}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${migrating ? "animate-spin" : ""}`} />
+                <span>
+                  {migrating
+                    ? "Atualizando da planilha..."
+                    : "Atualizar App pela Planilha Google (Oficial)"}
+                </span>
+              </button>
+              <button
+                type="button"
                 onClick={() => void handleCopyScript()}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5 shrink-0"
               >
@@ -523,6 +594,45 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               </button>
             </div>
           </div>
+
+          <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
+            <strong>Regra de autoridade:</strong> O Aplicativo, o Supabase e sua Planilha Oficial do Google Sheets prevalecem sobre qualquer planilha externa. Clique em <strong>Atualizar App pela Planilha Google (Oficial)</strong> para puxar áreas, poligonais e selos da planilha oficial para o Supabase sem baixar novamente todos os Serviços Selos.
+          </p>
+
+          {!showSheetsConfig && migrationProgress && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
+              <span>
+                <strong>{migrationProgress.stage}:</strong> {migrationProgress.detail}
+              </span>
+            </div>
+          )}
+
+          {!showSheetsConfig && migrationError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              {migrationError}
+            </div>
+          )}
+
+          {!showSheetsConfig && migrationSummary && (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+              <div className="font-bold">Reconciliação com a Planilha Oficial concluída:</div>
+              <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div>Localizações: {migrationSummary.areasImported}</div>
+                <div>Poligonais: {migrationSummary.poligonaisImported}</div>
+                <div>Selos: {migrationSummary.selosImported}</div>
+                <div>Visitorias: {migrationSummary.visitoriasImported}</div>
+                <div>Serviços: {migrationSummary.servicosSelosImported}</div>
+              </div>
+              {migrationSummary.warnings.length > 0 && (
+                <ul className="list-disc pl-4 text-amber-900 space-y-0.5 pt-1">
+                  {migrationSummary.warnings.slice(0, 6).map((w, idx) => (
+                    <li key={idx}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {showSheetsConfig && (
             <form onSubmit={(e) => void handleRunMigration(e)} className="space-y-3 pt-2 border-t border-slate-100">
@@ -569,7 +679,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
               {migrationSummary && (
                 <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-                  <div className="font-bold">Migração concluída com a planilha original intacta:</div>
+                  <div className="font-bold">Reconciliação concluída com a planilha original intacta:</div>
                   <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
                     <div>Localizações: {migrationSummary.areasImported}</div>
                     <div>Poligonais: {migrationSummary.poligonaisImported}</div>
@@ -603,7 +713,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 >
                   <Database className="w-4 h-4" />
                   <span>
-                    {migrating ? "Importando dados..." : "Importar do Google Sheets"}
+                    {migrating ? "Importando tudo..." : "Importar tudo (inclui Serviços Selos)"}
                   </span>
                 </button>
                 <button

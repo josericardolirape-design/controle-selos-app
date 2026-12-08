@@ -212,7 +212,14 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     return base.map((row) => ({
       ...row,
       selectedForSync:
-        row.rowKey in selectionOverrides ? selectionOverrides[row.rowKey] : row.selectedForSync,
+        row.reconciliationStatus === "divergente_app_prevalece" ||
+        row.reconciliationStatus === "igual_app" ||
+        row.reconciliationStatus === "ambiguo_poligonal" ||
+        row.reconciliationStatus === "sem_comunidade"
+          ? false
+          : row.rowKey in selectionOverrides
+            ? selectionOverrides[row.rowKey]
+            : row.selectedForSync,
     }));
   }, [communityMap, liveAreas, livePolysPorArea, liveSelos, parsedWorkbook, polyOverrideByRowKey, selectionOverrides]);
 
@@ -424,10 +431,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
               <span>Acompanhamento de Selos (RNL2 · Abas R2 LOTE)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Lê automaticamente todas as abas <strong>R2 LOTE 1, R2 LOTE 2...</strong> filtrando
-              apenas selos com <strong>Data de Início, Conclusão ou ambas</strong>. A entrada do
-              aplicativo sempre prevalece, corrigindo poligonais divergentes e vinculando
-              comunidades por similaridade.
+              Modo <strong>Descoberta e Complemento</strong>: lê as abas{" "}
+              <strong>R2 LOTE 1, R2 LOTE 2...</strong> para localizar novos selos com datas e
+              preencher conclusões vazias. Os dados e datas do{" "}
+              <strong>Aplicativo (campo), Supabase e Planilha Google oficial sempre prevalecem</strong>{" "}
+              — selos com datas conflitantes são bloqueados automaticamente contra sobrescrita.
             </p>
           </div>
           {parsedWorkbook && (
@@ -798,9 +806,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                   pagedRows.map((row) => {
                     const canSelect =
                       Boolean(row.mappedAreaId) &&
-                      row.reconciliationStatus !== "igual_app" &&
-                      row.reconciliationStatus !== "ambiguo_poligonal" &&
-                      row.reconciliationStatus !== "sem_comunidade";
+                      (row.reconciliationStatus === "novo_no_app" ||
+                        row.reconciliationStatus === "complemento_conclusao");
                     return (
                       <tr key={row.rowKey} className="hover:bg-slate-50/70">
                         <td className="px-3 py-2 align-top">
@@ -808,6 +815,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                             type="checkbox"
                             disabled={!canSelect}
                             checked={row.selectedForSync}
+                            title={
+                              row.reconciliationStatus === "divergente_app_prevalece"
+                                ? "Bloqueado: as datas do aplicativo/Supabase/Google prevalecem"
+                                : undefined
+                            }
                             onChange={(e) =>
                               setSelectionOverrides((prev) => ({
                                 ...prev,

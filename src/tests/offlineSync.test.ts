@@ -4,6 +4,7 @@ import {
   ChecklistDexieDB,
   computeOfflineResumo,
   createChecklistDb,
+  getMetaValue,
   loadLocalSnapshot,
   queryOfflineServicosAlterados,
   queryOfflineServicosSelos,
@@ -13,6 +14,7 @@ import {
 } from "../db/dexieDb";
 import {
   OfflineFirstSyncEngine,
+  type RemotePullOptions,
   type RemotePullPayload,
   type SyncRpcResponse,
   type SyncTransport,
@@ -36,6 +38,7 @@ import { searchGlobalSelos } from "../utils/globalSealSearch";
 import {
   buildServicosSelosWorkbookBytes,
   classifyBatchDuplicates,
+  parseColunaGWithNucleo,
   parseServicosRowsFromMatrix,
 } from "../utils/excelServicosBatch";
 import {
@@ -59,6 +62,7 @@ class InMemoryServerMock implements SyncTransport {
   processedOps = new Map<string, SyncRpcResponse>();
   failNextApplyCalls = 0;
   dropAckAfterWriteOnce = false;
+  pullHistory: Array<RemotePullOptions | undefined> = [];
 
   async applyOperation(params: {
     client_op_id: string;
@@ -403,13 +407,26 @@ class InMemoryServerMock implements SyncTransport {
     return response;
   }
 
-  async pullAll(): Promise<RemotePullPayload> {
+  async pullAll(options?: RemotePullOptions): Promise<RemotePullPayload> {
+    this.pullHistory.push(options);
+    const after = options?.servicosUpdatedAfter?.trim() || null;
+    const servList = after
+      ? this.servicos_selos.filter((s) => (s.updated_at || "") >= after)
+      : [...this.servicos_selos];
+    let maxUpdated: string | null = after;
+    for (const s of servList) {
+      if (s.updated_at && (!maxUpdated || s.updated_at > maxUpdated)) {
+        maxUpdated = s.updated_at;
+      }
+    }
     return {
       areas: [...this.areas],
       poligonais: [...this.poligonais],
       selos: [...this.selos],
       visitorias: [...this.visitorias],
-      servicos_selos: [...this.servicos_selos],
+      servicos_selos: servList,
+      servicosIncremental: Boolean(after),
+      servicosMaxUpdatedAt: maxUpdated,
     };
   }
 
@@ -1815,6 +1832,213 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     });
     expect(res.itens).toHaveLength(1);
     expect(res.itens[0].id).toBe("ss-avenca-1");
+  });
+
+  it("extrai último texto após hífens da Coluna G (Poligonal) preservando áreas oficiais com hífen", () => {
+    const known = ["Rua Vasco da Gama", "Vila Um Por Todos", "Alto da bica - Passarinho"];
+
+    const vasco = parseColunaGWithNucleo("2 — Vasco da Gama II - Rua Vasco da Gama", "", known);
+    expect(vasco.poligonalTratada).toBe("2");
+    expect(vasco.localizacaoTratada).toBe("Rua Vasco da Gama");
+
+    const umPorTodos = parseColunaGWithNucleo("1 - Vasco da Gama I - Vila Um Por Todos", "", known);
+    expect(umPorTodos.poligonalTratada).toBe("1");
+    expect(umPorTodos.localizacaoTratada).toBe("Vila Um Por Todos");
+
+    const unknownThreeParts = parseColunaGWithNucleo("3 — Núcleo Sul - Comunidade Nova", "");
+    expect(unknownThreeParts.poligonalTratada).toBe("3");
+    expect(unknownThreeParts.localizacaoTratada).toBe("Comunidade Nova");
+
+    const hyphenatedOfficial = parseColunaGWithNucleo("2 — Alto da bica - Passarinho", "", known);
+    expect(hyphenatedOfficial.poligonalTratada).toBe("2");
+    expect(hyphenatedOfficial.localizacaoTratada).toBe("Alto da bica - Passarinho");
+  });
+
+  it("resolve construtora e status de selos com nomes compostos no Teto Orçamentário", () => {
+    const areas: AreaItem[] = [
+      { id: "a1", nome: "Dois Carneiros", construtora: "Construtora Alpha", version: 1 },
+      { id: "a2", nome: "Rua Vasco da Gama", construtora: "Construtora Beta", version: 1 },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "s1",
+        area_id: "a1",
+        numero_selo: "D54",
+        localizacao: "Dois Carneiros",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-10-01",
+        data_fim: "2026-11-05",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "s2",
+        area_id: "a2",
+        numero_selo: "B12",
+        localizacao: "Rua Vasco da Gama",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+    const servicos: ServicoSeloItem[] = [
+      {
+        id: "ss-1",
+        rowNumber: 1,
+        colunaG: "2 - Morro do Pilar / Dois Carneiros",
+        poligonalTratada: "2",
+        localizacaoTratada: "Morro do Pilar / Dois Carneiros",
+        proprietario: "João",
+        colunaI: "D",
+        colunaJ: "54",
+        seloConcatenado: "D54",
+        chaveConcatenada: "Morro do Pilar / Dois Carneiros|2|D54",
+        colM: { coluna: "M", titulo: "Tipo", valor: "COBERTA", valorFormatado: "COBERTA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "TELHADO", valorFormatado: "TELHADO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "10000", valorFormatado: "10000" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+        valorFinal: 10000,
+      },
+      {
+        id: "ss-2",
+        rowNumber: 2,
+        colunaG: "2 — Vasco da Gama II - Rua Vasco da Gama",
+        poligonalTratada: "2",
+        localizacaoTratada: "Vasco da Gama II - Rua Vasco da Gama",
+        proprietario: "Maria",
+        colunaI: "B",
+        colunaJ: "12",
+        seloConcatenado: "B12",
+        chaveConcatenada: "Vasco da Gama II - Rua Vasco da Gama|2|B12",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "REBOCO", valorFormatado: "REBOCO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "12000", valorFormatado: "12000" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+        valorFinal: 12000,
+      },
+    ];
+
+    const resumo = computeSelosOrcamentoResumo({
+      areas,
+      selos,
+      servicos,
+    });
+    const dc = resumo.todosAuditados.find((s) => s.numeroSelo === "D54")!;
+    expect(dc.construtora).toBe("Construtora Alpha");
+    expect(dc.status).toBe("finalizado");
+
+    const vg = resumo.todosAuditados.find((s) => s.numeroSelo === "B12")!;
+    expect(vg.construtora).toBe("Construtora Beta");
+    expect(vg.status).toBe("em_andamento");
+  });
+
+  it("usa pull incremental em servicos_selos sem apagar os registros locais já em cache", async () => {
+    const { db, server, engine } = makeTestHarness();
+    server.servicos_selos.push(
+      {
+        id: "ss-inc-1",
+        rowNumber: 1,
+        colunaG: "1 - Área A",
+        poligonalTratada: "1",
+        localizacaoTratada: "Área A",
+        proprietario: "Pedro",
+        colunaI: "A",
+        colunaJ: "1",
+        seloConcatenado: "A1",
+        chaveConcatenada: "Área A|1|A1",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "CONTRAPISO", valorFormatado: "CONTRAPISO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "10", valorFormatado: "10" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "1000", valorFormatado: "1000" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+        updated_at: "2026-12-01T10:00:00.000Z",
+      },
+      {
+        id: "ss-inc-2",
+        rowNumber: 2,
+        colunaG: "1 - Área A",
+        poligonalTratada: "1",
+        localizacaoTratada: "Área A",
+        proprietario: "Ana",
+        colunaI: "A",
+        colunaJ: "2",
+        seloConcatenado: "A2",
+        chaveConcatenada: "Área A|1|A2",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "CERÂMICA", valorFormatado: "CERÂMICA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "10", valorFormatado: "10" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "2000", valorFormatado: "2000" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+        updated_at: "2026-12-01T11:00:00.000Z",
+      },
+    );
+
+    // Primeira sincronização: pull completo (sem cursor)
+    await engine.syncNow();
+    expect(server.pullHistory[0]?.servicosUpdatedAfter).toBeNull();
+    expect(await db.servicos_selos.count()).toBe(2);
+    expect(await getMetaValue<string>(db, "servicos_last_pulled_at")).toBe(
+      "2026-12-01T11:00:00.000Z",
+    );
+
+    // Servidor recebe um 3º item mais recente
+    server.servicos_selos.push({
+      id: "ss-inc-3",
+      rowNumber: 3,
+      colunaG: "1 - Área A",
+      poligonalTratada: "1",
+      localizacaoTratada: "Área A",
+      proprietario: "Lucas",
+      colunaI: "A",
+      colunaJ: "3",
+      seloConcatenado: "A3",
+      chaveConcatenada: "Área A|1|A3",
+      colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "REJUNTE", valorFormatado: "REJUNTE" },
+      colP: { coluna: "P", titulo: "Qtd", valor: "5", valorFormatado: "5" },
+      colQ: { coluna: "Q", titulo: "Total", valor: "300", valorFormatado: "300" },
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+      updated_at: "2026-12-02T09:30:00.000Z",
+    });
+
+    // Segunda sincronização: envia cursor e mantém os 2 registros locais anteriores intactos + adiciona o 3º
+    await engine.syncNow();
+    expect(server.pullHistory[1]?.servicosUpdatedAfter).toBe("2026-12-01T11:00:00.000Z");
+    expect(await db.servicos_selos.count()).toBe(3);
+    expect(await db.servicos_selos.get("ss-inc-1")).toBeDefined();
+    expect(await db.servicos_selos.get("ss-inc-3")).toBeDefined();
+    expect(await getMetaValue<string>(db, "servicos_last_pulled_at")).toBe(
+      "2026-12-02T09:30:00.000Z",
+    );
   });
 });
 

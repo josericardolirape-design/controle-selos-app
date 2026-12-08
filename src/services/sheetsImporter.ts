@@ -9,6 +9,7 @@ import {
   parseMoneyValue,
   searchServicosSelos,
 } from "./checklistClient";
+import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import type { AreaItem, ParRecente, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 export interface SheetsMigrationSummary {
@@ -32,6 +33,7 @@ export interface SheetsMigrationProgress {
 export async function importFromGoogleSheetsBackup(params: {
   supabase: SupabaseClient;
   gasUrl?: string;
+  skipServicosSelos?: boolean;
   onProgress?: (progress: SheetsMigrationProgress) => void;
 }): Promise<SheetsMigrationSummary> {
   const effectiveUrl = (params.gasUrl || DEFAULT_GAS_URL).trim();
@@ -183,44 +185,140 @@ export async function importFromGoogleSheetsBackup(params: {
     }
   }
 
-  // 3. Upsert Selos preservando legacy_id e datas originais
+  // 3. Reconcilia Selos (Planilha Google oficial prevalece sobre dados divergentes e preserva legacy_id)
   const allSelos = Array.from(allSelosMap.values());
   params.onProgress?.({
-    stage: "Importando Selos",
+    stage: "Atualizando Selos pela Planilha Oficial",
     detail: `${allSelos.length} selos encontrados (em andamento e finalizados)`,
   });
 
+  // Carrega todos os selos ativos atuais do Supabase de uma só vez para evitar duplicidades e atualizar divergentes
+  const existingSupabaseSelos: Array<{
+    id: string;
+    legacy_id: string | null;
+    area_id: string | null;
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+    data_fim: string | null;
+    status: string;
+    pendencia: string;
+    version: number;
+    updated_at: string;
+  }> = [];
+  {
+    const pageSize = 1000;
+    let from = 0;
+    while (true) {
+      const { data: sPage, error: sErr } = await params.supabase
+        .from("selos")
+        .select("id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, version, updated_at")
+        .is("deleted_at", null)
+        .range(from, from + pageSize - 1);
+      if (sErr) {
+        warnings.push(`Leitura de selos existentes: ${sErr.message}`);
+        break;
+      }
+      if (!sPage || sPage.length === 0) break;
+      existingSupabaseSelos.push(...(sPage as typeof existingSupabaseSelos));
+      if (sPage.length < pageSize) break;
+      from += pageSize;
+    }
+  }
+
+  const existingByLegacyId = new Map<string, (typeof existingSupabaseSelos)[number]>();
+  const existingByComposite = new Map<string, Array<(typeof existingSupabaseSelos)[number]>>();
+  for (const ex of existingSupabaseSelos) {
+    if (ex.legacy_id) existingByLegacyId.set(String(ex.legacy_id), ex);
+    const polyCore = extractPolyCore(ex.poligonal) || normalizeText(ex.poligonal);
+    const compKey = `${normalizeArea(ex.localizacao)}::${polyCore}::${normalizeSeal(ex.numero_selo)}`;
+    const list = existingByComposite.get(compKey) || [];
+    list.push(ex);
+    existingByComposite.set(compKey, list);
+  }
+
   let selosImported = 0;
   const importedSelos: SeloItem[] = [];
+  const consumedExistingIds = new Set<string>();
+
   for (const selo of allSelos) {
     const areaId = areaIdByNorm.get(normalizeArea(selo.localizacao)) ?? null;
     if (!selo.data_inicio) continue;
 
-    const existingQuery = selo.id
-      ? await params.supabase
-          .from("selos")
-          .select("id")
-          .eq("legacy_id", selo.id)
-          .maybeSingle()
-      : { data: null };
+    const polyCore = extractPolyCore(selo.poligonal) || normalizeText(selo.poligonal);
+    const compKey = `${normalizeArea(selo.localizacao)}::${polyCore}::${normalizeSeal(selo.numero_selo)}`;
 
+    let matchedExisting = selo.id ? existingByLegacyId.get(selo.id) : undefined;
+    if (!matchedExisting) {
+      const candidates = (existingByComposite.get(compKey) || []).filter(
+        (c) => !consumedExistingIds.has(c.id),
+      );
+      if (candidates.length === 1) {
+        matchedExisting = candidates[0];
+      } else if (candidates.length > 1) {
+        const wantedStatus = selo.status === "finalizado" ? "finalizado" : "em_andamento";
+        matchedExisting =
+          candidates.find((c) => c.status === wantedStatus) ||
+          candidates.find((c) => c.data_inicio === selo.data_inicio) ||
+          candidates[0];
+      }
+    }
+
+    if (matchedExisting) {
+      consumedExistingIds.add(matchedExisting.id);
+    }
+
+    const cleanStatus = selo.status === "finalizado" ? "finalizado" : "em_andamento";
+    const cleanDataFim = selo.data_fim || null;
+    const cleanPendencia = selo.pendencia || "";
     const rowPayload = {
-      legacy_id: selo.id || null,
+      legacy_id: selo.id || matchedExisting?.legacy_id || null,
       area_id: areaId,
       numero_selo: String(selo.numero_selo).trim(),
       localizacao: String(selo.localizacao).trim(),
       poligonal: String(selo.poligonal).trim(),
       data_inicio: selo.data_inicio,
-      data_fim: selo.data_fim || null,
-      status: selo.status === "finalizado" ? "finalizado" : "em_andamento",
-      pendencia: selo.pendencia || "",
+      data_fim: cleanDataFim,
+      status: cleanStatus,
+      pendencia: cleanPendencia,
     };
 
-    const { data, error } = existingQuery.data
+    // Se já existe e está 100% idêntico no servidor, evita UPDATE desnecessário e bump de versão
+    if (
+      matchedExisting &&
+      matchedExisting.data_inicio === rowPayload.data_inicio &&
+      (matchedExisting.data_fim || null) === rowPayload.data_fim &&
+      matchedExisting.status === rowPayload.status &&
+      (matchedExisting.pendencia || "") === rowPayload.pendencia &&
+      normalizeArea(matchedExisting.localizacao) === normalizeArea(rowPayload.localizacao) &&
+      normalizeText(matchedExisting.poligonal) === normalizeText(rowPayload.poligonal) &&
+      (matchedExisting.legacy_id || null) === rowPayload.legacy_id &&
+      (matchedExisting.area_id || null) === rowPayload.area_id
+    ) {
+      selosImported += 1;
+      importedSelos.push({
+        id: String(matchedExisting.id),
+        legacy_id: matchedExisting.legacy_id,
+        area_id: matchedExisting.area_id,
+        numero_selo: String(matchedExisting.numero_selo),
+        localizacao: String(matchedExisting.localizacao),
+        poligonal: String(matchedExisting.poligonal),
+        data_inicio: String(matchedExisting.data_inicio),
+        data_fim: matchedExisting.data_fim ? String(matchedExisting.data_fim) : null,
+        status: matchedExisting.status === "finalizado" ? "finalizado" : "em_andamento",
+        pendencia: String(matchedExisting.pendencia || ""),
+        version: Number(matchedExisting.version ?? 1),
+        updated_at: String(matchedExisting.updated_at || ""),
+      });
+      continue;
+    }
+
+    const { data, error } = matchedExisting
       ? await params.supabase
           .from("selos")
           .update(rowPayload)
-          .eq("id", existingQuery.data.id)
+          .eq("id", matchedExisting.id)
           .select("*")
           .single()
       : await params.supabase.from("selos").insert(rowPayload).select("*").single();
@@ -300,108 +398,110 @@ export async function importFromGoogleSheetsBackup(params: {
     );
   }
 
-  // 5. Importa registros da aba serviços selos por localização
+  // 5. Importa registros da aba serviços selos por localização (quando não estiver em modo rápido)
   let servicosSelosImported = 0;
   const importedServicos: ServicoSeloItem[] = [];
-  const distinctLocs = Array.from(
-    new Set(importedAreas.map((a) => a.nome).filter(Boolean)),
-  );
-  const seenRowNumbers = new Set<number>();
+  if (!params.skipServicosSelos) {
+    const distinctLocs = Array.from(
+      new Set(importedAreas.map((a) => a.nome).filter(Boolean)),
+    );
+    const seenRowNumbers = new Set<number>();
 
-  for (let i = 0; i < distinctLocs.length; i += 1) {
-    const loc = distinctLocs[i];
-    params.onProgress?.({
-      stage: "Importando Serviços Selos",
-      detail: `Localização ${i + 1} de ${distinctLocs.length}: ${loc}`,
-    });
+    for (let i = 0; i < distinctLocs.length; i += 1) {
+      const loc = distinctLocs[i];
+      params.onProgress?.({
+        stage: "Importando Serviços Selos",
+        detail: `Localização ${i + 1} de ${distinctLocs.length}: ${loc}`,
+      });
 
-    try {
-      const ssRes = await searchServicosSelos(
-        { localizacao: loc, poligonal: "", selo: "", apenasCruzados: false },
-        effectiveUrl,
-      );
-      for (const item of ssRes.itens || []) {
-        if (seenRowNumbers.has(item.rowNumber)) continue;
-        seenRowNumbers.add(item.rowNumber);
-
-        const matchedSelo = importedSelos.find(
-          (s) =>
-            normalizeArea(s.localizacao) === normalizeArea(item.localizacaoTratada || "") &&
-            normalizeText(s.poligonal) === normalizeText(item.poligonalTratada || "") &&
-            normalizeSeal(s.numero_selo) ===
-              normalizeSeal(item.seloConcatenado || `${item.colunaI}${item.colunaJ}`),
+      try {
+        const ssRes = await searchServicosSelos(
+          { localizacao: loc, poligonal: "", selo: "", apenasCruzados: false },
+          effectiveUrl,
         );
+        for (const item of ssRes.itens || []) {
+          if (seenRowNumbers.has(item.rowNumber)) continue;
+          seenRowNumbers.add(item.rowNumber);
 
-        const parsedValorFinal =
-          typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
-            ? item.valorFinal
-            : parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
+          const matchedSelo = importedSelos.find(
+            (s) =>
+              normalizeArea(s.localizacao) === normalizeArea(item.localizacaoTratada || "") &&
+              normalizeText(s.poligonal) === normalizeText(item.poligonalTratada || "") &&
+              normalizeSeal(s.numero_selo) ===
+                normalizeSeal(item.seloConcatenado || `${item.colunaI}${item.colunaJ}`),
+          );
 
-        const baseServicoPayload = {
-          legacy_row_number: item.rowNumber,
-          selo_id: matchedSelo?.id ?? null,
-          chave_concatenada: item.chaveConcatenada || "",
-          coluna_g: item.colunaG || "",
-          poligonal_tratada: item.poligonalTratada || "",
-          localizacao_tratada: item.localizacaoTratada || "",
-          proprietario: item.proprietario || "",
-          proprietario_coluna: item.proprietarioColuna || "",
-          coluna_i: item.colunaI || "",
-          coluna_j: item.colunaJ || "",
-          selo_concatenado:
-            item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
-          col_m_titulo: item.colM.titulo || "Tipo de serviço",
-          col_m_valor: item.colM.valorFormatado || "",
-          col_o_titulo: item.colO.titulo || "Serviço",
-          col_o_valor: item.colO.valorFormatado || "",
-          col_p_titulo: item.colP.titulo || "Qtd",
-          col_p_valor: item.colP.valorFormatado || "",
-          col_q_titulo: item.colQ.titulo || "Total",
-          col_q_valor: item.colQ.valorFormatado || "",
-          adicao: item.adicao ?? 0,
-          adicao_titulo: item.adicaoTitulo || "Adição",
-          supressao: item.supressao ?? 0,
-          supressao_titulo: item.supressaoTitulo || "Supressão",
-          data_registro: item.dataRegistro || "",
-          log_registro: item.logRegistro || "",
-        };
+          const parsedValorFinal =
+            typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
+              ? item.valorFinal
+              : parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
 
-        let { data, error } = await params.supabase
-          .from("servicos_selos")
-          .upsert(
-            {
-              ...baseServicoPayload,
-              col_w_titulo: item.colW?.titulo || "Valor final",
-              col_w_valor: item.colW?.valorFormatado || "",
-              valor_final: parsedValorFinal,
-            },
-            { onConflict: "legacy_row_number" },
-          )
-          .select("*")
-          .single();
+          const baseServicoPayload = {
+            legacy_row_number: item.rowNumber,
+            selo_id: matchedSelo?.id ?? null,
+            chave_concatenada: item.chaveConcatenada || "",
+            coluna_g: item.colunaG || "",
+            poligonal_tratada: item.poligonalTratada || "",
+            localizacao_tratada: item.localizacaoTratada || "",
+            proprietario: item.proprietario || "",
+            proprietario_coluna: item.proprietarioColuna || "",
+            coluna_i: item.colunaI || "",
+            coluna_j: item.colunaJ || "",
+            selo_concatenado:
+              item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
+            col_m_titulo: item.colM.titulo || "Tipo de serviço",
+            col_m_valor: item.colM.valorFormatado || "",
+            col_o_titulo: item.colO.titulo || "Serviço",
+            col_o_valor: item.colO.valorFormatado || "",
+            col_p_titulo: item.colP.titulo || "Qtd",
+            col_p_valor: item.colP.valorFormatado || "",
+            col_q_titulo: item.colQ.titulo || "Total",
+            col_q_valor: item.colQ.valorFormatado || "",
+            adicao: item.adicao ?? 0,
+            adicao_titulo: item.adicaoTitulo || "Adição",
+            supressao: item.supressao ?? 0,
+            supressao_titulo: item.supressaoTitulo || "Supressão",
+            data_registro: item.dataRegistro || "",
+            log_registro: item.logRegistro || "",
+          };
 
-        if (error && /col_w_|valor_final/i.test(error.message)) {
-          const retry = await params.supabase
+          let { data, error } = await params.supabase
             .from("servicos_selos")
-            .upsert(baseServicoPayload, { onConflict: "legacy_row_number" })
+            .upsert(
+              {
+                ...baseServicoPayload,
+                col_w_titulo: item.colW?.titulo || "Valor final",
+                col_w_valor: item.colW?.valorFormatado || "",
+                valor_final: parsedValorFinal,
+              },
+              { onConflict: "legacy_row_number" },
+            )
             .select("*")
             .single();
-          data = retry.data;
-          error = retry.error;
-        }
 
-        if (!error && data) {
-          servicosSelosImported += 1;
-          importedServicos.push({
-            ...item,
-            id: String(data.id),
-            selo_id: data.selo_id ? String(data.selo_id) : null,
-            version: Number(data.version ?? 1),
-          });
+          if (error && /col_w_|valor_final/i.test(error.message)) {
+            const retry = await params.supabase
+              .from("servicos_selos")
+              .upsert(baseServicoPayload, { onConflict: "legacy_row_number" })
+              .select("*")
+              .single();
+            data = retry.data;
+            error = retry.error;
+          }
+
+          if (!error && data) {
+            servicosSelosImported += 1;
+            importedServicos.push({
+              ...item,
+              id: String(data.id),
+              selo_id: data.selo_id ? String(data.selo_id) : null,
+              version: Number(data.version ?? 1),
+            });
+          }
         }
+      } catch {
+        // ignora caso a aba serviços selos não exista ou não tenha registros nessa localização
       }
-    } catch {
-      // ignora caso a aba serviços selos não exista ou não tenha registros nessa localização
     }
   }
 

@@ -195,6 +195,7 @@ export default function App() {
   const [isInputFocused, setIsInputFocused] = useState(false);
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
   const blurTimerRef = useRef<number | null>(null);
+  const lastAutoSyncMsRef = useRef<number>(0);
 
   const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
 
@@ -308,10 +309,13 @@ export default function App() {
         const { profile } = await restorePersistedAuth();
         if (!active) return;
         setUserProfile(profile);
+        setAuthChecking(false);
 
         if (profile && navigator.onLine && supabaseReady) {
-          await syncEngine.syncNow();
-          if (active) await refreshFromDexie();
+          lastAutoSyncMsRef.current = Date.now();
+          void syncEngine.syncNow().then(() => {
+            if (active) void refreshFromDexie();
+          });
         }
       } catch (err) {
         console.error("Erro na inicialização local:", err);
@@ -346,13 +350,20 @@ export default function App() {
     if (!canSync) return;
 
     const onVisibilityChange = () => {
-      if (document.visibilityState === "visible" && navigator.onLine) {
+      if (document.visibilityState !== "visible" || !navigator.onLine || syncStatus.syncing) {
+        return;
+      }
+      const hasPendingWork = syncStatus.pendingCount > 0 || syncStatus.errorCount > 0;
+      const elapsed = Date.now() - lastAutoSyncMsRef.current;
+      if (hasPendingWork || elapsed > 60_000) {
+        lastAutoSyncMsRef.current = Date.now();
         void syncEngine.syncNow().then(() => refreshFromDexie());
       }
     };
 
     const intervalId = window.setInterval(() => {
       if (navigator.onLine && (syncStatus.pendingCount > 0 || syncStatus.errorCount > 0)) {
+        lastAutoSyncMsRef.current = Date.now();
         void syncEngine.syncNow().then(() => refreshFromDexie());
       }
     }, 30_000);
@@ -362,7 +373,15 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(intervalId);
     };
-  }, [supabaseReady, userProfile, syncEngine, refreshFromDexie, syncStatus.pendingCount, syncStatus.errorCount]);
+  }, [
+    supabaseReady,
+    userProfile,
+    syncEngine,
+    refreshFromDexie,
+    syncStatus.pendingCount,
+    syncStatus.errorCount,
+    syncStatus.syncing,
+  ]);
 
   // Recolhe barra inferior móvel quando teclado abre
   useEffect(() => {
@@ -421,6 +440,7 @@ export default function App() {
 
   const triggerSync = useCallback(
     async (forceRetryAll = false) => {
+      lastAutoSyncMsRef.current = Date.now();
       await syncEngine.syncNow({ forceRetryAll });
       await refreshFromDexie();
     },
@@ -933,6 +953,7 @@ export default function App() {
               userProfile={userProfile}
               gasBackupUrl={gasUrl}
               areas={cache.areas}
+              poligonaisDetalhadas={cache.poligonaisDetalhadas}
               poligonaisPorArea={cache.poligonaisPorArea}
               selosReferencia={
                 cache.selosTodos && cache.selosTodos.length > 0 ? cache.selosTodos : selosEmAndamento
@@ -944,7 +965,8 @@ export default function App() {
               }}
               onOpenConflictModal={() => setShowConflictModal(true)}
               onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
-              onMigrationComplete={refreshFromDexie}
+              onCreateCadastro={handleCreateCadastro}
+              onMigrationComplete={() => triggerSync(false)}
               onSignOut={handleSignOut}
             />
           </Suspense>

@@ -178,6 +178,7 @@ function cleanCellString(raw: unknown): string {
 export function parseColunaGWithNucleo(
   rawG: string,
   nucleo: string,
+  knownAreaNames?: string[],
 ): {
   rawG: string;
   poligonalTratada: string;
@@ -197,8 +198,24 @@ export function parseColunaGWithNucleo(
 
   const dashIdx = cleaned.indexOf("-");
   if (dashIdx >= 0) {
-    const poligonalG = cleaned.slice(0, dashIdx).replace(/\s+/g, " ").trim();
-    const localizacaoG = cleaned.slice(dashIdx + 1).replace(/\s+/g, " ").trim();
+    const parts = cleaned
+      .split(/\s*-\s*/)
+      .map((p) => p.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    const poligonalG = (parts[0] ?? cleaned.slice(0, dashIdx)).replace(/\s+/g, " ").trim();
+    const afterFirstDash = cleaned.slice(dashIdx + 1).replace(/\s+/g, " ").trim();
+    const lastPart = parts.length > 1 ? parts[parts.length - 1] : afterFirstDash;
+
+    let localizacaoG = lastPart || afterFirstDash || nucleoClean;
+    if (knownAreaNames && knownAreaNames.length > 0 && parts.length > 2) {
+      const knownSet = new Set(knownAreaNames.map((n) => normalizeArea(n)).filter(Boolean));
+      if (knownSet.has(normalizeArea(lastPart))) {
+        localizacaoG = lastPart;
+      } else if (knownSet.has(normalizeArea(afterFirstDash))) {
+        localizacaoG = afterFirstDash;
+      }
+    }
+
     return {
       rawG: originalTrimmed,
       poligonalTratada: poligonalG,
@@ -404,6 +421,7 @@ function detectHeaderAndColumns(matrix: unknown[][]): {
 export function parseServicosRowsFromMatrix(
   matrix: unknown[][],
   sourceFile: string,
+  knownAreaNames?: string[],
 ): ExcelParsedServicoRow[] {
   if (!Array.isArray(matrix) || matrix.length === 0) return [];
   const { dataStartIdx, cols } = detectHeaderAndColumns(matrix);
@@ -439,7 +457,7 @@ export function parseServicosRowsFromMatrix(
     const codigoSinapi = cleanCellString(getCell(cols.codigoSinapi));
     const unidadeMedida = cleanCellString(getCell(cols.unidadeMedida)) || "UN";
 
-    const parsedG = parseColunaGWithNucleo(rawColG, nucleo);
+    const parsedG = parseColunaGWithNucleo(rawColG, nucleo, knownAreaNames);
     const seloConcatenado = `${quadra}${unidade}`.trim();
 
     if (!seloConcatenado && !parsedG.localizacaoTratada) continue;
@@ -618,6 +636,7 @@ function pickBestWorksheetName(sheetNames: string[]): string | null {
 export async function parseExcelFilesBatch(
   files: File[],
   onProgress?: (progress: { current: number; total: number; fileName: string }) => void,
+  knownAreaNames?: string[],
 ): Promise<ExcelBatchParseResult> {
   const XLSX = await import("xlsx");
   const allRows: ExcelParsedServicoRow[] = [];
@@ -652,7 +671,7 @@ export async function parseExcelFilesBatch(
         raw: true,
       });
 
-      const parsed = parseServicosRowsFromMatrix(matrix, file.name);
+      const parsed = parseServicosRowsFromMatrix(matrix, file.name, knownAreaNames);
       if (parsed.length === 0) {
         errors.push({
           fileName: file.name,
