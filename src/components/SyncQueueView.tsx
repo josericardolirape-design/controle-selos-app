@@ -10,9 +10,11 @@ import {
   FileDown,
   FileSpreadsheet,
   GitMerge,
+  History,
   Layers,
   LogOut,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Trash2,
   UploadCloud,
@@ -21,6 +23,13 @@ import {
 import { useIsDesktop } from "../hooks/useIsDesktop";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
 import { DEFAULT_GAS_URL, getStoredResponsavelLog, isValidGasUrl } from "../services/checklistClient";
+import {
+  restoreFieldSealOps,
+  scanRecoverableFieldSealOps,
+  type FieldRecoveryRestoreSummary,
+  type FieldRecoveryScanResult,
+  type RecoverableSealDiff,
+} from "../services/fieldRecovery";
 import {
   importFromGoogleSheetsBackup,
   type SheetsMigrationProgress,
@@ -100,6 +109,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
   const [migrationSummary, setMigrationSummary] = useState<SheetsMigrationSummary | null>(null);
   const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [scanningRecovery, setScanningRecovery] = useState(false);
+  const [restoringRecovery, setRestoringRecovery] = useState(false);
+  const [recoveryResult, setRecoveryResult] = useState<FieldRecoveryScanResult | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoveryRestoreSummary, setRecoveryRestoreSummary] =
+    useState<FieldRecoveryRestoreSummary | null>(null);
 
   const supabaseReady = isSupabaseConfigured();
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
@@ -221,6 +236,84 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const handleRunMigration = async (e: React.FormEvent) => {
     e.preventDefault();
     await runGoogleSheetsImport(false);
+  };
+
+  const handleScanFieldRecovery = async () => {
+    setRecoveryError(null);
+    setRecoveryRestoreSummary(null);
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setRecoveryError("Conecte o Supabase para consultar o histórico de operações.");
+      return;
+    }
+    if (!syncStatus.online) {
+      setRecoveryError("Conecte-se à internet para consultar o histórico no Supabase.");
+      return;
+    }
+
+    setScanningRecovery(true);
+    try {
+      const scan = await scanRecoverableFieldSealOps(supabase);
+      setRecoveryResult(scan);
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error ? err.message : "Erro ao consultar histórico de campo.",
+      );
+    } finally {
+      setScanningRecovery(false);
+    }
+  };
+
+  const handleToggleRecoveryDiff = (key: string) => {
+    setRecoveryResult((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        diffs: prev.diffs.map((d: RecoverableSealDiff) =>
+          d.key === key ? { ...d, selected: !d.selected } : d,
+        ),
+      };
+    });
+  };
+
+  const handleSelectAllRecoveryDiffs = (selected: boolean) => {
+    setRecoveryResult((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        diffs: prev.diffs.map((d) => ({ ...d, selected })),
+      };
+    });
+  };
+
+  const handleRestoreFieldRecovery = async () => {
+    if (!recoveryResult) return;
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setRecoveryError("Conecte o Supabase para restaurar os selos.");
+      return;
+    }
+    if (!syncStatus.online) {
+      setRecoveryError("Conecte-se à internet para restaurar no Supabase.");
+      return;
+    }
+
+    setRecoveryError(null);
+    setRestoringRecovery(true);
+    try {
+      const summary = await restoreFieldSealOps(supabase, recoveryResult.diffs);
+      setRecoveryRestoreSummary(summary);
+      await onMigrationComplete();
+      const rescanned = await scanRecoverableFieldSealOps(supabase);
+      setRecoveryResult(rescanned);
+    } catch (err) {
+      setRecoveryError(
+        err instanceof Error ? err.message : "Erro ao restaurar alterações no Supabase.",
+      );
+    } finally {
+      setRestoringRecovery(false);
+    }
   };
 
   return (
@@ -596,7 +689,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
 
           <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
-            <strong>Regra de autoridade:</strong> O Aplicativo, o Supabase e sua Planilha Oficial do Google Sheets prevalecem sobre qualquer planilha externa. Clique em <strong>Atualizar App pela Planilha Google (Oficial)</strong> para puxar áreas, poligonais e selos da planilha oficial para o Supabase sem baixar novamente todos os Serviços Selos.
+            <strong>Regra de autoridade:</strong> O Aplicativo e o Supabase têm autoridade sobre finalizações, datas e pendências feitas em campo. Clicar em <strong>Atualizar App pela Planilha Google (Oficial)</strong> apenas adiciona novos selos ou preenche conclusões que ainda estavam em aberto, sem apagar dados salvos em campo.
           </p>
 
           {!showSheetsConfig && migrationProgress && (
@@ -741,6 +834,189 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </div>
               )}
             </form>
+          )}
+        </section>
+      )}
+
+      {/* Recuperação de alterações de campo no histórico do Supabase (Administrador) */}
+      {isAdmin && (
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <History className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                  Recuperar alterações de campo (Histórico Supabase)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Verifica o registro de sincronizações enviadas pelo celular para recuperar finalizações, pendências ou selos que tenham sido revertidos antes da atualização.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={scanningRecovery || restoringRecovery || !supabaseReady || !syncStatus.online}
+              onClick={() => void handleScanFieldRecovery()}
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${scanningRecovery ? "animate-spin" : ""}`} />
+              <span>
+                {scanningRecovery ? "Consultando histórico..." : "Buscar alterações no histórico"}
+              </span>
+            </button>
+          </div>
+
+          {recoveryError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              {recoveryError}
+            </div>
+          )}
+
+          {recoveryRestoreSummary && (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-3 text-xs text-emerald-950 space-y-1">
+              <p className="font-bold">
+                Restauração concluída: {recoveryRestoreSummary.restoredCount} atualizado(s) e{" "}
+                {recoveryRestoreSummary.insertedCount} reinserido(s) no Supabase e no aplicativo.
+              </p>
+              {recoveryRestoreSummary.errors.length > 0 && (
+                <ul className="list-disc pl-4 text-red-800">
+                  {recoveryRestoreSummary.errors.map((err, idx) => (
+                    <li key={idx}>{err}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {recoveryResult && (
+            <div className="space-y-3">
+              <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Analisadas <strong>{recoveryResult.totalLogOpsScanned}</strong> operação(ões) de selo em{" "}
+                  <strong>{recoveryResult.distinctSealsInLog}</strong> selo(s) distinto(s) no histórico do Supabase.
+                </span>
+                {recoveryResult.diffs.length > 0 && (
+                  <span className="font-bold text-amber-800">
+                    {recoveryResult.diffs.length} selo(s) com dados recuperáveis
+                  </span>
+                )}
+              </div>
+
+              {recoveryResult.diffs.length === 0 ? (
+                <div className="rounded-xl bg-blue-50/70 border border-blue-200 px-3.5 py-3 text-xs text-blue-950 space-y-1">
+                  <p className="font-semibold">
+                    Nenhuma alteração de selo sobrescrita foi encontrada no histórico já enviado ao Supabase.
+                  </p>
+                  <p className="text-blue-900/90">
+                    Se as edições foram feitas no celular sem internet ou deram erro antes de sincronizar, abra a aba <strong>Fila &amp; Sync no próprio celular</strong> — a atualização do app não apaga os dados locais nem a fila pendente/em conflito daquele aparelho.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectAllRecoveryDiffs(true)}
+                        className="text-xs font-semibold text-blue-700 hover:underline"
+                      >
+                        Selecionar todos
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectAllRecoveryDiffs(false)}
+                        className="text-xs font-semibold text-slate-600 hover:underline"
+                      >
+                        Desmarcar todos
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        restoringRecovery ||
+                        !recoveryResult.diffs.some((d) => d.selected) ||
+                        !syncStatus.online
+                      }
+                      onClick={() => void handleRestoreFieldRecovery()}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <RotateCcw className={`w-3.5 h-3.5 ${restoringRecovery ? "animate-spin" : ""}`} />
+                      <span>
+                        {restoringRecovery
+                          ? "Restaurando..."
+                          : `Restaurar selecionados (${recoveryResult.diffs.filter((d) => d.selected).length})`}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
+                    {recoveryResult.diffs.map((diff) => (
+                      <label
+                        key={diff.key}
+                        className="flex items-start gap-3 p-3.5 bg-white hover:bg-slate-50/70 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={diff.selected}
+                          onChange={() => handleToggleRecoveryDiff(diff.key)}
+                          className="mt-1 h-4 w-4 rounded border-slate-300 text-[#176b4d] focus:ring-[#176b4d]"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-sm font-bold text-slate-900">
+                              Selo {diff.numeroSelo}{" "}
+                              <span className="font-normal text-slate-500">
+                                · {diff.localizacao} · {diff.poligonal}
+                              </span>
+                            </div>
+                            <span className="text-[11px] font-mono-tabular text-slate-500">
+                              Salvo em {new Date(diff.loggedAt).toLocaleString("pt-BR")}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {diff.reasons.map((reason, idx) => (
+                              <span
+                                key={idx}
+                                className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-900"
+                              >
+                                {reason}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div className="text-xs text-slate-600 grid grid-cols-1 sm:grid-cols-2 gap-1 pt-0.5">
+                            <div>
+                              <span className="font-semibold text-slate-700">Vai restaurar: </span>
+                              {diff.restored.status === "finalizado"
+                                ? `Finalizado (${diff.restored.data_fim || "—"})`
+                                : "Em andamento"}
+                              {diff.restored.pendencia.trim()
+                                ? ` · Pendência: "${diff.restored.pendencia}"`
+                                : ""}
+                            </div>
+                            <div className="text-slate-500">
+                              <span className="font-semibold">Estado atual: </span>
+                              {diff.current
+                                ? diff.current.status === "finalizado"
+                                  ? `Finalizado (${diff.current.data_fim || "—"})`
+                                  : "Em andamento"
+                                : "Ausente na base"}
+                              {diff.current?.pendencia?.trim()
+                                ? ` · "${diff.current.pendencia}"`
+                                : " · Sem pendência"}
+                            </div>
+                          </div>
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
         </section>
       )}

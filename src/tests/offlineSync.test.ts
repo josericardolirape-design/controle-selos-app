@@ -59,6 +59,8 @@ import {
   deleteEntireAreaDirect,
   deletePoligonalOrAreaDirect,
 } from "../services/bulkPrevistosSync";
+import { mergeOfficialSheetSeloWithServer } from "../services/sheetsImporter";
+import { buildRecoverableSealDiffs } from "../services/fieldRecovery";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -2243,7 +2245,209 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(await db.poligonais.get("poly-2")).toBeUndefined();
     expect(await db.selos.get("s-p2")).toBeUndefined();
   });
+
+  it("preserva finalização, data_inicio e pendência do App/Supabase quando Planilha Oficial Google está desatualizada", () => {
+    const sheetE6: SeloItem = {
+      id: "legacy-e6",
+      numero_selo: "E6",
+      localizacao: "Rua Vasco da gama",
+      poligonal: "2",
+      data_inicio: "2026-10-23",
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "",
+    };
+    const serverE6 = {
+      id: "uuid-e6",
+      legacy_id: "legacy-e6",
+      area_id: "area-vasco",
+      numero_selo: "E6",
+      localizacao: "Rua Vasco da gama",
+      poligonal: "2",
+      data_inicio: "2026-10-23",
+      data_fim: "2026-12-07",
+      status: "finalizado",
+      pendencia: "Concluído em campo",
+    };
+
+    const mergedE6 = mergeOfficialSheetSeloWithServer(sheetE6, serverE6, "area-vasco");
+    expect(mergedE6.unchanged).toBe(true);
+    expect(mergedE6.rowPayload.status).toBe("finalizado");
+    expect(mergedE6.rowPayload.data_fim).toBe("2026-12-07");
+    expect(mergedE6.rowPayload.pendencia).toBe("Concluído em campo");
+
+    // Se faltava apenas legacy_id no servidor, preenche legacy_id preservando a pendência de campo
+    const serverE2 = {
+      id: "uuid-e2",
+      legacy_id: null,
+      area_id: "area-vasco",
+      numero_selo: "E2",
+      localizacao: "Rua Vasco da gama",
+      poligonal: "2",
+      data_inicio: "2026-10-28",
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "Aditivo cerâmica cozinha , coberta da casa",
+    };
+    const mergedE2 = mergeOfficialSheetSeloWithServer(
+      { ...sheetE6, id: "legacy-e2", numero_selo: "E2", data_inicio: "2026-10-28" },
+      serverE2,
+      "area-vasco",
+    );
+    expect(mergedE2.unchanged).toBe(false);
+    expect(mergedE2.rowPayload.legacy_id).toBe("legacy-e2");
+    expect(mergedE2.rowPayload.pendencia).toBe("Aditivo cerâmica cozinha , coberta da casa");
+  });
+
+  it("detecta finalizações e pendências perdidas comparando sync_operacoes_log com o estado atual dos selos", () => {
+    const currentSelos: SeloItem[] = [
+      {
+        id: "uuid-e6",
+        numero_selo: "E6",
+        localizacao: "Rua Vasco da gama",
+        poligonal: "2",
+        data_inicio: "2026-10-23",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "uuid-e2",
+        numero_selo: "E2",
+        localizacao: "Rua Vasco da gama",
+        poligonal: "2",
+        data_inicio: "2026-10-28",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "uuid-e01",
+        numero_selo: "E01",
+        localizacao: "Rua Vasco da gama",
+        poligonal: "2",
+        data_inicio: "2026-10-05",
+        data_fim: "2026-11-10",
+        status: "finalizado",
+        pendencia: "",
+      },
+    ];
+
+    const scan = buildRecoverableSealDiffs(
+      [
+        {
+          client_op_id: "op-e6-fin",
+          op_type: "atualizar_selo",
+          entity_id: "uuid-e6",
+          created_at: "2026-12-07T15:31:00.000Z",
+          request_payload: {
+            id: "uuid-e6",
+            data_inicio: "2026-10-23",
+            data_fim: "2026-12-07",
+            pendencia: "",
+          },
+          response_payload: {
+            ok: true,
+            status: "applied",
+            entity_id: "uuid-e6",
+            selo: {
+              id: "uuid-e6",
+              numero_selo: "E6",
+              localizacao: "Rua Vasco da gama",
+              poligonal: "2",
+              data_inicio: "2026-10-23",
+              data_fim: "2026-12-07",
+              status: "finalizado",
+              pendencia: "",
+            },
+          },
+        },
+        {
+          client_op_id: "op-e2-pend",
+          op_type: "atualizar_selo",
+          entity_id: "uuid-e2",
+          created_at: "2026-12-07T15:23:00.000Z",
+          request_payload: {
+            id: "uuid-e2",
+            data_inicio: "2026-10-28",
+            data_fim: null,
+            pendencia: "Aditivo cerâmica cozinha , coberta da casa",
+          },
+          response_payload: {
+            ok: true,
+            status: "applied",
+            entity_id: "uuid-e2",
+            selo: {
+              id: "uuid-e2",
+              numero_selo: "E2",
+              localizacao: "Rua Vasco da gama",
+              poligonal: "2",
+              data_inicio: "2026-10-28",
+              data_fim: null,
+              status: "em_andamento",
+              pendencia: "Aditivo cerâmica cozinha , coberta da casa",
+            },
+          },
+        },
+        {
+          client_op_id: "op-e01-ok",
+          op_type: "atualizar_selo",
+          entity_id: "uuid-e01",
+          created_at: "2026-11-10T14:00:00.000Z",
+          request_payload: { id: "uuid-e01", data_inicio: "2026-10-05", data_fim: "2026-11-10", pendencia: "" },
+          response_payload: {
+            ok: true,
+            status: "applied",
+            entity_id: "uuid-e01",
+            selo: {
+              id: "uuid-e01",
+              numero_selo: "E01",
+              localizacao: "Rua Vasco da gama",
+              poligonal: "2",
+              data_inicio: "2026-10-05",
+              data_fim: "2026-11-10",
+              status: "finalizado",
+              pendencia: "",
+            },
+          },
+        },
+        // Selo excluído intencionalmente depois -> não deve aparecer como perdido
+        {
+          client_op_id: "op-del-new",
+          op_type: "excluir_selo",
+          entity_id: "uuid-deleted",
+          created_at: "2026-12-07T16:00:00.000Z",
+          request_payload: { id: "uuid-deleted" },
+          response_payload: { ok: true, status: "applied", entity_id: "uuid-deleted" },
+        },
+        {
+          client_op_id: "op-del-old",
+          op_type: "criar_selo",
+          entity_id: "uuid-deleted",
+          created_at: "2026-12-07T12:00:00.000Z",
+          request_payload: {
+            id: "uuid-deleted",
+            numero_selo: "X9",
+            localizacao: "Rua Vasco da gama",
+            poligonal: "2",
+            data_inicio: "2026-12-07",
+          },
+          response_payload: { ok: true, status: "applied", entity_id: "uuid-deleted" },
+        },
+      ],
+      currentSelos,
+    );
+
+    expect(scan.diffs).toHaveLength(2);
+    const e6Diff = scan.diffs.find((d) => d.numeroSelo === "E6")!;
+    expect(e6Diff.restored.status).toBe("finalizado");
+    expect(e6Diff.restored.data_fim).toBe("2026-12-07");
+
+    const e2Diff = scan.diffs.find((d) => d.numeroSelo === "E2")!;
+    expect(e2Diff.restored.pendencia).toBe("Aditivo cerâmica cozinha , coberta da casa");
+  });
 });
+
 
 
 

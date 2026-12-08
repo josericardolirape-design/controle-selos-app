@@ -26,6 +26,105 @@ export interface SheetsMigrationProgress {
   detail: string;
 }
 
+export interface ExistingServerSeloShape {
+  id: string;
+  legacy_id: string | null;
+  area_id: string | null;
+  numero_selo: string;
+  localizacao: string;
+  poligonal: string;
+  data_inicio: string;
+  data_fim: string | null;
+  status: string;
+  pendencia: string;
+  version?: number;
+  updated_at?: string;
+}
+
+export function mergeOfficialSheetSeloWithServer(
+  selo: SeloItem,
+  matchedExisting: ExistingServerSeloShape | undefined,
+  areaId: string | null,
+): {
+  rowPayload: {
+    legacy_id: string | null;
+    area_id: string | null;
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+    data_fim: string | null;
+    status: "em_andamento" | "finalizado";
+    pendencia: string;
+  };
+  unchanged: boolean;
+} {
+  const sheetStatus: "em_andamento" | "finalizado" =
+    selo.status === "finalizado" ? "finalizado" : "em_andamento";
+  const sheetDataFim = selo.data_fim || null;
+  const sheetPendencia = String(selo.pendencia || "");
+
+  if (!matchedExisting) {
+    return {
+      rowPayload: {
+        legacy_id: selo.id || null,
+        area_id: areaId,
+        numero_selo: String(selo.numero_selo).trim(),
+        localizacao: String(selo.localizacao).trim(),
+        poligonal: String(selo.poligonal).trim(),
+        data_inicio: selo.data_inicio,
+        data_fim: sheetDataFim,
+        status: sheetStatus,
+        pendencia: sheetPendencia,
+      },
+      unchanged: false,
+    };
+  }
+
+  // Regra de autoridade: Aplicativo + Supabase prevalecem sobre a planilha Google.
+  // Nunca reverte um selo finalizado em campo para "em_andamento", nunca apaga pendência de campo
+  // e nunca sobrescreve data_inicio já registrada no app.
+  const existingFinalized =
+    matchedExisting.status === "finalizado" || Boolean(matchedExisting.data_fim);
+  const resolvedStatus: "em_andamento" | "finalizado" = existingFinalized
+    ? "finalizado"
+    : sheetStatus === "finalizado" && sheetDataFim
+      ? "finalizado"
+      : "em_andamento";
+  const resolvedDataFim = existingFinalized
+    ? matchedExisting.data_fim || sheetDataFim
+    : resolvedStatus === "finalizado"
+      ? sheetDataFim
+      : null;
+  const existingPendencia = String(matchedExisting.pendencia || "");
+  const resolvedPendencia = existingPendencia.trim() ? existingPendencia : sheetPendencia;
+  const resolvedDataInicio = matchedExisting.data_inicio || selo.data_inicio;
+  const resolvedLegacyId = matchedExisting.legacy_id || selo.id || null;
+  const resolvedAreaId = matchedExisting.area_id || areaId;
+
+  const rowPayload = {
+    legacy_id: resolvedLegacyId,
+    area_id: resolvedAreaId,
+    numero_selo: String(matchedExisting.numero_selo || selo.numero_selo).trim(),
+    localizacao: String(matchedExisting.localizacao || selo.localizacao).trim(),
+    poligonal: String(matchedExisting.poligonal || selo.poligonal).trim(),
+    data_inicio: resolvedDataInicio,
+    data_fim: resolvedDataFim,
+    status: resolvedStatus,
+    pendencia: resolvedPendencia,
+  };
+
+  const unchanged =
+    matchedExisting.data_inicio === rowPayload.data_inicio &&
+    (matchedExisting.data_fim || null) === rowPayload.data_fim &&
+    matchedExisting.status === rowPayload.status &&
+    (matchedExisting.pendencia || "") === rowPayload.pendencia &&
+    (matchedExisting.legacy_id || null) === rowPayload.legacy_id &&
+    (matchedExisting.area_id || null) === rowPayload.area_id;
+
+  return { rowPayload, unchanged };
+}
+
 /**
  * Lê SOMENTE por GET o Google Apps Script (mantendo a planilha original intacta como backup)
  * e importa áreas, poligonais, selos, visitorias (quando disponíveis) e serviços selos para o Supabase PostgreSQL e Dexie.js.
@@ -185,28 +284,15 @@ export async function importFromGoogleSheetsBackup(params: {
     }
   }
 
-  // 3. Reconcilia Selos (Planilha Google oficial prevalece sobre dados divergentes e preserva legacy_id)
+  // 3. Reconcilia Selos (App + Supabase têm autoridade sobre finalizações, datas e pendências; planilha só insere novos ou complementa conclusões faltantes)
   const allSelos = Array.from(allSelosMap.values());
   params.onProgress?.({
-    stage: "Atualizando Selos pela Planilha Oficial",
-    detail: `${allSelos.length} selos encontrados (em andamento e finalizados)`,
+    stage: "Reconciliando Selos com a Planilha Oficial",
+    detail: `${allSelos.length} selos encontrados (preservando dados de campo do App/Supabase)`,
   });
 
-  // Carrega todos os selos ativos atuais do Supabase de uma só vez para evitar duplicidades e atualizar divergentes
-  const existingSupabaseSelos: Array<{
-    id: string;
-    legacy_id: string | null;
-    area_id: string | null;
-    numero_selo: string;
-    localizacao: string;
-    poligonal: string;
-    data_inicio: string;
-    data_fim: string | null;
-    status: string;
-    pendencia: string;
-    version: number;
-    updated_at: string;
-  }> = [];
+  // Carrega todos os selos ativos atuais do Supabase de uma só vez para evitar duplicidades e preservar dados de campo
+  const existingSupabaseSelos: ExistingServerSeloShape[] = [];
   {
     const pageSize = 1000;
     let from = 0;
@@ -221,14 +307,14 @@ export async function importFromGoogleSheetsBackup(params: {
         break;
       }
       if (!sPage || sPage.length === 0) break;
-      existingSupabaseSelos.push(...(sPage as typeof existingSupabaseSelos));
+      existingSupabaseSelos.push(...(sPage as ExistingServerSeloShape[]));
       if (sPage.length < pageSize) break;
       from += pageSize;
     }
   }
 
-  const existingByLegacyId = new Map<string, (typeof existingSupabaseSelos)[number]>();
-  const existingByComposite = new Map<string, Array<(typeof existingSupabaseSelos)[number]>>();
+  const existingByLegacyId = new Map<string, ExistingServerSeloShape>();
+  const existingByComposite = new Map<string, ExistingServerSeloShape[]>();
   for (const ex of existingSupabaseSelos) {
     if (ex.legacy_id) existingByLegacyId.set(String(ex.legacy_id), ex);
     const polyCore = extractPolyCore(ex.poligonal) || normalizeText(ex.poligonal);
@@ -269,33 +355,10 @@ export async function importFromGoogleSheetsBackup(params: {
       consumedExistingIds.add(matchedExisting.id);
     }
 
-    const cleanStatus = selo.status === "finalizado" ? "finalizado" : "em_andamento";
-    const cleanDataFim = selo.data_fim || null;
-    const cleanPendencia = selo.pendencia || "";
-    const rowPayload = {
-      legacy_id: selo.id || matchedExisting?.legacy_id || null,
-      area_id: areaId,
-      numero_selo: String(selo.numero_selo).trim(),
-      localizacao: String(selo.localizacao).trim(),
-      poligonal: String(selo.poligonal).trim(),
-      data_inicio: selo.data_inicio,
-      data_fim: cleanDataFim,
-      status: cleanStatus,
-      pendencia: cleanPendencia,
-    };
+    const { rowPayload, unchanged } = mergeOfficialSheetSeloWithServer(selo, matchedExisting, areaId);
 
-    // Se já existe e está 100% idêntico no servidor, evita UPDATE desnecessário e bump de versão
-    if (
-      matchedExisting &&
-      matchedExisting.data_inicio === rowPayload.data_inicio &&
-      (matchedExisting.data_fim || null) === rowPayload.data_fim &&
-      matchedExisting.status === rowPayload.status &&
-      (matchedExisting.pendencia || "") === rowPayload.pendencia &&
-      normalizeArea(matchedExisting.localizacao) === normalizeArea(rowPayload.localizacao) &&
-      normalizeText(matchedExisting.poligonal) === normalizeText(rowPayload.poligonal) &&
-      (matchedExisting.legacy_id || null) === rowPayload.legacy_id &&
-      (matchedExisting.area_id || null) === rowPayload.area_id
-    ) {
+    // Se já existe e está preservado/idêntico no servidor, evita UPDATE desnecessário e bump de versão
+    if (matchedExisting && unchanged) {
       selosImported += 1;
       importedSelos.push({
         id: String(matchedExisting.id),
@@ -340,6 +403,7 @@ export async function importFromGoogleSheetsBackup(params: {
         data_fim: data.data_fim ? String(data.data_fim) : null,
         status: data.status === "finalizado" ? "finalizado" : "em_andamento",
         pendencia: String(data.pendencia || ""),
+        laudo_pdf_url: data.laudo_pdf_url ? String(data.laudo_pdf_url) : null,
         version: Number(data.version ?? 1),
         updated_at: String(data.updated_at || ""),
       });
