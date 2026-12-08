@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  type ChecklistDexieDB,
   db,
   generateUuid,
   toAreaRecord,
@@ -296,33 +297,198 @@ export async function updateAreaOrPoligonalDirect(params: {
   }
 }
 
-export async function deletePoligonalOrAreaDirect(params: {
-  supabase: SupabaseClient;
-  areaId: string;
-  poligonalId: string;
-  deleteEntireAreaIfLast?: boolean;
-}): Promise<{ deletedArea: boolean }> {
-  const { supabase, areaId, poligonalId, deleteEntireAreaIfLast } = params;
+export async function deletePoligonalOrAreaDirect(
+  params: {
+    supabase: SupabaseClient | null;
+    areaId: string;
+    poligonalId: string;
+    localizacao?: string;
+    poligonal?: string;
+    deleteEntireAreaIfLast?: boolean;
+  },
+  targetDb: ChecklistDexieDB = db,
+): Promise<{ deletedArea: boolean; deletedSelosCount: number }> {
+  const { supabase, areaId, poligonalId, localizacao, poligonal, deleteEntireAreaIfLast } = params;
+  const locKey = localizacao ? normalizeArea(localizacao) : "";
+  const polyKey = poligonal ? normalizeText(poligonal) : "";
+  const nowIso = new Date().toISOString();
+  let deletedSelosCount = 0;
 
+  if (supabase) {
+    if (poligonalId && !poligonalId.startsWith("virtual-")) {
+      const { error } = await supabase.from("poligonais").delete().eq("id", poligonalId);
+      if (error) throw new Error(error.message);
+    } else if (areaId && poligonal) {
+      await supabase
+        .from("poligonais")
+        .delete()
+        .eq("area_id", areaId)
+        .ilike("poligonal", poligonal.trim());
+    }
+
+    if (localizacao && poligonal) {
+      const { data: matchingSelos } = await supabase
+        .from("selos")
+        .select("id")
+        .eq("localizacao_normalizada", locKey)
+        .eq("poligonal_normalizada", polyKey)
+        .is("deleted_at", null);
+      deletedSelosCount = matchingSelos?.length ?? 0;
+
+      if (deletedSelosCount > 0) {
+        const { error: seloErr } = await supabase
+          .from("selos")
+          .update({ deleted_at: nowIso })
+          .eq("localizacao_normalizada", locKey)
+          .eq("poligonal_normalizada", polyKey)
+          .is("deleted_at", null);
+        if (seloErr) throw new Error(seloErr.message);
+      }
+
+      await supabase
+        .from("visitorias")
+        .update({ deleted_at: nowIso })
+        .eq("localizacao_normalizada", locKey)
+        .eq("poligonal_normalizada", polyKey)
+        .is("deleted_at", null);
+    }
+  }
+
+  // Atualiza cache local Dexie imediatamente
   if (poligonalId && !poligonalId.startsWith("virtual-")) {
-    const { error } = await supabase.from("poligonais").delete().eq("id", poligonalId);
-    if (error) throw new Error(error.message);
-    await db.poligonais.delete(poligonalId);
+    await targetDb.poligonais.delete(poligonalId);
+  }
+  if (areaId && polyKey) {
+    const localPolys = await targetDb.poligonais.where("area_id").equals(areaId).toArray();
+    for (const lp of localPolys) {
+      if (lp.poligonal_normalizada === polyKey) {
+        await targetDb.poligonais.delete(lp.id);
+      }
+    }
+  }
+  if (locKey && polyKey) {
+    const localSelos = await targetDb.selos
+      .where("localizacao_normalizada")
+      .equals(locKey)
+      .filter((s) => s.poligonal_normalizada === polyKey)
+      .toArray();
+    if (!supabase) deletedSelosCount = localSelos.filter((s) => !s.deleted_at).length;
+    for (const s of localSelos) {
+      await targetDb.selos.delete(s.id);
+    }
+
+    const localVist = await targetDb.visitorias
+      .where("localizacao_normalizada")
+      .equals(locKey)
+      .filter((v) => v.poligonal_normalizada === polyKey)
+      .toArray();
+    for (const v of localVist) {
+      await targetDb.visitorias.delete(v.id);
+    }
   }
 
   let deletedArea = false;
   if (deleteEntireAreaIfLast) {
-    const { data: remaining } = await supabase
-      .from("poligonais")
-      .select("id")
-      .eq("area_id", areaId);
-    if (!remaining || remaining.length === 0) {
-      const { error: areaErr } = await supabase.from("areas").delete().eq("id", areaId);
-      if (areaErr) throw new Error(areaErr.message);
-      await db.areas.delete(areaId);
+    let hasRemaining = false;
+    if (supabase) {
+      const { data: remaining } = await supabase
+        .from("poligonais")
+        .select("id")
+        .eq("area_id", areaId);
+      hasRemaining = Boolean(remaining && remaining.length > 0);
+      if (!hasRemaining) {
+        const { error: areaErr } = await supabase.from("areas").delete().eq("id", areaId);
+        if (areaErr) throw new Error(areaErr.message);
+      }
+    } else {
+      const remainingLocal = await targetDb.poligonais.where("area_id").equals(areaId).count();
+      hasRemaining = remainingLocal > 0;
+    }
+
+    if (!hasRemaining) {
+      await targetDb.areas.delete(areaId);
       deletedArea = true;
     }
   }
 
-  return { deletedArea };
+  return { deletedArea, deletedSelosCount };
+}
+
+export async function deleteEntireAreaDirect(
+  params: {
+    supabase: SupabaseClient | null;
+    areaId: string;
+    localizacao: string;
+  },
+  targetDb: ChecklistDexieDB = db,
+): Promise<{ deletedPoligonaisCount: number; deletedSelosCount: number }> {
+  const { supabase, areaId, localizacao } = params;
+  const locKey = normalizeArea(localizacao);
+  const nowIso = new Date().toISOString();
+  let deletedPoligonaisCount = 0;
+  let deletedSelosCount = 0;
+
+  if (supabase) {
+    const { data: polys } = await supabase.from("poligonais").select("id").eq("area_id", areaId);
+    deletedPoligonaisCount = polys?.length ?? 0;
+
+    const { data: matchingSelos } = await supabase
+      .from("selos")
+      .select("id")
+      .eq("localizacao_normalizada", locKey)
+      .is("deleted_at", null);
+    deletedSelosCount = matchingSelos?.length ?? 0;
+
+    if (deletedSelosCount > 0) {
+      const { error: seloErr } = await supabase
+        .from("selos")
+        .update({ deleted_at: nowIso })
+        .eq("localizacao_normalizada", locKey)
+        .is("deleted_at", null);
+      if (seloErr) throw new Error(seloErr.message);
+    }
+
+    await supabase
+      .from("visitorias")
+      .update({ deleted_at: nowIso })
+      .eq("localizacao_normalizada", locKey)
+      .is("deleted_at", null);
+
+    await supabase.from("poligonais").delete().eq("area_id", areaId);
+
+    const { error: areaErr } = await supabase.from("areas").delete().eq("id", areaId);
+    if (areaErr) throw new Error(areaErr.message);
+  }
+
+  // Limpa cache local Dexie
+  const localPolys = await targetDb.poligonais.where("area_id").equals(areaId).toArray();
+  if (!supabase) deletedPoligonaisCount = localPolys.length;
+  for (const lp of localPolys) {
+    await targetDb.poligonais.delete(lp.id);
+  }
+  const byLocPolys = await targetDb.poligonais
+    .where("localizacao_normalizada")
+    .equals(locKey)
+    .toArray();
+  for (const lp of byLocPolys) {
+    await targetDb.poligonais.delete(lp.id);
+  }
+
+  const localSelos = await targetDb.selos.where("localizacao_normalizada").equals(locKey).toArray();
+  if (!supabase) deletedSelosCount = localSelos.filter((s) => !s.deleted_at).length;
+  for (const s of localSelos) {
+    await targetDb.selos.delete(s.id);
+  }
+
+  const localVist = await targetDb.visitorias
+    .where("localizacao_normalizada")
+    .equals(locKey)
+    .toArray();
+  for (const v of localVist) {
+    await targetDb.visitorias.delete(v.id);
+  }
+
+  await targetDb.areas.delete(areaId);
+
+  return { deletedPoligonaisCount, deletedSelosCount };
 }

@@ -180,6 +180,7 @@ function toCleanString(value: unknown, fallback = ""): string {
 
 function normalizeSeloItem(raw: Partial<SeloItem> | null | undefined): SeloItem {
   const item = raw && typeof raw === "object" ? raw : {};
+  const pdfUrl = toCleanString(item.laudo_pdf_url);
   return {
     id: toCleanString(item.id),
     numero_selo: toCleanString(item.numero_selo),
@@ -189,16 +190,19 @@ function normalizeSeloItem(raw: Partial<SeloItem> | null | undefined): SeloItem 
     data_fim: item.data_fim ? toCleanString(item.data_fim) : null,
     status: item.status === "finalizado" ? "finalizado" : "em_andamento",
     pendencia: toCleanString(item.pendencia),
+    ...(pdfUrl ? { laudo_pdf_url: pdfUrl } : {}),
     ...(item._pending ? { _pending: true } : {}),
   };
 }
 
 function normalizeAreaItem(raw: Partial<AreaItem> | null | undefined): AreaItem {
   const item = raw && typeof raw === "object" ? raw : {};
+  const linkLoc = toCleanString(item.link_localizacao);
   return {
     id: toCleanString(item.id),
     nome: toCleanString(item.nome),
     construtora: toCleanString(item.construtora, "Sem construtora") || "Sem construtora",
+    ...(linkLoc ? { link_localizacao: linkLoc } : {}),
   };
 }
 
@@ -409,16 +413,22 @@ export async function gasPost<T>(
 
 export async function testGasConnection(
   gasUrl?: string,
-): Promise<{ version: string; supportsCreateServicoSelo?: boolean }> {
+): Promise<{
+  version: string;
+  supportsCreateServicoSelo?: boolean;
+  supportsDrivePdfUpload?: boolean;
+}> {
   const res = await gasGet<{
     ok: true;
     mode: string;
     version?: string;
     supportsCreateServicoSelo?: boolean;
+    supportsDrivePdfUpload?: boolean;
   }>("/api/health", {}, gasUrl);
   return {
     version: res.version || "1.0",
     supportsCreateServicoSelo: Boolean(res.supportsCreateServicoSelo),
+    supportsDrivePdfUpload: Boolean(res.supportsDrivePdfUpload),
   };
 }
 
@@ -663,5 +673,80 @@ export async function editCadastroSheetRow(
   gasUrl?: string,
 ): Promise<void> {
   await gasPost<{ ok: true }>("/api/cadastros", "PATCH", payload, gasUrl);
+}
+
+export function sanitizeExternalUrl(raw: string | null | undefined): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function buildLocationActionHref(raw: string | null | undefined): string | null {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return null;
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return null;
+  const direct = sanitizeExternalUrl(trimmed);
+  if (direct) return direct;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(trimmed)}`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo PDF selecionado."));
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadSeloPdfToDrive(
+  params: {
+    file: File;
+    localizacao: string;
+    poligonal: string;
+    numeroSelo: string;
+  },
+  gasUrl?: string,
+): Promise<{ fileId: string; fileUrl: string; fileName: string }> {
+  if (params.file.size > 25 * 1024 * 1024) {
+    throw new GasApiError(
+      "O arquivo PDF excede 25 MB para envio direto pelo Apps Script. Compacte ou envie ao Drive e cole o link.",
+      "file_too_large",
+    );
+  }
+  const base64Data = await readFileAsBase64(params.file);
+  const res = await gasPost<{
+    ok: true;
+    fileId: string;
+    fileUrl: string;
+    fileName: string;
+  }>(
+    "/api/selos/upload-pdf",
+    "POST",
+    {
+      fileName: params.file.name,
+      base64Data,
+      localizacao: params.localizacao,
+      poligonal: params.poligonal,
+      numeroSelo: params.numeroSelo,
+    },
+    gasUrl,
+  );
+  return {
+    fileId: res.fileId,
+    fileUrl: res.fileUrl,
+    fileName: res.fileName,
+  };
 }
 

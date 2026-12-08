@@ -43,6 +43,10 @@ import {
   setStoredGasUrl,
 } from "./services/checklistClient";
 import {
+  deleteEntireAreaDirect,
+  deletePoligonalOrAreaDirect,
+} from "./services/bulkPrevistosSync";
+import {
   OfflineFirstSyncEngine,
   createLocalCadastroAndEnqueue,
   createLocalSeloAndEnqueue,
@@ -466,6 +470,7 @@ export default function App() {
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   }) => {
     await createLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
@@ -482,12 +487,51 @@ export default function App() {
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   }) => {
     await editLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
     if (navigator.onLine && supabaseReady) {
       void triggerSync();
     }
+  };
+
+  const handleDeletePoligonal = async (payload: {
+    areaId: string;
+    poligonalId: string;
+    localizacao: string;
+    poligonal: string;
+    deleteEntireAreaIfLast?: boolean;
+  }) => {
+    if (supabaseReady && !navigator.onLine) {
+      throw new Error("Conecte-se à internet para excluir a poligonal no servidor.");
+    }
+    const res = await deletePoligonalOrAreaDirect({
+      supabase: supabaseReady ? getSupabaseClient() : null,
+      areaId: payload.areaId,
+      poligonalId: payload.poligonalId,
+      localizacao: payload.localizacao,
+      poligonal: payload.poligonal,
+      deleteEntireAreaIfLast: payload.deleteEntireAreaIfLast,
+    });
+    await refreshFromDexie();
+    return res;
+  };
+
+  const handleDeleteArea = async (payload: {
+    areaId: string;
+    localizacao: string;
+  }) => {
+    if (supabaseReady && !navigator.onLine) {
+      throw new Error("Conecte-se à internet para excluir a localização no servidor.");
+    }
+    const res = await deleteEntireAreaDirect({
+      supabase: supabaseReady ? getSupabaseClient() : null,
+      areaId: payload.areaId,
+      localizacao: payload.localizacao,
+    });
+    await refreshFromDexie();
+    return res;
   };
 
   const handleRegistrarVistoria = async (payload: {
@@ -508,6 +552,7 @@ export default function App() {
     localizacao: string;
     poligonal: string;
     data_inicio: string;
+    laudo_pdf_url?: string | null;
   }) => {
     await createLocalSeloAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
@@ -518,7 +563,12 @@ export default function App() {
 
   const handleAtualizarSelo = async (
     selo: SeloItem,
-    payload: { data_inicio: string; data_fim: string | null; pendencia: string },
+    payload: {
+      data_inicio: string;
+      data_fim: string | null;
+      pendencia: string;
+      laudo_pdf_url?: string | null;
+    },
   ) => {
     await updateLocalSeloAndEnqueue(db, syncEngine, selo, payload);
     await refreshFromDexie();
@@ -860,12 +910,15 @@ export default function App() {
             poligonaisDetalhadas={cache.poligonaisDetalhadas}
             selosEmAndamento={selosEmAndamento}
             selosTodos={cache.selosTodos}
+            gasUrl={gasUrl}
             isConnected={isOnline && supabaseReady}
             canManageCadastrosAndDeletes={canManageAdmin}
             onRefreshPoligonais={async () => {}}
             onRefreshSelos={async () => {}}
             onCreateCadastro={handleCreateCadastro}
             onEditCadastro={handleEditCadastro}
+            onDeletePoligonal={handleDeletePoligonal}
+            onDeleteArea={handleDeleteArea}
             onRegistrarVistoria={handleRegistrarVistoria}
             onCriarSelo={handleCriarSelo}
             onAtualizarSelo={handleAtualizarSelo}

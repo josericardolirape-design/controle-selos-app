@@ -51,6 +51,14 @@ import {
   parseAcompanhamentoRowsFromMatrix,
   reconcileAcompanhamentoSelos,
 } from "../utils/acompanhamentoSelosBatch";
+import {
+  buildLocationActionHref,
+  sanitizeExternalUrl,
+} from "../services/checklistClient";
+import {
+  deleteEntireAreaDirect,
+  deletePoligonalOrAreaDirect,
+} from "../services/bulkPrevistosSync";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -87,16 +95,23 @@ class InMemoryServerMock implements SyncTransport {
       const loc = String(params.payload.localizacao || "").trim();
       const poly = String(params.payload.poligonal || "").trim();
       const comp = String(params.payload.construtora || "Sem construtora").trim();
+      const linkLoc =
+        typeof params.payload.link_localizacao === "string" && params.payload.link_localizacao.trim()
+          ? params.payload.link_localizacao.trim()
+          : null;
       let area = this.areas.find((a) => a.nome.toLowerCase() === loc.toLowerCase());
       if (!area) {
         area = {
           id: `srv-area-${this.areas.length + 1}`,
           nome: loc,
           construtora: comp,
+          link_localizacao: linkLoc,
           version: 1,
           updated_at: new Date().toISOString(),
         };
         this.areas.push(area);
+      } else if (params.payload.link_localizacao !== undefined) {
+        area.link_localizacao = linkLoc;
       }
       const qtdPrev =
         params.payload.qtd_selos_previstos !== undefined &&
@@ -161,6 +176,10 @@ class InMemoryServerMock implements SyncTransport {
         data_fim: null,
         status: "em_andamento",
         pendencia: "",
+        laudo_pdf_url:
+          typeof params.payload.laudo_pdf_url === "string" && params.payload.laudo_pdf_url.trim()
+            ? params.payload.laudo_pdf_url.trim()
+            : null,
         version: 1,
         updated_at: new Date().toISOString(),
       };
@@ -206,6 +225,12 @@ class InMemoryServerMock implements SyncTransport {
         data_fim: params.payload.data_fim ? String(params.payload.data_fim) : null,
         status: params.payload.data_fim ? "finalizado" : "em_andamento",
         pendencia: String(params.payload.pendencia ?? cur.pendencia),
+        laudo_pdf_url:
+          params.payload.laudo_pdf_url !== undefined
+            ? params.payload.laudo_pdf_url
+              ? String(params.payload.laudo_pdf_url)
+              : null
+            : (cur.laudo_pdf_url ?? null),
         version: curVer + 1,
         updated_at: new Date().toISOString(),
       };
@@ -2039,6 +2064,184 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(await getMetaValue<string>(db, "servicos_last_pulled_at")).toBe(
       "2026-12-02T09:30:00.000Z",
     );
+  });
+
+  it("valida URLs externas seguras e monta link de Google Maps para endereços de localização", () => {
+    expect(sanitizeExternalUrl("https://drive.google.com/file/d/abc123/view")).toBe(
+      "https://drive.google.com/file/d/abc123/view",
+    );
+    expect(sanitizeExternalUrl("http://maps.google.com/?q=-8.05,-34.9")).toBe(
+      "http://maps.google.com/?q=-8.05,-34.9",
+    );
+    expect(sanitizeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(sanitizeExternalUrl("data:text/html,<h1>x</h1>")).toBeNull();
+    expect(sanitizeExternalUrl("   ")).toBeNull();
+
+    expect(buildLocationActionHref("https://maps.app.goo.gl/xyz")).toBe(
+      "https://maps.app.goo.gl/xyz",
+    );
+    expect(buildLocationActionHref("Rua Monte Rrey, 53 - Vasco da Gama")).toBe(
+      "https://www.google.com/maps/search/?api=1&query=Rua%20Monte%20Rrey%2C%2053%20-%20Vasco%20da%20Gama",
+    );
+    expect(buildLocationActionHref("javascript:alert(1)")).toBeNull();
+  });
+
+  it("persiste e sincroniza link_localizacao na área e laudo_pdf_url no selo sem perder valores se pull omitir colunas", async () => {
+    const { db, server, engine } = makeTestHarness();
+
+    await createLocalCadastroAndEnqueue(db, engine, {
+      localizacao: "Rua Monte Rrey",
+      poligonal: "Poligonal 3",
+      construtora: "RM Construções",
+      link_localizacao: "https://maps.app.goo.gl/recife-vasco",
+      qtd_selos_previstos: 20,
+    });
+
+    await createLocalSeloAndEnqueue(db, engine, {
+      localizacao: "Rua Monte Rrey",
+      poligonal: "Poligonal 3",
+      numero_selo: "B6",
+      data_inicio: "2026-12-07",
+      laudo_pdf_url: "https://drive.google.com/file/d/laudo-b6/view",
+    });
+
+    await engine.syncNow();
+
+    expect(server.areas[0]?.link_localizacao).toBe("https://maps.app.goo.gl/recife-vasco");
+    expect(server.selos[0]?.laudo_pdf_url).toBe("https://drive.google.com/file/d/laudo-b6/view");
+
+    // Simula pull onde o schema remoto antigo ainda omitiu link_localizacao / laudo_pdf_url (undefined)
+    server.areas[0] = {
+      id: server.areas[0].id,
+      nome: server.areas[0].nome,
+      construtora: server.areas[0].construtora,
+      version: 2,
+      updated_at: "2026-12-08T10:00:00.000Z",
+    };
+    server.selos[0] = {
+      ...server.selos[0],
+      laudo_pdf_url: undefined,
+      version: 2,
+      updated_at: "2026-12-08T10:00:00.000Z",
+    };
+
+    await engine.syncNow();
+
+    const localArea = await db.areas.get(server.areas[0].id);
+    const localSelo = await db.selos.get(server.selos[0].id);
+    expect(localArea?.link_localizacao).toBe("https://maps.app.goo.gl/recife-vasco");
+    expect(localSelo?.laudo_pdf_url).toBe("https://drive.google.com/file/d/laudo-b6/view");
+
+    // Atualiza link_localizacao localmente via editLocalCadastroAndEnqueue
+    await editLocalCadastroAndEnqueue(db, engine, {
+      area_id: localArea!.id,
+      localizacao_original: localArea!.nome,
+      poligonal_original: "Poligonal 3",
+      localizacao: "Rua Monte Rrey",
+      poligonal: "Poligonal 3",
+      construtora: "RM Construções",
+      link_localizacao: "Rua Monte Rrey 53, Vasco da Gama - Recife",
+      qtd_selos_previstos: 25,
+    });
+    const editedArea = await db.areas.get(localArea!.id);
+    expect(editedArea?.link_localizacao).toBe("Rua Monte Rrey 53, Vasco da Gama - Recife");
+  });
+
+  it("exclui apenas uma poligonal (e sua área apenas se for a última) ou toda a localização no Dexie", async () => {
+    const { db } = makeTestHarness();
+
+    await db.areas.put(
+      toAreaRecord({
+        id: "area-del-1",
+        nome: "Alto do Eucalipto",
+        construtora: "Elite",
+        link_localizacao: "https://maps.google.com/?q=Alto+do+Eucalipto",
+        version: 1,
+      }),
+    );
+    await db.poligonais.bulkPut([
+      {
+        id: "poly-1",
+        area_id: "area-del-1",
+        localizacao: "Alto do Eucalipto",
+        localizacao_normalizada: "alto do eucalipto",
+        poligonal: "Poligonal 1",
+        poligonal_normalizada: "poligonal 1",
+        qtd_selos_previstos: 10,
+        version: 1,
+        updated_at: "2026-12-07T10:00:00.000Z",
+      },
+      {
+        id: "poly-2",
+        area_id: "area-del-1",
+        localizacao: "Alto do Eucalipto",
+        localizacao_normalizada: "alto do eucalipto",
+        poligonal: "Poligonal 2",
+        poligonal_normalizada: "poligonal 2",
+        qtd_selos_previstos: 15,
+        version: 1,
+        updated_at: "2026-12-07T10:00:00.000Z",
+      },
+    ]);
+    await db.selos.bulkPut([
+      toSeloRecord({
+        id: "s-p1",
+        area_id: "area-del-1",
+        numero_selo: "A1",
+        localizacao: "Alto do Eucalipto",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-12-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      }),
+      toSeloRecord({
+        id: "s-p2",
+        area_id: "area-del-1",
+        numero_selo: "B2",
+        localizacao: "Alto do Eucalipto",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-12-02",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      }),
+    ]);
+
+    // Exclui apenas Poligonal 1 -> área e Poligonal 2 permanecem intactas
+    const res1 = await deletePoligonalOrAreaDirect(
+      {
+        supabase: null,
+        areaId: "area-del-1",
+        poligonalId: "poly-1",
+        localizacao: "Alto do Eucalipto",
+        poligonal: "Poligonal 1",
+        deleteEntireAreaIfLast: true,
+      },
+      db,
+    );
+    expect(res1.deletedArea).toBe(false);
+    expect(res1.deletedSelosCount).toBe(1);
+    expect(await db.poligonais.get("poly-1")).toBeUndefined();
+    expect(await db.selos.get("s-p1")).toBeUndefined();
+    expect(await db.poligonais.get("poly-2")).toBeDefined();
+    expect(await db.selos.get("s-p2")).toBeDefined();
+    expect(await db.areas.get("area-del-1")).toBeDefined();
+
+    // Agora exclui toda a localização -> remove área, poligonais restantes e selos restantes
+    const resAll = await deleteEntireAreaDirect(
+      {
+        supabase: null,
+        areaId: "area-del-1",
+        localizacao: "Alto do Eucalipto",
+      },
+      db,
+    );
+    expect(resAll.deletedPoligonaisCount).toBeGreaterThanOrEqual(1);
+    expect(resAll.deletedSelosCount).toBeGreaterThanOrEqual(1);
+    expect(await db.areas.get("area-del-1")).toBeUndefined();
+    expect(await db.poligonais.get("poly-2")).toBeUndefined();
+    expect(await db.selos.get("s-p2")).toBeUndefined();
   });
 });
 

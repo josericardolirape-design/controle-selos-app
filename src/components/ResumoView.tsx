@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   BarChart3,
+  Building2,
   CalendarClock,
   CheckCircle2,
   ChevronDown,
@@ -454,7 +455,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         } else if (summary.needsScriptUpdate && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
             type: "warning",
-            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.8 (aba Fila & Sync) e clique aqui novamente.`,
+            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.9 (aba Fila & Sync) e clique aqui novamente.`,
           });
         } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
@@ -795,6 +796,65 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
         </div>
 
+        {/* Pré-filtro por construtora (1 toque, sempre visível) */}
+        {construtoras.length > 0 && (
+          <div className="space-y-1.5 pt-1 border-t border-slate-100">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-[#176b4d]" />
+                <span>Pré-filtro por construtora</span>
+              </span>
+              {construtora && (
+                <button
+                  type="button"
+                  onClick={() => setConstrutora("")}
+                  className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                >
+                  Limpar
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConstrutora("")}
+                className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+                  construtora === ""
+                    ? "bg-[#176b4d] text-white border-[#176b4d]"
+                    : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                }`}
+              >
+                Todas ({areas.length})
+              </button>
+              {construtoras.map((comp) => {
+                const active = normalizeText(construtora) === normalizeText(comp);
+                const compTheme = getConstrutoraTheme(comp);
+                const count = areas.filter(
+                  (a) => normalizeText(a.construtora) === normalizeText(comp),
+                ).length;
+                return (
+                  <button
+                    key={comp}
+                    type="button"
+                    onClick={() => setConstrutora(active ? "" : comp)}
+                    className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                      active
+                        ? `${compTheme.badgeClass} ring-2 ring-[#176b4d]/30`
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                    }`}
+                  >
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${compTheme.dotClass}`} />
+                    <span>{comp}</span>
+                    {count > 0 && (
+                      <span className="text-[10px] font-mono-tabular opacity-75">({count})</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {showFilterBody && (
           <>
             <div
@@ -1081,6 +1141,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                         } gap-3 sm:items-center sm:gap-6 shrink-0`}
                       >
                         <div>
+                          <div className="text-[11px] text-slate-500">Em andamento</div>
+                          <div className="text-base font-bold font-mono-tabular text-slate-900">
+                            {loc.emAndamento}
+                          </div>
+                        </div>
+                        <div>
                           <div className="text-[11px] text-slate-500">Finalizados</div>
                           <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
                             {loc.finalizados}
@@ -1099,12 +1165,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                             </div>
                           </div>
                         )}
-                        <div>
-                          <div className="text-[11px] text-slate-500">Em andamento</div>
-                          <div className="text-base font-bold font-mono-tabular text-slate-900">
-                            {loc.emAndamento}
-                          </div>
-                        </div>
                         <div>
                           <div className="text-[11px] text-slate-500">Média (dias)</div>
                           <div className="text-base font-bold font-mono-tabular text-slate-800">
@@ -1501,6 +1561,41 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 Compara o tempo em andamento de cada selo com a média histórica de execução da sua localização.
               </p>
             </div>
+
+            {construtoras.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setConstrutora("")}
+                  className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
+                    construtora === ""
+                      ? "bg-[#176b4d] text-white border-[#176b4d]"
+                      : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                  }`}
+                >
+                  Todas
+                </button>
+                {construtoras.map((comp) => {
+                  const active = normalizeText(construtora) === normalizeText(comp);
+                  const compTheme = getConstrutoraTheme(comp);
+                  return (
+                    <button
+                      key={comp}
+                      type="button"
+                      onClick={() => setConstrutora(active ? "" : comp)}
+                      className={`min-h-[32px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                        active
+                          ? `${compTheme.badgeClass} ring-2 ring-[#176b4d]/30`
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      }`}
+                    >
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${compTheme.dotClass}`} />
+                      <span>{comp}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
               <button
@@ -1903,7 +1998,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           ) : orcamentoResumo.totalAuditados === 0 ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
               {orcamentoResumo.semValorFinalCount > 0
-                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.8 implantado na planilha) para carregar os valores.`
+                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.9 implantado na planilha) para carregar os valores.`
                 : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar pendentes (Col. W)' para carregar da Google Planilha."}
             </div>
           ) : (
@@ -2128,12 +2223,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
             <div className="grid grid-cols-6 gap-2 text-center">
               <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Finalizados</div>
-                <div className="text-base font-bold font-mono-tabular">{data.resumo.finalizados}</div>
-              </div>
-              <div className="border border-slate-300 rounded-lg p-2">
                 <div className="text-[10px] text-slate-500">Em andam.</div>
                 <div className="text-base font-bold font-mono-tabular">{totalEmAndamento}</div>
+              </div>
+              <div className="border border-slate-300 rounded-lg p-2">
+                <div className="text-[10px] text-slate-500">Finalizados</div>
+                <div className="text-base font-bold font-mono-tabular">{data.resumo.finalizados}</div>
               </div>
               <div className="border border-slate-300 rounded-lg p-2">
                 <div className="text-[10px] text-slate-500">Total selos</div>
@@ -2171,8 +2266,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     <tr className="border-b border-slate-300 bg-slate-100">
                       <th className="py-1.5 px-2">Localização</th>
                       <th className="py-1.5 px-2">Construtora</th>
-                      <th className="py-1.5 px-2 text-right">Finaliz.</th>
                       <th className="py-1.5 px-2 text-right">Em andam.</th>
+                      <th className="py-1.5 px-2 text-right">Finaliz.</th>
                       <th className="py-1.5 px-2 text-right">Média (d)</th>
                     </tr>
                   </thead>
@@ -2181,8 +2276,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                       <tr key={loc.localizacao}>
                         <td className="py-1 px-2 font-semibold">{loc.localizacao}</td>
                         <td className="py-1 px-2">{loc.construtora}</td>
-                        <td className="py-1 px-2 text-right font-mono-tabular">{loc.finalizados}</td>
                         <td className="py-1 px-2 text-right font-mono-tabular">{loc.emAndamento}</td>
+                        <td className="py-1 px-2 text-right font-mono-tabular">{loc.finalizados}</td>
                         <td className="py-1 px-2 text-right font-mono-tabular">
                           {loc.mediaDias !== null ? formatDecimal(loc.mediaDias, 1) : "—"}
                         </td>

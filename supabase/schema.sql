@@ -201,12 +201,16 @@ CREATE TABLE IF NOT EXISTS public.areas (
   legacy_id text UNIQUE,
   nome text NOT NULL,
   construtora text NOT NULL DEFAULT 'Sem construtora',
+  link_localizacao text NOT NULL DEFAULT '',
   nome_normalizado text GENERATED ALWAYS AS (public.normalize_area(nome)) STORED,
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
+
+ALTER TABLE public.areas
+  ADD COLUMN IF NOT EXISTS link_localizacao text NOT NULL DEFAULT '';
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_areas_nome_normalizado
   ON public.areas (nome_normalizado);
@@ -255,12 +259,16 @@ CREATE TABLE IF NOT EXISTS public.selos (
   data_fim date,
   status text NOT NULL DEFAULT 'em_andamento' CHECK (status IN ('em_andamento', 'finalizado')),
   pendencia text NOT NULL DEFAULT '',
+  laudo_pdf_url text,
   deleted_at timestamptz,
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
+
+ALTER TABLE public.selos
+  ADD COLUMN IF NOT EXISTS laudo_pdf_url text;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_selos_abertos
   ON public.selos (localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado)
@@ -601,6 +609,8 @@ DECLARE
   v_col_p text;
   v_col_q text;
   v_qtd_previstos integer;
+  v_link_loc text;
+  v_laudo_pdf_url text;
   v_response jsonb;
 BEGIN
   IF v_user_id IS NULL OR NOT public.is_active_operator() THEN
@@ -626,6 +636,7 @@ BEGIN
     v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
     v_comp := coalesce(nullif(trim(coalesce(p_payload ->> 'construtora', '')), ''), 'Sem construtora');
     v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
+    v_link_loc := trim(coalesce(p_payload ->> 'link_localizacao', ''));
 
     IF v_loc = '' OR v_poly_txt = '' THEN
       RAISE EXCEPTION 'Localização e poligonal são obrigatórias.';
@@ -650,12 +661,16 @@ BEGIN
           'server_version', v_area.version
         );
       END IF;
-      IF v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora' AND public.is_admin() THEN
-        UPDATE public.areas SET construtora = v_comp WHERE id = v_area.id RETURNING * INTO v_area;
+      IF ((v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora') OR v_link_loc <> '') AND public.is_admin() THEN
+        UPDATE public.areas
+        SET construtora = CASE WHEN v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora' THEN v_comp ELSE construtora END,
+            link_localizacao = CASE WHEN v_link_loc <> '' THEN v_link_loc ELSE link_localizacao END
+        WHERE id = v_area.id
+        RETURNING * INTO v_area;
       END IF;
     ELSE
-      INSERT INTO public.areas (nome, construtora)
-      VALUES (v_loc, v_comp)
+      INSERT INTO public.areas (nome, construtora, link_localizacao)
+      VALUES (v_loc, v_comp, v_link_loc)
       RETURNING * INTO v_area;
     END IF;
 
@@ -701,6 +716,7 @@ BEGIN
     v_poly_txt := trim(coalesce(p_payload ->> 'poligonal', ''));
     v_comp := trim(coalesce(p_payload ->> 'construtora', 'Sem construtora'));
     v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
+    v_link_loc := trim(coalesce(p_payload ->> 'link_localizacao', ''));
 
     IF v_qtd_previstos IS NOT NULL AND v_qtd_previstos < 0 THEN
       RAISE EXCEPTION 'Quantidade prevista de selos deve ser maior ou igual a zero.';
@@ -723,7 +739,11 @@ BEGIN
 
     UPDATE public.areas
     SET nome = v_loc,
-        construtora = v_comp
+        construtora = v_comp,
+        link_localizacao = CASE
+          WHEN p_payload ? 'link_localizacao' THEN v_link_loc
+          ELSE link_localizacao
+        END
     WHERE id = v_area.id
     RETURNING * INTO v_area;
 
@@ -895,12 +915,17 @@ BEGIN
     v_data_inicio := coalesce(nullif(p_payload ->> 'data_inicio', '')::date, v_selo.data_inicio);
     v_data_fim := nullif(p_payload ->> 'data_fim', '')::date;
     v_pendencia := coalesce(p_payload ->> 'pendencia', v_selo.pendencia);
+    v_laudo_pdf_url := nullif(trim(coalesce(p_payload ->> 'laudo_pdf_url', '')), '');
 
     UPDATE public.selos
     SET data_inicio = v_data_inicio,
         data_fim = v_data_fim,
         status = CASE WHEN v_data_fim IS NOT NULL THEN 'finalizado' ELSE 'em_andamento' END,
-        pendencia = v_pendencia
+        pendencia = v_pendencia,
+        laudo_pdf_url = CASE
+          WHEN p_payload ? 'laudo_pdf_url' THEN v_laudo_pdf_url
+          ELSE laudo_pdf_url
+        END
     WHERE id = v_selo.id
     RETURNING * INTO v_selo;
 

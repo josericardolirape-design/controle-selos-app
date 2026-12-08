@@ -191,7 +191,48 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
         err.code = error.code;
         throw err;
       }
-      return data as SyncRpcResponse;
+      const rpcRes = data as SyncRpcResponse;
+      if (rpcRes.ok && rpcRes.status === "applied" && !rpcRes.deduplicated) {
+        if (
+          (params.op_type === "criar_cadastro" || params.op_type === "editar_cadastro") &&
+          params.payload.link_localizacao !== undefined &&
+          rpcRes.area &&
+          !("link_localizacao" in rpcRes.area) &&
+          rpcRes.area.id
+        ) {
+          try {
+            const nextLink = String(params.payload.link_localizacao || "").trim();
+            await client
+              .from("areas")
+              .update({ link_localizacao: nextLink })
+              .eq("id", String(rpcRes.area.id));
+            rpcRes.area.link_localizacao = nextLink;
+          } catch {
+            // coluna link_localizacao ainda pode não existir no schema remoto
+          }
+        }
+        if (
+          (params.op_type === "criar_selo" || params.op_type === "atualizar_selo") &&
+          params.payload.laudo_pdf_url !== undefined &&
+          rpcRes.selo &&
+          !("laudo_pdf_url" in rpcRes.selo) &&
+          rpcRes.selo.id
+        ) {
+          try {
+            const nextPdf = params.payload.laudo_pdf_url
+              ? String(params.payload.laudo_pdf_url).trim()
+              : null;
+            await client
+              .from("selos")
+              .update({ laudo_pdf_url: nextPdf })
+              .eq("id", String(rpcRes.selo.id));
+            rpcRes.selo.laudo_pdf_url = nextPdf;
+          } catch {
+            // coluna laudo_pdf_url ainda pode não existir no schema remoto
+          }
+        }
+      }
+      return rpcRes;
     },
 
     async pullAll(options?: RemotePullOptions) {
@@ -243,7 +284,19 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
 
       const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw, gasUrlValue] =
         await Promise.all([
-          fetchTable("areas", "id, legacy_id, nome, construtora, version, updated_at"),
+          (async () => {
+            try {
+              return await fetchTable(
+                "areas",
+                "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+              );
+            } catch {
+              return await fetchTable(
+                "areas",
+                "id, legacy_id, nome, construtora, version, updated_at",
+              );
+            }
+          })(),
           (async () => {
             try {
               return await fetchTable(
@@ -257,10 +310,19 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
               );
             }
           })(),
-          fetchTable(
-            "selos",
-            "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
-          ),
+          (async () => {
+            try {
+              return await fetchTable(
+                "selos",
+                "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, laudo_pdf_url, deleted_at, version, updated_at",
+              );
+            } catch {
+              return await fetchTable(
+                "selos",
+                "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
+              );
+            }
+          })(),
           fetchTable(
             "visitorias",
             "id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at, version, updated_at",
@@ -305,6 +367,9 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           legacy_id: r.legacy_id ? String(r.legacy_id) : null,
           nome: String(r.nome),
           construtora: String(r.construtora || "Sem construtora"),
+          ...(typeof r.link_localizacao === "string"
+            ? { link_localizacao: r.link_localizacao }
+            : {}),
           version: Number(r.version ?? 1),
           updated_at: String(r.updated_at || ""),
         })),
@@ -334,6 +399,9 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           data_fim: r.data_fim ? String(r.data_fim) : null,
           status: r.status === "finalizado" ? "finalizado" : "em_andamento",
           pendencia: String(r.pendencia || ""),
+          ...("laudo_pdf_url" in r
+            ? { laudo_pdf_url: r.laudo_pdf_url ? String(r.laudo_pdf_url).trim() : null }
+            : {}),
           deleted_at: r.deleted_at ? String(r.deleted_at) : null,
           version: Number(r.version ?? 1),
           updated_at: String(r.updated_at || ""),
@@ -529,6 +597,7 @@ export class OfflineFirstSyncEngine {
             data_fim: snap.data_fim ? String(snap.data_fim) : null,
             status: snap.status === "finalizado" ? "finalizado" : "em_andamento",
             pendencia: String(snap.pendencia || ""),
+            laudo_pdf_url: snap.laudo_pdf_url ? String(snap.laudo_pdf_url).trim() : null,
             version: Number(snap.version ?? op.server_version ?? 1),
             updated_at: String(snap.updated_at || new Date().toISOString()),
             _pending: false,
@@ -552,6 +621,7 @@ export class OfflineFirstSyncEngine {
           id: String(snap.id),
           nome: String(snap.nome),
           construtora: String(snap.construtora || "Sem construtora"),
+          link_localizacao: typeof snap.link_localizacao === "string" ? snap.link_localizacao : "",
           version: Number(snap.version ?? 1),
           updated_at: String(snap.updated_at || new Date().toISOString()),
         }),
@@ -586,6 +656,17 @@ export class OfflineFirstSyncEngine {
   private async reconcileServerEntity(op: SyncOutboxItem, res: SyncRpcResponse): Promise<void> {
     if (res.selo) {
       const s = res.selo;
+      const existingLocalSelo = await this.targetDb.selos.get(String(s.id));
+      const nextPdfUrl =
+        "laudo_pdf_url" in s
+          ? s.laudo_pdf_url
+            ? String(s.laudo_pdf_url).trim()
+            : null
+          : op.payload.laudo_pdf_url !== undefined
+            ? op.payload.laudo_pdf_url
+              ? String(op.payload.laudo_pdf_url).trim()
+              : null
+            : existingLocalSelo?.laudo_pdf_url ?? null;
       await this.targetDb.selos.put(
         toSeloRecord({
           id: String(s.id),
@@ -597,6 +678,7 @@ export class OfflineFirstSyncEngine {
           data_fim: s.data_fim ? String(s.data_fim) : null,
           status: s.status === "finalizado" ? "finalizado" : "em_andamento",
           pendencia: String(s.pendencia || ""),
+          laudo_pdf_url: nextPdfUrl,
           deleted_at: s.deleted_at ? String(s.deleted_at) : null,
           version: Number(s.version ?? res.version ?? 1),
           updated_at: String(s.updated_at || new Date().toISOString()),
@@ -607,11 +689,21 @@ export class OfflineFirstSyncEngine {
     }
     if (res.area) {
       const a = res.area;
+      const existingLocalArea = await this.targetDb.areas.get(String(a.id));
+      const nextLink =
+        "link_localizacao" in a
+          ? typeof a.link_localizacao === "string"
+            ? a.link_localizacao
+            : ""
+          : op.payload.link_localizacao !== undefined
+            ? String(op.payload.link_localizacao || "").trim()
+            : existingLocalArea?.link_localizacao ?? "";
       await this.targetDb.areas.put(
         toAreaRecord({
           id: String(a.id),
           nome: String(a.nome),
           construtora: String(a.construtora || "Sem construtora"),
+          link_localizacao: nextLink,
           version: Number(a.version ?? res.version ?? 1),
           updated_at: String(a.updated_at || new Date().toISOString()),
         }),
@@ -681,11 +773,22 @@ export class OfflineFirstSyncEngine {
         this.targetDb.meta,
       ],
       async () => {
-        // Areas
-        const areaRows: AreaRecord[] = payload.areas.map(toAreaRecord);
-        const existingPendingAreas = await this.targetDb.areas
-          .filter((a) => protectedEntityIds.has(a.id))
-          .toArray();
+        // Areas (preserva link_localizacao local caso coluna ainda não exista no servidor)
+        const existingLocalAreas = await this.targetDb.areas.toArray();
+        const existingLinkByAreaId = new Map<string, string>();
+        for (const a of existingLocalAreas) {
+          if (a.link_localizacao) existingLinkByAreaId.set(a.id, a.link_localizacao);
+        }
+        const areaRows: AreaRecord[] = payload.areas.map((a) =>
+          toAreaRecord({
+            ...a,
+            link_localizacao:
+              a.link_localizacao !== undefined
+                ? a.link_localizacao
+                : existingLinkByAreaId.get(a.id) ?? "",
+          }),
+        );
+        const existingPendingAreas = existingLocalAreas.filter((a) => protectedEntityIds.has(a.id));
         await this.targetDb.areas.clear();
         if (areaRows.length > 0) await this.targetDb.areas.bulkPut(areaRows);
         if (existingPendingAreas.length > 0) {
@@ -697,13 +800,28 @@ export class OfflineFirstSyncEngine {
         await this.targetDb.poligonais.clear();
         if (polyRows.length > 0) await this.targetDb.poligonais.bulkPut(polyRows);
 
-        // Selos (preserva alterações ainda pendentes/conflitantes localmente)
-        const pendingSelos = await this.targetDb.selos
-          .filter((s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict))
-          .toArray();
+        // Selos (preserva alterações pendentes/conflitantes e laudo_pdf_url caso servidor ainda não tenha coluna)
+        const existingLocalSelos = await this.targetDb.selos.toArray();
+        const existingPdfBySeloId = new Map<string, string | null>();
+        for (const s of existingLocalSelos) {
+          if (s.laudo_pdf_url) existingPdfBySeloId.set(s.id, s.laudo_pdf_url);
+        }
+        const pendingSelos = existingLocalSelos.filter(
+          (s) => protectedEntityIds.has(s.id) || Boolean(s._pending) || Boolean(s._conflict),
+        );
         const seloRows: SeloRecord[] = payload.selos
           .filter((s) => !s.deleted_at && !protectedEntityIds.has(s.id))
-          .map((s) => toSeloRecord({ ...s, _pending: false, _conflict: false }));
+          .map((s) =>
+            toSeloRecord({
+              ...s,
+              laudo_pdf_url:
+                s.laudo_pdf_url !== undefined
+                  ? s.laudo_pdf_url
+                  : existingPdfBySeloId.get(s.id) ?? null,
+              _pending: false,
+              _conflict: false,
+            }),
+          );
         await this.targetDb.selos.clear();
         if (seloRows.length > 0) await this.targetDb.selos.bulkPut(seloRows);
         if (pendingSelos.length > 0) await this.targetDb.selos.bulkPut(pendingSelos);
@@ -1101,6 +1219,7 @@ export async function createLocalCadastroAndEnqueue(
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   },
 ): Promise<void> {
   const areaKey = normalizeArea(payload.localizacao);
@@ -1116,11 +1235,17 @@ export async function createLocalCadastroAndEnqueue(
     );
   }
 
+  const normalizedLink =
+    payload.link_localizacao !== undefined
+      ? String(payload.link_localizacao || "").trim()
+      : existingArea?.link_localizacao || "";
+
   const areaId = existingArea ? existingArea.id : generateUuid();
   const areaRecord = toAreaRecord({
     id: areaId,
     nome: existingArea ? existingArea.nome : payload.localizacao.trim(),
     construtora: payload.construtora.trim() || "Sem construtora",
+    link_localizacao: normalizedLink,
     version: existingArea?.version ?? 1,
     updated_at: new Date().toISOString(),
   });
@@ -1167,6 +1292,7 @@ export async function createLocalCadastroAndEnqueue(
     payload: {
       ...payload,
       qtd_selos_previstos: normalizedPrevistos,
+      ...(payload.link_localizacao !== undefined ? { link_localizacao: normalizedLink } : {}),
     },
     expected_version: existingArea?.version ?? null,
   });
@@ -1183,6 +1309,7 @@ export async function editLocalCadastroAndEnqueue(
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   },
 ): Promise<void> {
   const oldAreaKey = normalizeArea(payload.localizacao_original);
@@ -1191,11 +1318,17 @@ export async function editLocalCadastroAndEnqueue(
     (await targetDb.areas.where("nome_normalizado").equals(oldAreaKey).first());
 
   const areaId = existingArea?.id || payload.area_id;
+  const normalizedLink =
+    payload.link_localizacao !== undefined
+      ? String(payload.link_localizacao || "").trim()
+      : existingArea?.link_localizacao || "";
+
   await targetDb.areas.put(
     toAreaRecord({
       id: areaId,
       nome: payload.localizacao.trim(),
       construtora: payload.construtora.trim() || "Sem construtora",
+      link_localizacao: normalizedLink,
       version: existingArea?.version ?? 1,
       updated_at: new Date().toISOString(),
     }),
@@ -1261,6 +1394,7 @@ export async function editLocalCadastroAndEnqueue(
       ...payload,
       qtd_selos_previstos:
         payload.qtd_selos_previstos !== undefined ? normalizedPrevistos : undefined,
+      ...(payload.link_localizacao !== undefined ? { link_localizacao: normalizedLink } : {}),
     },
     expected_version: existingArea?.version ?? null,
     local_before: existingArea ? { ...existingArea } : null,
@@ -1315,6 +1449,7 @@ export async function createLocalSeloAndEnqueue(
     localizacao: string;
     poligonal: string;
     data_inicio: string;
+    laudo_pdf_url?: string | null;
   },
 ): Promise<SeloItem> {
   const areaKey = normalizeArea(payload.localizacao);
@@ -1341,6 +1476,7 @@ export async function createLocalSeloAndEnqueue(
 
   const area = await targetDb.areas.where("nome_normalizado").equals(areaKey).first();
   const id = generateUuid();
+  const nextPdfUrl = payload.laudo_pdf_url ? String(payload.laudo_pdf_url).trim() : null;
   const record = toSeloRecord({
     id,
     area_id: area?.id ?? null,
@@ -1351,6 +1487,7 @@ export async function createLocalSeloAndEnqueue(
     data_fim: null,
     status: "em_andamento",
     pendencia: "",
+    laudo_pdf_url: nextPdfUrl,
     version: 1,
     _pending: true,
   });
@@ -1363,7 +1500,11 @@ export async function createLocalSeloAndEnqueue(
     entity_type: "selo",
     entity_id: id,
     label: `Novo selo ${payload.numero_selo} · ${payload.localizacao}`,
-    payload: { ...payload, id },
+    payload: {
+      ...payload,
+      id,
+      ...(nextPdfUrl ? { laudo_pdf_url: nextPdfUrl } : {}),
+    },
     expected_version: null,
   });
 
@@ -1374,10 +1515,21 @@ export async function updateLocalSeloAndEnqueue(
   targetDb: ChecklistDexieDB,
   engine: OfflineFirstSyncEngine,
   selo: SeloItem,
-  payload: { data_inicio: string; data_fim: string | null; pendencia: string },
+  payload: {
+    data_inicio: string;
+    data_fim: string | null;
+    pendencia: string;
+    laudo_pdf_url?: string | null;
+  },
 ): Promise<void> {
   const current = (await targetDb.selos.get(selo.id)) || toSeloRecord(selo);
   const nextStatus = payload.data_fim ? "finalizado" : "em_andamento";
+  const nextPdfUrl =
+    payload.laudo_pdf_url !== undefined
+      ? payload.laudo_pdf_url
+        ? String(payload.laudo_pdf_url).trim()
+        : null
+      : current.laudo_pdf_url ?? null;
 
   await targetDb.selos.put(
     toSeloRecord({
@@ -1386,6 +1538,7 @@ export async function updateLocalSeloAndEnqueue(
       data_fim: payload.data_fim,
       status: nextStatus,
       pendencia: payload.pendencia,
+      laudo_pdf_url: nextPdfUrl,
       _pending: true,
     }),
   );
@@ -1397,7 +1550,10 @@ export async function updateLocalSeloAndEnqueue(
     label: `${payload.data_fim ? "Finalizar" : "Atualizar"} selo ${current.numero_selo}`,
     payload: {
       id: current.id,
-      ...payload,
+      data_inicio: payload.data_inicio,
+      data_fim: payload.data_fim,
+      pendencia: payload.pendencia,
+      ...(payload.laudo_pdf_url !== undefined ? { laudo_pdf_url: nextPdfUrl } : {}),
     },
     expected_version: current.version ?? 1,
     local_before: {
@@ -1407,6 +1563,7 @@ export async function updateLocalSeloAndEnqueue(
       data_fim: current.data_fim,
       status: current.status,
       pendencia: current.pendencia,
+      laudo_pdf_url: current.laudo_pdf_url ?? null,
       version: current.version ?? 1,
     },
   });

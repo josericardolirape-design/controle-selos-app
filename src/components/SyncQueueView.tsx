@@ -156,7 +156,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.8.gs";
+    a.download = "checklist-obras-apps-script-v2.9.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -575,7 +575,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5 shrink-0"
               >
                 {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.8"}</span>
+                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.9"}</span>
               </button>
               <button
                 type="button"
@@ -583,7 +583,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5 shrink-0"
               >
                 <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-                <span>Baixar .gs (v2.8)</span>
+                <span>Baixar .gs (v2.9)</span>
               </button>
               <button
                 type="button"
@@ -721,7 +721,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   onClick={() => setShowRawScript((prev) => !prev)}
                   className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
                 >
-                  {showRawScript ? "Ocultar código v2.8" : "Ver e selecionar código v2.8"}
+                  {showRawScript ? "Ocultar código v2.9" : "Ver e selecionar código v2.9"}
                 </button>
               </div>
 
@@ -732,7 +732,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   </p>
                   <textarea
                     readOnly
-                    value={rawScriptCode || "Carregando código v2.8..."}
+                    value={rawScriptCode || "Carregando código v2.9..."}
                     onFocus={(e) => e.currentTarget.select()}
                     onClick={(e) => e.currentTarget.select()}
                     rows={8}

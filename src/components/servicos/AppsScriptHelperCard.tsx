@@ -66,7 +66,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.8.gs";
+    a.download = "checklist-obras-apps-script-v2.9.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -91,6 +91,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
         await onUpdateGasUrl(candidate);
       }
       const isV27 =
+        health.version.startsWith("2.9") ||
         health.version.startsWith("2.8") ||
         health.version.startsWith("2.7") ||
         health.version.startsWith("2.6") ||
@@ -100,11 +101,15 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
         ok: isV27,
         text: isV27
           ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
-          : `Esta URL está respondendo na versão "${health.version}". Atualize para a versão 2.8 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
+          : `Esta URL está respondendo na versão "${health.version}". Atualize para a versão 2.9 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
       });
       if (isV27) {
         onScriptValidated(
-          health.version.startsWith("2.8") || health.version.startsWith("2.7") ? 5 : 4,
+          health.version.startsWith("2.9") ||
+            health.version.startsWith("2.8") ||
+            health.version.startsWith("2.7")
+            ? 5
+            : 4,
         );
       }
     } catch (err) {
@@ -127,10 +132,11 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
           <div className="space-y-1.5">
             <h3 className="text-sm font-bold text-amber-950">
-              Apps Script v2.8 (catálogo com valores, Coluna W, novos serviços e previstos)
+              Apps Script v2.9 (laudos PDF no Drive, Coluna W, catálogo e previstos)
             </h3>
             <p className="text-xs text-amber-900 leading-relaxed">
-              A versão <strong>v2.8</strong> traz as quantidades e catálogo da aba{" "}
+              A versão <strong>v2.9</strong> envia os PDFs dos selos para o Google Drive (sem
+              sobrecarregar o Supabase), traz as quantidades e catálogo da aba{" "}
               <strong>serviços</strong>, lê os dados completos da aba{" "}
               <strong>serviços selos</strong>{" "}
               {isDesktop
@@ -174,7 +180,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           className="min-h-[44px] px-4 py-2 rounded-xl bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold flex items-center gap-2 transition-colors"
         >
           {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-          <span>{copiedCode ? "Código v2.8 copiado!" : "Copiar Apps Script v2.8"}</span>
+          <span>{copiedCode ? "Código v2.9 copiado!" : "Copiar Apps Script v2.9"}</span>
         </button>
 
         <button

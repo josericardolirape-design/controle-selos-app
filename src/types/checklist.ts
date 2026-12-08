@@ -12,6 +12,7 @@ export interface AreaItem {
   id: string;
   nome: string;
   construtora: string;
+  link_localizacao?: string | null;
   version?: number;
   legacy_id?: string | null;
   updated_at?: string;
@@ -43,6 +44,7 @@ export interface SeloItem {
   data_fim: string | null;
   status: "em_andamento" | "finalizado";
   pendencia: string;
+  laudo_pdf_url?: string | null;
   deleted_at?: string | null;
   version?: number;
   legacy_id?: string | null;

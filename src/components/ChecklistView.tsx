@@ -6,24 +6,33 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Copy,
   Edit3,
+  ExternalLink,
+  FileText,
+  Link2,
   MapPin,
   Minus,
   Plus,
+  RefreshCw,
   Search,
   Tag,
   Trash2,
+  Upload,
   Users,
   X,
 } from "lucide-react";
 import type { AreaItem, PoligonalItem, SeloItem } from "../types/checklist";
 import {
+  buildLocationActionHref,
   daysElapsedLabel,
   formatDateBR,
   normalizeArea,
   normalizeSeal,
   normalizeText,
+  sanitizeExternalUrl,
   todayIsoDate,
+  uploadSeloPdfToDrive,
 } from "../services/checklistClient";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
@@ -35,6 +44,7 @@ interface ChecklistViewProps {
   poligonaisDetalhadas?: PoligonalItem[];
   selosEmAndamento: SeloItem[];
   selosTodos?: SeloItem[];
+  gasUrl?: string;
   isConnected: boolean;
   onRefreshPoligonais: (localizacao: string) => Promise<void>;
   onRefreshSelos: (localizacao: string, poligonal: string) => Promise<void>;
@@ -43,6 +53,7 @@ interface ChecklistViewProps {
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   }) => Promise<void>;
   onEditCadastro: (payload: {
     area_id: string;
@@ -52,7 +63,19 @@ interface ChecklistViewProps {
     poligonal: string;
     construtora: string;
     qtd_selos_previstos?: number | null;
+    link_localizacao?: string;
   }) => Promise<void>;
+  onDeletePoligonal?: (payload: {
+    areaId: string;
+    poligonalId: string;
+    localizacao: string;
+    poligonal: string;
+    deleteEntireAreaIfLast?: boolean;
+  }) => Promise<{ deletedArea: boolean; deletedSelosCount: number }>;
+  onDeleteArea?: (payload: {
+    areaId: string;
+    localizacao: string;
+  }) => Promise<{ deletedPoligonaisCount: number; deletedSelosCount: number }>;
   onRegistrarVistoria: (payload: {
     localizacao: string;
     poligonal: string;
@@ -64,10 +87,16 @@ interface ChecklistViewProps {
     localizacao: string;
     poligonal: string;
     data_inicio: string;
+    laudo_pdf_url?: string | null;
   }) => Promise<void>;
   onAtualizarSelo: (
     selo: SeloItem,
-    payload: { data_inicio: string; data_fim: string | null; pendencia: string },
+    payload: {
+      data_inicio: string;
+      data_fim: string | null;
+      pendencia: string;
+      laudo_pdf_url?: string | null;
+    },
   ) => Promise<void>;
   onExcluirSelo: (selo: SeloItem) => Promise<void>;
   onSearchFocusChange?: (active: boolean) => void;
@@ -81,11 +110,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   poligonaisDetalhadas = [],
   selosEmAndamento,
   selosTodos,
+  gasUrl,
   isConnected,
   onRefreshPoligonais,
   onRefreshSelos,
   onCreateCadastro,
   onEditCadastro,
+  onDeletePoligonal,
+  onDeleteArea,
   onRegistrarVistoria,
   onCriarSelo,
   onAtualizarSelo,
@@ -96,6 +128,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
 
   // Search / selection state
+  const [construtoraFilter, setConstrutoraFilter] = useState("");
   const [locQuery, setLocQuery] = useState("");
   const [showSuggestions, setShowSuggestions] = useState(false);
   const searchBoxRef = useRef<HTMLDivElement>(null);
@@ -105,11 +138,13 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const globalSealBoxRef = useRef<HTMLDivElement>(null);
   const [selectedLocalizacao, setSelectedLocalizacao] = useState("");
   const [selectedPoligonal, setSelectedPoligonal] = useState("");
+  const [copiedLocationLink, setCopiedLocationLink] = useState(false);
 
   // Cadastrar novo local/poligonal state
   const [cadLocalizacao, setCadLocalizacao] = useState("");
   const [cadPoligonal, setCadPoligonal] = useState("");
   const [cadConstrutora, setCadConstrutora] = useState("");
+  const [cadLinkLocalizacao, setCadLinkLocalizacao] = useState("");
   const [cadQtdPrevistos, setCadQtdPrevistos] = useState("");
   const [cadFeedback, setCadFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
@@ -118,8 +153,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [editLoc, setEditLoc] = useState("");
   const [editPoly, setEditPoly] = useState("");
   const [editComp, setEditComp] = useState("");
+  const [editLinkLocalizacao, setEditLinkLocalizacao] = useState("");
   const [editQtdPrevistos, setEditQtdPrevistos] = useState("");
   const [editError, setEditError] = useState("");
+  const [confirmDeleteScope, setConfirmDeleteScope] = useState<"poligonal" | "area" | null>(null);
+  const [deletingScope, setDeletingScope] = useState(false);
+  const [deleteScopeError, setDeleteScopeError] = useState<string | null>(null);
 
   // Vistoria state
   const [dataVistoria, setDataVistoria] = useState(todayIsoDate);
@@ -139,22 +178,48 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [sealInicio, setSealInicio] = useState("");
   const [sealFim, setSealFim] = useState("");
   const [sealPendencia, setSealPendencia] = useState("");
+  const [sealPdfUrl, setSealPdfUrl] = useState("");
+  const [uploadingSealPdf, setUploadingSealPdf] = useState(false);
+  const [sealPdfStatus, setSealPdfStatus] = useState<{ type: "ok" | "err"; text: string } | null>(
+    null,
+  );
   const [sealModalError, setSealModalError] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingSeloId, setDeletingSeloId] = useState<string | null>(null);
+
+  const construtoraOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of construtoras) {
+      const clean = String(c || "").trim();
+      if (clean) set.add(clean);
+    }
+    for (const a of areas) {
+      const clean = String(a.construtora || "").trim();
+      if (clean) set.add(clean);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+  }, [construtoras, areas]);
+
+  const areasByConstrutora = useMemo(() => {
+    if (!construtoraFilter) return areas;
+    const targetKey = normalizeText(construtoraFilter);
+    return areas.filter((a) => normalizeText(a.construtora) === targetKey);
+  }, [areas, construtoraFilter]);
 
   // Instant 0ms local filtering of areas with prefix, word-boundary, and multi-token ranking
   const areaSuggestions = useMemo(() => {
     const q = normalizeArea(locQuery);
     const isShowingAllOnFocus =
       !q || (selectedLocalizacao && q === normalizeArea(selectedLocalizacao));
+    const baseList = areasByConstrutora;
+    const maxItems = construtoraFilter ? 35 : 15;
     if (isShowingAllOnFocus) {
-      return [...areas]
+      return [...baseList]
         .sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }))
-        .slice(0, 15);
+        .slice(0, maxItems);
     }
     const tokens = q.split(" ").filter(Boolean);
-    return areas
+    return baseList
       .map((a) => {
         const nameKey = normalizeArea(a.nome);
         const compKey = normalizeArea(a.construtora);
@@ -174,24 +239,26 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           a.score - b.score ||
           a.area.nome.localeCompare(b.area.nome, "pt-BR", { sensitivity: "base" }),
       )
-      .slice(0, 15)
+      .slice(0, maxItems)
       .map((item) => item.area);
-  }, [areas, locQuery, selectedLocalizacao]);
+  }, [areasByConstrutora, construtoraFilter, locQuery, selectedLocalizacao]);
 
-  const allSelosForGlobalSearch = useMemo(
-    () => (selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento),
-    [selosTodos, selosEmAndamento],
-  );
+  const allSelosForGlobalSearch = useMemo(() => {
+    const base = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    if (!construtoraFilter) return base;
+    const allowedAreaKeys = new Set(areasByConstrutora.map((a) => normalizeArea(a.nome)));
+    return base.filter((s) => allowedAreaKeys.has(normalizeArea(s.localizacao)));
+  }, [selosTodos, selosEmAndamento, construtoraFilter, areasByConstrutora]);
 
   const globalSealMatches = useMemo(
     () =>
       searchGlobalSelos({
         query: globalSealQuery,
         selos: allSelosForGlobalSearch,
-        areas,
+        areas: areasByConstrutora,
         limit: 20,
       }),
-    [globalSealQuery, allSelosForGlobalSearch, areas],
+    [globalSealQuery, allSelosForGlobalSearch, areasByConstrutora],
   );
 
   const hasExactAreaMatch = useMemo(() => {
@@ -324,9 +391,17 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
 
   useEffect(() => {
     setConfirmDeleteId(null);
+    setConfirmDeleteScope(null);
+    setDeleteScopeError(null);
     if (!selectedLocalizacao || !selectedPoligonal || !isConnected) return;
     void onRefreshSelos(selectedLocalizacao, selectedPoligonal);
   }, [selectedLocalizacao, selectedPoligonal, isConnected, onRefreshSelos]);
+
+  useEffect(() => {
+    setCopiedLocationLink(false);
+    setConfirmDeleteScope(null);
+    setDeleteScopeError(null);
+  }, [selectedLocalizacao]);
 
   useEffect(() => {
     onSearchFocusChange?.(showSuggestions || showGlobalSealSuggestions);
@@ -436,12 +511,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         poligonal: poly,
         construtora: comp,
         qtd_selos_previstos: parsedPrev,
+        link_localizacao: cadLinkLocalizacao.trim(),
       });
       setSelectedLocalizacao(loc);
       setLocQuery(loc);
       setSelectedPoligonal(poly);
       setCadPoligonal("");
       setCadQtdPrevistos("");
+      setCadLinkLocalizacao("");
       setCadFeedback({ type: "ok", text: `${loc} · ${poly} salvo e pronto para lançamento.` });
       setMode("pesquisar");
     } catch (err) {
@@ -457,9 +534,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     setEditLoc(selectedArea.nome);
     setEditPoly(selectedPoligonal);
     setEditComp(selectedArea.construtora);
+    setEditLinkLocalizacao(selectedArea.link_localizacao || "");
     const curPrev = qtdPrevistosByPoligonal.get(normalizeText(selectedPoligonal));
     setEditQtdPrevistos(curPrev !== null && curPrev !== undefined ? String(curPrev) : "");
     setEditError("");
+    setConfirmDeleteScope(null);
+    setDeleteScopeError(null);
     setEditingCadastro(true);
   };
 
@@ -467,7 +547,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     e.preventDefault();
     if (!selectedArea) return;
     if (!editLoc.trim() || !editPoly.trim() || !editComp.trim()) {
-      setEditError("Preencha todos os campos.");
+      setEditError("Preencha localização, poligonal e construtora.");
       return;
     }
     const rawPrev = editQtdPrevistos.trim();
@@ -489,6 +569,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         poligonal: editPoly.trim(),
         construtora: editComp.trim(),
         qtd_selos_previstos: parsedPrev,
+        link_localizacao: editLinkLocalizacao.trim(),
       });
       setSelectedLocalizacao(editLoc.trim());
       setLocQuery(editLoc.trim());
@@ -496,6 +577,76 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setEditingCadastro(false);
     } catch (err) {
       setEditError(err instanceof Error ? err.message : "Erro ao atualizar cadastro.");
+    }
+  };
+
+  const handleCopyLocationLink = async (text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(clean);
+      }
+      setCopiedLocationLink(true);
+      window.setTimeout(() => setCopiedLocationLink(false), 2000);
+    } catch {
+      setCopiedLocationLink(false);
+    }
+  };
+
+  const handleConfirmDeletePoligonal = async () => {
+    if (!selectedArea || !selectedPoligonal || !onDeletePoligonal) return;
+    setDeletingScope(true);
+    setDeleteScopeError(null);
+    try {
+      const matchedPoly = poligonaisDetalhadas.find(
+        (p) =>
+          p.area_id === selectedArea.id &&
+          normalizeText(p.poligonal) === normalizeText(selectedPoligonal),
+      );
+      const res = await onDeletePoligonal({
+        areaId: selectedArea.id,
+        poligonalId: matchedPoly?.id || "",
+        localizacao: selectedArea.nome,
+        poligonal: selectedPoligonal,
+        deleteEntireAreaIfLast: false,
+      });
+      setConfirmDeleteScope(null);
+      setEditingCadastro(false);
+      setSelectedPoligonal("");
+      if (res.deletedArea) {
+        setSelectedLocalizacao("");
+        setLocQuery("");
+      }
+    } catch (err) {
+      setDeleteScopeError(
+        err instanceof Error ? err.message : "Não foi possível excluir a poligonal.",
+      );
+    } finally {
+      setDeletingScope(false);
+    }
+  };
+
+  const handleConfirmDeleteArea = async () => {
+    if (!selectedArea || !onDeleteArea) return;
+    setDeletingScope(true);
+    setDeleteScopeError(null);
+    try {
+      await onDeleteArea({
+        areaId: selectedArea.id,
+        localizacao: selectedArea.nome,
+      });
+      setConfirmDeleteScope(null);
+      setEditingCadastro(false);
+      setSelectedPoligonal("");
+      setSelectedLocalizacao("");
+      setLocQuery("");
+    } catch (err) {
+      setDeleteScopeError(
+        err instanceof Error ? err.message : "Não foi possível excluir a localização.",
+      );
+    } finally {
+      setDeletingScope(false);
     }
   };
 
@@ -559,7 +710,43 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     setSealInicio(selo.data_inicio);
     setSealFim(prefillFinish ? todayIsoDate() : selo.data_fim || "");
     setSealPendencia(selo.pendencia || "");
+    setSealPdfUrl(selo.laudo_pdf_url || "");
+    setSealPdfStatus(null);
     setSealModalError("");
+  };
+
+  const handleUploadSealPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !activeSeal) return;
+    setSealPdfStatus(null);
+    setUploadingSealPdf(true);
+    try {
+      const uploaded = await uploadSeloPdfToDrive(
+        {
+          file,
+          localizacao: activeSeal.localizacao,
+          poligonal: activeSeal.poligonal,
+          numeroSelo: activeSeal.numero_selo,
+        },
+        gasUrl,
+      );
+      setSealPdfUrl(uploaded.fileUrl);
+      setSealPdfStatus({
+        type: "ok",
+        text: `PDF "${uploaded.fileName}" salvo no Google Drive. Clique em Salvar para vincular ao selo.`,
+      });
+    } catch (err) {
+      setSealPdfStatus({
+        type: "err",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.9 está implantado.",
+      });
+    } finally {
+      setUploadingSealPdf(false);
+    }
   };
 
   const handleSaveSealModal = async (e: React.FormEvent) => {
@@ -569,10 +756,16 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setSealModalError("A data de fim não pode ser anterior à data de início.");
       return;
     }
+    const cleanPdfUrl = sealPdfUrl.trim();
+    if (cleanPdfUrl && !sanitizeExternalUrl(cleanPdfUrl)) {
+      setSealModalError("Informe um link http:// ou https:// válido para o PDF do laudo.");
+      return;
+    }
     await onAtualizarSelo(activeSeal, {
       data_inicio: sealInicio,
       data_fim: sealFim.trim() ? sealFim.trim() : null,
       pendencia: sealPendencia.trim(),
+      laudo_pdf_url: cleanPdfUrl || null,
     });
     setActiveSeal(null);
   };
@@ -636,6 +829,84 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
 
           {mode === "pesquisar" ? (
             <div className="space-y-4">
+              {/* Pré-filtro por construtora (1 toque) */}
+              {construtoraOptions.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                      <Building2 className="w-3.5 h-3.5 text-[#176b4d]" />
+                      <span>Pré-filtro por construtora</span>
+                    </span>
+                    {construtoraFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setConstrutoraFilter("")}
+                        className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConstrutoraFilter("")}
+                      className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors ${
+                        construtoraFilter === ""
+                          ? "bg-[#176b4d] text-white border-[#176b4d]"
+                          : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Todas ({areas.length})
+                    </button>
+                    {construtoraOptions.map((comp) => {
+                      const active = normalizeText(construtoraFilter) === normalizeText(comp);
+                      const compTheme = getConstrutoraTheme(comp);
+                      const count = areas.filter(
+                        (a) => normalizeText(a.construtora) === normalizeText(comp),
+                      ).length;
+                      return (
+                        <button
+                          key={comp}
+                          type="button"
+                          onClick={() => {
+                            const nextVal = active ? "" : comp;
+                            setConstrutoraFilter(nextVal);
+                            if (
+                              nextVal &&
+                              selectedArea &&
+                              normalizeText(selectedArea.construtora) !== normalizeText(nextVal)
+                            ) {
+                              setSelectedLocalizacao("");
+                              setSelectedPoligonal("");
+                              setLocQuery("");
+                            }
+                            if (nextVal) {
+                              setShowSuggestions(true);
+                            }
+                          }}
+                          className={`min-h-[34px] px-2.5 py-1 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                            active
+                              ? "bg-slate-900 text-white border-slate-900"
+                              : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                          }`}
+                        >
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${compTheme.dotClass}`} />
+                          <span>{comp}</span>
+                          <span
+                            className={`text-[10px] font-mono-tabular ${
+                              active ? "text-slate-300" : "text-slate-400"
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Busca Global por Número do Selo (com desambiguação por área/poligonal) */}
               <div ref={globalSealBoxRef} className="relative">
                 <label
@@ -730,6 +1001,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                   >
                                     {isOpen ? "Em andamento" : "Finalizado"}
                                   </span>
+                                  {sanitizeExternalUrl(selo.laudo_pdf_url) && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-bold">
+                                      <FileText className="w-2.5 h-2.5" />
+                                      PDF
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-600">
                                   <span
@@ -961,6 +1238,106 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* Exclusão rápida (somente Administrador) */}
+                  {canManageCadastrosAndDeletes && selectedArea && (onDeletePoligonal || onDeleteArea) && (
+                    <div className="pt-1 space-y-2">
+                      {confirmDeleteScope === "poligonal" && selectedPoligonal ? (
+                        <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-900">
+                          <p className="font-semibold">
+                            Excluir a poligonal &ldquo;{selectedPoligonal}&rdquo; de &ldquo;
+                            {selectedArea.nome}&rdquo;? Os selos e vistorias dela também serão removidos.
+                          </p>
+                          {deleteScopeError && (
+                            <p className="text-red-700 font-medium">{deleteScopeError}</p>
+                          )}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={deletingScope}
+                              onClick={() => {
+                                setConfirmDeleteScope(null);
+                                setDeleteScopeError(null);
+                              }}
+                              className="flex-1 min-h-[38px] rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingScope}
+                              onClick={() => void handleConfirmDeletePoligonal()}
+                              className="flex-1 min-h-[38px] rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-bold"
+                            >
+                              {deletingScope ? "Excluindo..." : "Confirmar exclusão"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : confirmDeleteScope === "area" ? (
+                        <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-900">
+                          <p className="font-semibold">
+                            Excluir toda a localização &ldquo;{selectedArea.nome}&rdquo; (
+                            {availablePoligonais.length}{" "}
+                            {availablePoligonais.length === 1 ? "poligonal" : "poligonais"} e todos
+                            os selos vinculados)?
+                          </p>
+                          {deleteScopeError && (
+                            <p className="text-red-700 font-medium">{deleteScopeError}</p>
+                          )}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={deletingScope}
+                              onClick={() => {
+                                setConfirmDeleteScope(null);
+                                setDeleteScopeError(null);
+                              }}
+                              className="flex-1 min-h-[38px] rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              disabled={deletingScope}
+                              onClick={() => void handleConfirmDeleteArea()}
+                              className="flex-1 min-h-[38px] rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-bold"
+                            >
+                              {deletingScope ? "Excluindo..." : "Excluir localização"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {selectedPoligonal && onDeletePoligonal && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteScopeError(null);
+                                setConfirmDeleteScope("poligonal");
+                              }}
+                              className="min-h-[38px] flex-1 px-2.5 py-1.5 rounded-xl border border-red-200 text-[11px] font-semibold text-red-700 hover:bg-red-50 flex items-center justify-center gap-1 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Excluir poligonal</span>
+                            </button>
+                          )}
+                          {onDeleteArea && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeleteScopeError(null);
+                                setConfirmDeleteScope("area");
+                              }}
+                              className="min-h-[38px] flex-1 px-2.5 py-1.5 rounded-xl border border-red-200 text-[11px] font-semibold text-red-700 hover:bg-red-50 flex items-center justify-center gap-1 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Excluir localização</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -985,6 +1362,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     const matched = areas.find((a) => normalizeArea(a.nome) === normalizeArea(v));
                     if (matched && matched.construtora !== "Sem construtora") {
                       setCadConstrutora(matched.construtora);
+                    }
+                    if (matched && matched.link_localizacao) {
+                      setCadLinkLocalizacao(matched.link_localizacao);
                     }
                   }}
                   placeholder="Ex.: Mustinha / Residencial..."
@@ -1035,6 +1415,23 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     <option key={c} value={c} />
                   ))}
                 </datalist>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="cad-link-localizacao"
+                  className="block text-sm font-semibold text-slate-800 mb-1.5"
+                >
+                  Link ou endereço da região (opcional)
+                </label>
+                <input
+                  id="cad-link-localizacao"
+                  type="text"
+                  value={cadLinkLocalizacao}
+                  onChange={(e) => setCadLinkLocalizacao(e.target.value)}
+                  placeholder="Cole link do Maps ou endereço de referência"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none focus:ring-2 focus:ring-[#176b4d]/20"
+                />
               </div>
 
               <div>
@@ -1102,40 +1499,99 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
             </div>
           ) : (
             <>
-              {/* Faixa de contexto ativo com destaque colorido da construtora */}
+              {/* Faixa de contexto ativo com destaque colorido da construtora + link/endereço */}
               <div
-                className={`rounded-2xl border px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs ${selectedAreaTheme.accentBorderClass} ${selectedAreaTheme.cardTintClass} bg-white`}
+                className={`rounded-2xl border px-4 py-3.5 space-y-2.5 shadow-xs ${selectedAreaTheme.accentBorderClass} ${selectedAreaTheme.cardTintClass} bg-white`}
               >
-                <div className="min-w-0 space-y-1.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-extrabold tracking-wide ${selectedAreaTheme.badgeClass}`}
-                    >
-                      <Building2 className={`w-3.5 h-3.5 ${selectedAreaTheme.iconClass}`} />
-                      <span>{selectedArea?.construtora || "Construtora não definida"}</span>
-                    </span>
-                  </div>
-                  <div className="text-base sm:text-lg font-bold text-slate-900 truncate">
-                    {selectedLocalizacao} <span className="text-slate-400 font-normal">/</span>{" "}
-                    {selectedPoligonal}
-                  </div>
-                </div>
-                <div className="text-xs font-medium text-slate-600 font-mono-tabular text-right">
-                  <div>
-                    {totalOpenSelosCount} {totalOpenSelosCount === 1 ? "selo aberto" : "selos abertos"}
-                  </div>
-                  {selectedPoligonalPrevistos !== null && (
-                    <div className="text-[11px] font-semibold text-[#176b4d]">
-                      Previsto: {selectedPoligonalPrevistos} selos
-                      {selectedPoligonalPrevistos > 0
-                        ? ` (${totalFinalizadosPoligonalCount} fin. · ${Math.min(
-                            100,
-                            Math.round((totalFinalizadosPoligonalCount / selectedPoligonalPrevistos) * 100),
-                          )}%)`
-                        : ""}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-extrabold tracking-wide ${selectedAreaTheme.badgeClass}`}
+                      >
+                        <Building2 className={`w-3.5 h-3.5 ${selectedAreaTheme.iconClass}`} />
+                        <span>{selectedArea?.construtora || "Construtora não definida"}</span>
+                      </span>
                     </div>
-                  )}
+                    <div className="text-base sm:text-lg font-bold text-slate-900 truncate">
+                      {selectedLocalizacao} <span className="text-slate-400 font-normal">/</span>{" "}
+                      {selectedPoligonal}
+                    </div>
+                  </div>
+                  <div className="text-xs font-medium text-slate-600 font-mono-tabular text-right">
+                    <div>
+                      {totalOpenSelosCount} {totalOpenSelosCount === 1 ? "selo aberto" : "selos abertos"}
+                    </div>
+                    {selectedPoligonalPrevistos !== null && (
+                      <div className="text-[11px] font-semibold text-[#176b4d]">
+                        Previsto: {selectedPoligonalPrevistos} selos
+                        {selectedPoligonalPrevistos > 0
+                          ? ` (${totalFinalizadosPoligonalCount} fin. · ${Math.min(
+                              100,
+                              Math.round(
+                                (totalFinalizadosPoligonalCount / selectedPoligonalPrevistos) * 100,
+                              ),
+                            )}%)`
+                          : ""}
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {selectedArea?.link_localizacao ? (
+                  <div className="pt-2 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 flex-1 flex items-center gap-1.5 text-slate-700">
+                      <Link2 className="w-3.5 h-3.5 text-[#176b4d] shrink-0" />
+                      <span className="truncate select-all font-medium">
+                        {selectedArea.link_localizacao}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyLocationLink(selectedArea.link_localizacao || "")}
+                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1 transition-colors"
+                      >
+                        {copiedLocationLink ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-[#176b4d]" />
+                            <span className="text-[#176b4d]">Copiado!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copiar</span>
+                          </>
+                        )}
+                      </button>
+                      {buildLocationActionHref(selectedArea.link_localizacao) && (
+                        <a
+                          href={buildLocationActionHref(selectedArea.link_localizacao) || "#"}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[#176b4d] font-semibold inline-flex items-center gap-1 transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Abrir</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  canManageCadastrosAndDeletes &&
+                  selectedArea && (
+                    <div className="pt-1 border-t border-slate-200/60 flex justify-start">
+                      <button
+                        type="button"
+                        onClick={openEditCadastro}
+                        className="text-[11px] font-semibold text-[#176b4d] hover:underline inline-flex items-center gap-1"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>+ Adicionar link ou endereço da região</span>
+                      </button>
+                    </div>
+                  )
+                )}
               </div>
 
               {/* Card 1: Selos em Andamento */}
@@ -1245,6 +1701,18 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                             </div>
 
                             <div className="flex items-center gap-1.5 shrink-0">
+                              {sanitizeExternalUrl(selo.laudo_pdf_url) && (
+                                <a
+                                  href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Abrir PDF do selo em 1 clique"
+                                  className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                                  <span>PDF</span>
+                                </a>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => openSealModal(selo, true)}
@@ -1490,7 +1958,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-xl">
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-xl max-h-[92vh] overflow-y-auto">
             <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto sm:hidden" />
             <div className="flex items-center justify-between">
               <div>
@@ -1550,6 +2018,75 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 />
               </div>
 
+              {/* PDF do Laudo / Autorização no Google Drive (sem sobrecarregar Supabase) */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                    <FileText className="w-3.5 h-3.5 text-red-600" />
+                    <span>PDF do Laudo / Autorização</span>
+                  </span>
+                  {sanitizeExternalUrl(sealPdfUrl) && (
+                    <a
+                      href={sanitizeExternalUrl(sealPdfUrl) || "#"}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Abrir PDF</span>
+                    </a>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="url"
+                    value={sealPdfUrl}
+                    onChange={(e) => setSealPdfUrl(e.target.value)}
+                    placeholder="Link do PDF no Google Drive (https://...)"
+                    className="flex-1 min-h-[42px] rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-900 focus:border-[#176b4d] focus:outline-none"
+                  />
+                  {sealPdfUrl && (
+                    <button
+                      type="button"
+                      aria-label="Limpar link do PDF"
+                      onClick={() => setSealPdfUrl("")}
+                      className="min-h-[42px] min-w-[38px] rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-500 flex items-center justify-center"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <label className="w-full min-h-[40px] px-3 py-2 rounded-lg border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer transition-colors">
+                  {uploadingSealPdf ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#176b4d]" />
+                      <span>Enviando PDF ao Google Drive...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Upload className="w-3.5 h-3.5 text-[#176b4d]" />
+                      <span>Enviar arquivo PDF para o Drive</span>
+                    </>
+                  )}
+                  <input
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    disabled={uploadingSealPdf}
+                    onChange={handleUploadSealPdf}
+                    className="hidden"
+                  />
+                </label>
+                {sealPdfStatus && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      sealPdfStatus.type === "ok" ? "text-emerald-700" : "text-red-700"
+                    }`}
+                  >
+                    {sealPdfStatus.text}
+                  </p>
+                )}
+              </div>
+
               {sealModalError && (
                 <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">
                   {sealModalError}
@@ -1583,7 +2120,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-xl">
+          <div className="bg-white w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl p-5 space-y-4 shadow-xl max-h-[92vh] overflow-y-auto">
             <div className="w-10 h-1.5 bg-slate-300 rounded-full mx-auto sm:hidden" />
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-bold text-slate-900">Editar cadastro</h3>
@@ -1633,6 +2170,18 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Link ou endereço da região (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={editLinkLocalizacao}
+                  onChange={(e) => setEditLinkLocalizacao(e.target.value)}
+                  placeholder="Cole link do Maps ou endereço para compartilhar"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Qtd prevista de selos na poligonal (opcional)
                 </label>
                 <input
@@ -1667,6 +2216,89 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 </button>
               </div>
             </form>
+
+            {canManageCadastrosAndDeletes && (onDeletePoligonal || onDeleteArea) && (
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  Exclusão (Administrador)
+                </p>
+                {confirmDeleteScope === "poligonal" ? (
+                  <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-900">
+                    <p className="font-semibold">
+                      Confirmar exclusão da poligonal &ldquo;{selectedPoligonal}&rdquo; e seus selos?
+                    </p>
+                    {deleteScopeError && <p className="text-red-700">{deleteScopeError}</p>}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={deletingScope}
+                        onClick={() => setConfirmDeleteScope(null)}
+                        className="flex-1 h-10 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingScope}
+                        onClick={() => void handleConfirmDeletePoligonal()}
+                        className="flex-1 h-10 rounded-lg bg-red-600 text-white font-bold"
+                      >
+                        {deletingScope ? "Excluindo..." : "Confirmar"}
+                      </button>
+                    </div>
+                  </div>
+                ) : confirmDeleteScope === "area" ? (
+                  <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2 text-xs text-red-900">
+                    <p className="font-semibold">
+                      Confirmar exclusão completa de &ldquo;{selectedArea?.nome}&rdquo; e todas as
+                      poligonais/selos?
+                    </p>
+                    {deleteScopeError && <p className="text-red-700">{deleteScopeError}</p>}
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={deletingScope}
+                        onClick={() => setConfirmDeleteScope(null)}
+                        className="flex-1 h-10 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingScope}
+                        onClick={() => void handleConfirmDeleteArea()}
+                        className="flex-1 h-10 rounded-lg bg-red-600 text-white font-bold"
+                      >
+                        {deletingScope ? "Excluindo..." : "Confirmar"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {onDeletePoligonal && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteScope("poligonal")}
+                        className="flex-1 min-h-[40px] px-3 rounded-xl border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-50 flex items-center justify-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Excluir poligonal</span>
+                      </button>
+                    )}
+                    {onDeleteArea && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteScope("area")}
+                        className="flex-1 min-h-[40px] px-3 rounded-xl border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-50 flex items-center justify-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Excluir localização</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

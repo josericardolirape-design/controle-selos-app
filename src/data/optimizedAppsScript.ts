@@ -196,6 +196,21 @@ function doPost(event) {
 }
 
 function handleRequest_(route, method, params, payload) {
+  if (route === "/api/selos/upload-pdf" && method === "POST") {
+    try {
+      return jsonResponse_(uploadSeloPdfToDrive_(payload));
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Falha ao salvar o PDF no Google Drive.",
+          code: error.code || "drive_upload_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
@@ -312,9 +327,10 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.8-catalogo-valores",
+      version: "2.9-drive-pdf",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
+      supportsDrivePdfUpload: true,
       servicosSelosParserVersion: 5,
     };
   }
@@ -373,7 +389,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosTodos: allSelos,
       supportsServicosSelos: true,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.8-catalogo-valores",
+      versaoScript: "2.9-drive-pdf",
     };
   }
 
@@ -2204,7 +2220,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.8-catalogo-valores",
+      versaoScript: "2.9-drive-pdf",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2258,7 +2274,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 5,
-    versaoScript: "2.8-catalogo-valores",
+    versaoScript: "2.9-drive-pdf",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2642,6 +2658,68 @@ function readServicosCatalogo_(spreadsheet) {
   }
 
   return { ok: true, itens };
+}
+
+function uploadSeloPdfToDrive_(payload) {
+  const rawBase64 = String((payload && payload.base64Data) || "")
+    .replace(/^data:[^;]+;base64,/i, "")
+    .trim();
+  if (!rawBase64) {
+    throw apiError_("Arquivo PDF vazio ou inválido.", "invalid_input");
+  }
+  const bytes = Utilities.base64Decode(rawBase64);
+  if (!bytes || !bytes.length) {
+    throw apiError_("Não foi possível decodificar o arquivo PDF.", "invalid_input");
+  }
+
+  const loc = String((payload && payload.localizacao) || "Localizacao")
+    .replace(/[\\\\/:*?"<>|]/g, " ")
+    .replace(/\\s+/g, " ")
+    .trim()
+    .slice(0, 60) || "Localizacao";
+  const poly = String((payload && payload.poligonal) || "")
+    .replace(/[\\\\/:*?"<>|]/g, " ")
+    .replace(/\\s+/g, " ")
+    .trim()
+    .slice(0, 30);
+  const selo = String((payload && payload.numeroSelo) || "Selo")
+    .replace(/[\\\\/:*?"<>|]/g, "_")
+    .replace(/\\s+/g, " ")
+    .trim()
+    .slice(0, 40) || "Selo";
+  const origName = String((payload && payload.fileName) || "laudo.pdf")
+    .replace(/[\\\\/:*?"<>|]/g, "_")
+    .trim();
+  const safeName = origName.toLowerCase().endsWith(".pdf") ? origName : \`\${origName}.pdf\`;
+
+  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
+  const rootFolders = DriveApp.getFoldersByName(ROOT_FOLDER_NAME);
+  const rootFolder = rootFolders.hasNext()
+    ? rootFolders.next()
+    : DriveApp.createFolder(ROOT_FOLDER_NAME);
+  const locFolders = rootFolder.getFoldersByName(loc);
+  const targetFolder = locFolders.hasNext()
+    ? locFolders.next()
+    : rootFolder.createFolder(loc);
+
+  const finalName = [selo, poly ? \`Poligonal \${poly}\` : "", safeName]
+    .filter(Boolean)
+    .join(" - ")
+    .slice(0, 140);
+  const blob = Utilities.newBlob(bytes, "application/pdf", finalName);
+  const file = targetFolder.createFile(blob);
+  try {
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  } catch (shareErr) {
+    console.warn("Não foi possível alterar compartilhamento público do PDF:", shareErr);
+  }
+
+  return {
+    ok: true,
+    fileId: file.getId(),
+    fileUrl: file.getUrl(),
+    fileName: file.getName(),
+  };
 }
 
 function daysBetween_(start, end) {

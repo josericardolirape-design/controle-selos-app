@@ -9,6 +9,7 @@ import {
   Clock,
   FileBarChart2,
   FileSpreadsheet,
+  FileText,
   GitCompareArrows,
   History,
   Layers,
@@ -43,6 +44,7 @@ import {
   normalizeSeal,
   normalizeText,
   parseMoneyValue,
+  sanitizeExternalUrl,
   searchServicosSelos,
   setStoredResponsavelLog,
   updateServicoSeloRow,
@@ -1921,24 +1923,42 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 </span>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {selosCruzadosAba.slice(0, 12).map((s) => (
-                  <span
-                    key={s.id}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[11px] font-semibold text-slate-800"
-                  >
-                    <span>Selo {s.numero_selo}</span>
-                    <span className="text-slate-400">·</span>
-                    <span className="text-slate-600">{s.poligonal}</span>
-                    <span className="text-slate-400">·</span>
+                {selosCruzadosAba.slice(0, 12).map((s) => {
+                  const safePdf = sanitizeExternalUrl(s.laudo_pdf_url);
+                  return (
                     <span
-                      className={
-                        s.status === "finalizado" ? "text-emerald-700" : "text-amber-700"
-                      }
+                      key={s.id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-emerald-200 text-[11px] font-semibold text-slate-800"
                     >
-                      {s.status === "finalizado" ? "Finalizado" : "Em andamento"}
+                      <span>Selo {s.numero_selo}</span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-600">{s.poligonal}</span>
+                      <span className="text-slate-400">·</span>
+                      <span
+                        className={
+                          s.status === "finalizado" ? "text-emerald-700" : "text-amber-700"
+                        }
+                      >
+                        {s.status === "finalizado" ? "Finalizado" : "Em andamento"}
+                      </span>
+                      {safePdf && (
+                        <>
+                          <span className="text-slate-300">·</span>
+                          <a
+                            href={safePdf}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={`Abrir PDF do Selo ${s.numero_selo}`}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 font-bold transition-colors"
+                          >
+                            <FileText className="w-3 h-3 shrink-0" />
+                            <span>PDF</span>
+                          </a>
+                        </>
+                      )}
                     </span>
-                  </span>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2144,50 +2164,30 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </div>
           )}
 
-          {/* Resumo de quantidades (visualização Celular — sem valores em R$) */}
+          {/* Totais de ajuste (visualização Celular — apenas Adição e Supressão) */}
           {!isDesktop && results.length > 0 && (
-            <div className="rounded-2xl border border-violet-200 bg-violet-50/70 p-3.5 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#5b21b6] uppercase tracking-wide">
-                  Resumo de Quantidades
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-xl bg-white border border-emerald-200 px-3 py-2.5 shadow-xs">
+                <span className="text-[11px] font-semibold text-emerald-700 block">
+                  Adição
                 </span>
-                <span className="text-[11px] font-semibold text-slate-600">
-                  {results.length} {results.length === 1 ? "serviço" : "serviços"}
+                <span className="text-sm font-extrabold text-emerald-800 font-mono-tabular">
+                  +
+                  {formatNumInputDisplay(
+                    groupedResults.reduce((acc, g) => acc + g.totalAdicao, 0),
+                  )}
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-xl bg-white border border-violet-200/80 px-2.5 py-2">
-                  <span className="text-[10px] font-semibold text-slate-500 block">
-                    Qtd prevista
-                  </span>
-                  <span className="text-sm font-extrabold text-slate-900 font-mono-tabular">
-                    {formatNumInputDisplay(
-                      groupedResults.reduce((acc, g) => acc + g.totalQtdPrevista, 0),
-                    )}
-                  </span>
-                </div>
-                <div className="rounded-xl bg-white border border-emerald-200 px-2.5 py-2">
-                  <span className="text-[10px] font-semibold text-emerald-700 block">
-                    Adição
-                  </span>
-                  <span className="text-sm font-extrabold text-emerald-800 font-mono-tabular">
-                    +
-                    {formatNumInputDisplay(
-                      groupedResults.reduce((acc, g) => acc + g.totalAdicao, 0),
-                    )}
-                  </span>
-                </div>
-                <div className="rounded-xl bg-white border border-amber-200 px-2.5 py-2">
-                  <span className="text-[10px] font-semibold text-amber-700 block">
-                    Supressão
-                  </span>
-                  <span className="text-sm font-extrabold text-amber-800 font-mono-tabular">
-                    -
-                    {formatNumInputDisplay(
-                      groupedResults.reduce((acc, g) => acc + g.totalSupressao, 0),
-                    )}
-                  </span>
-                </div>
+              <div className="rounded-xl bg-white border border-amber-200 px-3 py-2.5 shadow-xs">
+                <span className="text-[11px] font-semibold text-amber-700 block">
+                  Supressão
+                </span>
+                <span className="text-sm font-extrabold text-amber-800 font-mono-tabular">
+                  -
+                  {formatNumInputDisplay(
+                    groupedResults.reduce((acc, g) => acc + g.totalSupressao, 0),
+                  )}
+                </span>
               </div>
             </div>
           )}

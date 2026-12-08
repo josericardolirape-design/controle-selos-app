@@ -107,8 +107,8 @@ export function buildResumoPdf({
   y += 4;
 
   const kpis = [
-    { label: "Finalizados", value: String(data.resumo.finalizados) },
     { label: "Em andamento (atual)", value: String(totalEmAndamento) },
+    { label: "Finalizados", value: String(data.resumo.finalizados) },
     { label: "Total de selos", value: String(data.resumo.total_selos ?? 0) },
     {
       label: "% Executado",
@@ -258,15 +258,15 @@ export function buildResumoPdf({
       if (hasPrevistos) {
         doc.text("Localizacao", margin + 2, y + 5);
         doc.text("Construtora", margin + 62, y + 5);
-        doc.text("Finaliz.", margin + 112, y + 5, { align: "right" });
-        doc.text("Previst.", margin + 132, y + 5, { align: "right" });
-        doc.text("Em and.", margin + 154, y + 5, { align: "right" });
+        doc.text("Em and.", margin + 112, y + 5, { align: "right" });
+        doc.text("Finaliz.", margin + 132, y + 5, { align: "right" });
+        doc.text("Previst.", margin + 154, y + 5, { align: "right" });
         doc.text("Media (dias)", margin + contentWidth - 2, y + 5, { align: "right" });
       } else {
         doc.text("Localizacao", margin + 2, y + 5);
         doc.text("Construtora", margin + 74, y + 5);
-        doc.text("Finalizados", margin + 124, y + 5, { align: "right" });
-        doc.text("Em andam.", margin + 150, y + 5, { align: "right" });
+        doc.text("Em andam.", margin + 124, y + 5, { align: "right" });
+        doc.text("Finalizados", margin + 150, y + 5, { align: "right" });
         doc.text("Media (dias)", margin + contentWidth - 2, y + 5, { align: "right" });
       }
       y += 7.5;
@@ -297,8 +297,14 @@ export function buildResumoPdf({
       );
 
       doc.setFont("helvetica", "bold");
+      doc.setTextColor(15, 23, 42);
+      doc.text(String(loc.emAndamento), margin + (hasPrevistos ? 112 : 124), y + 4.8, {
+        align: "right",
+      });
+
+      doc.setFont("helvetica", "bold");
       doc.setTextColor(23, 107, 77);
-      doc.text(String(loc.finalizados), margin + (hasPrevistos ? 112 : 124), y + 4.8, {
+      doc.text(String(loc.finalizados), margin + (hasPrevistos ? 132 : 150), y + 4.8, {
         align: "right",
       });
 
@@ -307,7 +313,7 @@ export function buildResumoPdf({
         doc.setTextColor(15, 23, 42);
         doc.text(
           loc.previstos !== null && loc.previstos !== undefined ? String(loc.previstos) : "-",
-          margin + 132,
+          margin + 154,
           y + 4.8,
           { align: "right" },
         );
@@ -315,9 +321,6 @@ export function buildResumoPdf({
 
       doc.setFont("helvetica", "normal");
       doc.setTextColor(15, 23, 42);
-      doc.text(String(loc.emAndamento), margin + (hasPrevistos ? 154 : 150), y + 4.8, {
-        align: "right",
-      });
       doc.text(
         loc.mediaDias !== null ? `${formatDecimal(loc.mediaDias, 1)} d` : "-",
         margin + contentWidth - 2,
