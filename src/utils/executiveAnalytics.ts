@@ -52,6 +52,7 @@ export interface SeloOrcamentoAuditado {
   percentualTeto: number;
   isAcima: boolean;
   qtdItens: number;
+  servicoIds?: string[];
 }
 
 export interface SelosOrcamentoResumo {
@@ -196,6 +197,7 @@ export function computeSelosOrcamentoResumo(params: {
       valorFinalTotal: number;
       hasValorFinal: boolean;
       qtdItens: number;
+      servicoIds: string[];
     }
   >();
 
@@ -294,8 +296,13 @@ export function computeSelosOrcamentoResumo(params: {
         valorFinalTotal: 0,
         hasValorFinal: false,
         qtdItens: 0,
+        servicoIds: [],
       };
       groups.set(key, entry);
+    }
+
+    if (item.id) {
+      entry.servicoIds.push(item.id);
     }
 
     if (!entry.proprietario && item.proprietario) {
@@ -358,6 +365,7 @@ export function computeSelosOrcamentoResumo(params: {
       percentualTeto,
       isAcima,
       qtdItens: g.qtdItens,
+      servicoIds: g.servicoIds,
     };
 
     todosAuditados.push(auditItem);

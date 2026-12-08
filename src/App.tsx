@@ -912,6 +912,7 @@ export default function App() {
             selosTodos={cache.selosTodos}
             gasUrl={gasUrl}
             isConnected={isOnline && supabaseReady}
+            syncVersion={syncVersion}
             canManageCadastrosAndDeletes={canManageAdmin}
             onRefreshPoligonais={async () => {}}
             onRefreshSelos={async () => {}}
@@ -939,12 +940,14 @@ export default function App() {
             <ResumoView
               construtoras={cache.construtoras}
               areas={cache.areas}
+              poligonaisPorArea={cache.poligonaisPorArea}
               poligonaisDetalhadas={cache.poligonaisDetalhadas}
               selosEmAndamento={selosEmAndamento}
               selosTodos={cache.selosTodos}
               gasUrl={gasUrl}
               isOnline={isOnline}
               isConnected={isOnline && supabaseReady}
+              canManageDeletes={canManageAdmin}
               syncVersion={syncVersion}
               onOpenSetup={() => void triggerSync(true)}
               onInspectSeloServicos={handleInspectSeloServicos}

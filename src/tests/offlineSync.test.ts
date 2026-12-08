@@ -61,6 +61,7 @@ import {
 } from "../services/bulkPrevistosSync";
 import { mergeOfficialSheetSeloWithServer } from "../services/sheetsImporter";
 import { buildRecoverableSealDiffs } from "../services/fieldRecovery";
+import { deleteOrphanServicos, reassignOrphanServicos } from "../services/orphanServicosFix";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -2445,6 +2446,115 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
 
     const e2Diff = scan.diffs.find((d) => d.numeroSelo === "E2")!;
     expect(e2Diff.restored.pendencia).toBe("Aditivo cerâmica cozinha , coberta da casa");
+  });
+
+  it("coleta servicoIds para itens sem localização e permite reatribuir ou excluir no Dexie", async () => {
+    const { db } = makeTestHarness();
+
+    const areas: AreaItem[] = [
+      { id: "area-alto", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "selo-alto-a1",
+        area_id: "area-alto",
+        numero_selo: "A1",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-10-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-vasco-a1",
+        area_id: "area-vasco",
+        numero_selo: "A1",
+        localizacao: "Rua Vasco da gama",
+        poligonal: "2",
+        data_inicio: "2026-10-01",
+        data_fim: "2026-10-20",
+        status: "finalizado",
+        pendencia: "",
+      },
+    ];
+
+    const servico1: ServicoSeloItem = {
+      id: "orphan-a1-1",
+      rowNumber: 410,
+      colunaG: "",
+      poligonalTratada: "",
+      localizacaoTratada: "",
+      proprietario: "",
+      colunaI: "A",
+      colunaJ: "1",
+      seloConcatenado: "A1",
+      chaveConcatenada: "",
+      colM: { coluna: "M", titulo: "Tipo", valor: "COBERTURA", valorFormatado: "COBERTURA" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "TELHADO", valorFormatado: "TELHADO" },
+      colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+      colQ: { coluna: "Q", titulo: "Total", valor: "12000", valorFormatado: "12000" },
+      valorFinal: 12000,
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+    };
+    const servico2: ServicoSeloItem = {
+      ...servico1,
+      id: "orphan-a1-2",
+      rowNumber: 411,
+      colO: { coluna: "O", titulo: "Serviço", valor: "DUPLICADO", valorFormatado: "DUPLICADO" },
+      valorFinal: 6000,
+    };
+
+    await db.servicos_selos.bulkPut([
+      toServicoSeloRecord(servico1),
+      toServicoSeloRecord(servico2),
+    ]);
+
+    const initialResumo = computeSelosOrcamentoResumo({
+      servicos: await db.servicos_selos.toArray(),
+      selos,
+      areas,
+    });
+    expect(initialResumo.todosAuditados).toHaveLength(1);
+    const orphanGroup = initialResumo.todosAuditados[0];
+    expect(orphanGroup.localizacao).toBe("");
+    expect(orphanGroup.construtora).toBe("Sem construtora");
+    expect(orphanGroup.isAcima).toBe(true);
+    expect(orphanGroup.servicoIds).toEqual(["orphan-a1-1", "orphan-a1-2"]);
+
+    // Exclui o item duplicado e reatribui o restante para Alto da bica - Passarinho (Poligonal 2)
+    const delRes = await deleteOrphanServicos({ supabase: null, items: [servico2] }, db);
+    expect(delRes.deletedCount).toBe(1);
+
+    const fixRes = await reassignOrphanServicos(
+      {
+        supabase: null,
+        items: [servico1],
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        proprietario: "Maria José",
+        selosReferencia: selos,
+      },
+      db,
+    );
+    expect(fixRes.updatedCount).toBe(1);
+
+    const fixedResumo = computeSelosOrcamentoResumo({
+      servicos: await db.servicos_selos.toArray(),
+      selos,
+      areas,
+    });
+    expect(fixedResumo.todosAuditados).toHaveLength(1);
+    expect(fixedResumo.todosAuditados[0].localizacao).toBe("Alto da bica - Passarinho");
+    expect(fixedResumo.todosAuditados[0].construtora).toBe("Elite");
+    expect(fixedResumo.todosAuditados[0].proprietario).toBe("Maria José");
+    expect(fixedResumo.todosAuditados[0].isAcima).toBe(false);
+    expect(fixedResumo.todosAuditados[0].valorFinalTotal).toBe(12000);
   });
 });
 

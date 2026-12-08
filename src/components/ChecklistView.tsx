@@ -22,10 +22,12 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { AreaItem, PoligonalItem, SeloItem } from "../types/checklist";
+import type { AreaItem, PoligonalItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import { db } from "../db/dexieDb";
 import {
   buildLocationActionHref,
   daysElapsedLabel,
+  formatCurrencyBRL,
   formatDateBR,
   normalizeArea,
   normalizeSeal,
@@ -34,6 +36,12 @@ import {
   todayIsoDate,
   uploadSeloPdfToDrive,
 } from "../services/checklistClient";
+import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
+import {
+  SELO_TETO_ORCAMENTO,
+  computeSelosOrcamentoResumo,
+  type SeloOrcamentoAuditado,
+} from "../utils/executiveAnalytics";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
 
@@ -46,6 +54,7 @@ interface ChecklistViewProps {
   selosTodos?: SeloItem[];
   gasUrl?: string;
   isConnected: boolean;
+  syncVersion?: number;
   onRefreshPoligonais: (localizacao: string) => Promise<void>;
   onRefreshSelos: (localizacao: string, poligonal: string) => Promise<void>;
   onCreateCadastro: (payload: {
@@ -112,6 +121,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   selosTodos,
   gasUrl,
   isConnected,
+  syncVersion = 0,
   onRefreshPoligonais,
   onRefreshSelos,
   onCreateCadastro,
@@ -126,6 +136,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   canManageCadastrosAndDeletes = true,
 }) => {
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
+  const [servicosOrcamentoCache, setServicosOrcamentoCache] = useState<ServicoSeloItem[]>([]);
 
   // Search / selection state
   const [construtoraFilter, setConstrutoraFilter] = useState("");
@@ -249,6 +260,58 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     const allowedAreaKeys = new Set(areasByConstrutora.map((a) => normalizeArea(a.nome)));
     return base.filter((s) => allowedAreaKeys.has(normalizeArea(s.localizacao)));
   }, [selosTodos, selosEmAndamento, construtoraFilter, areasByConstrutora]);
+
+  useEffect(() => {
+    let active = true;
+    void db.servicos_selos
+      .toArray()
+      .then((rows) => {
+        if (active) setServicosOrcamentoCache(rows);
+      })
+      .catch(() => {
+        if (active) setServicosOrcamentoCache([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [syncVersion]);
+
+  const orcamentoLookup = useMemo(() => {
+    const exact = new Map<string, SeloOrcamentoAuditado>();
+    const byLocAndSeal = new Map<string, SeloOrcamentoAuditado[]>();
+    if (servicosOrcamentoCache.length === 0) {
+      return { exact, byLocAndSeal };
+    }
+    const selosBase = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    const resumo = computeSelosOrcamentoResumo({
+      servicos: servicosOrcamentoCache,
+      selos: selosBase,
+      areas,
+    });
+    for (const item of resumo.todosAuditados) {
+      const locKey = normalizeArea(item.localizacao);
+      const polyCore = extractPolyCore(item.poligonal) || normalizeText(item.poligonal);
+      const sealKey = normalizeSeal(item.numeroSelo);
+      if (!locKey || !sealKey) continue;
+      exact.set(`${locKey}::${polyCore}::${sealKey}`, item);
+      const lsKey = `${locKey}::${sealKey}`;
+      const list = byLocAndSeal.get(lsKey) || [];
+      list.push(item);
+      byLocAndSeal.set(lsKey, list);
+    }
+    return { exact, byLocAndSeal };
+  }, [servicosOrcamentoCache, selosTodos, selosEmAndamento, areas]);
+
+  const getSeloOrcamentoAudit = (selo: SeloItem): SeloOrcamentoAuditado | null => {
+    const locKey = normalizeArea(selo.localizacao);
+    const sealKey = normalizeSeal(selo.numero_selo);
+    if (!locKey || !sealKey) return null;
+    const polyCore = extractPolyCore(selo.poligonal) || normalizeText(selo.poligonal);
+    const exact = orcamentoLookup.exact.get(`${locKey}::${polyCore}::${sealKey}`);
+    if (exact) return exact;
+    const candidates = orcamentoLookup.byLocAndSeal.get(`${locKey}::${sealKey}`) || [];
+    return candidates.length === 1 ? candidates[0] : null;
+  };
 
   const globalSealMatches = useMemo(
     () =>
@@ -980,6 +1043,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         {globalSealMatches.map(({ selo, construtora }) => {
                           const compTheme = getConstrutoraTheme(construtora);
                           const isOpen = selo.status === "em_andamento";
+                          const orcAudit = getSeloOrcamentoAudit(selo);
                           return (
                             <button
                               key={selo.id}
@@ -1001,6 +1065,17 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                   >
                                     {isOpen ? "Em andamento" : "Finalizado"}
                                   </span>
+                                  {orcAudit && (
+                                    <span
+                                      className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                                        orcAudit.isAcima
+                                          ? "bg-rose-50 text-rose-800 border-rose-200"
+                                          : "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                      }`}
+                                    >
+                                      {orcAudit.isAcima ? "Acima do orçado" : "Conforme"}
+                                    </span>
+                                  )}
                                   {sanitizeExternalUrl(selo.laudo_pdf_url) && (
                                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-bold">
                                       <FileText className="w-2.5 h-2.5" />
@@ -1658,6 +1733,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   <div className="divide-y divide-slate-100">
                     {filteredSelos.slice(0, visibleSealCount).map((selo) => {
                       const elapsed = daysElapsedLabel(selo.data_inicio);
+                      const orcAudit = getSeloOrcamentoAudit(selo);
                       return (
                         <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
                           <div className="flex items-start justify-between gap-3">
@@ -1666,6 +1742,23 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 <span className="text-base font-bold font-mono-tabular text-slate-900">
                                   Selo {selo.numero_selo}
                                 </span>
+                                {orcAudit && (
+                                  <span
+                                    title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                                      orcAudit.isAcima
+                                        ? "border-rose-200 bg-rose-50 text-rose-800"
+                                        : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                    }`}
+                                  >
+                                    <span>
+                                      {orcAudit.isAcima ? "Acima do orçado" : "Conforme"}
+                                    </span>
+                                    <span className="hidden sm:inline font-mono-tabular font-semibold opacity-90">
+                                      · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
+                                    </span>
+                                  </span>
+                                )}
                                 {selo._conflict && (
                                   <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
                                     <AlertTriangle className="w-3 h-3" />
@@ -1976,6 +2069,35 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {(() => {
+              const modalAudit = getSeloOrcamentoAudit(activeSeal);
+              if (!modalAudit) return null;
+              return (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 ${
+                    modalAudit.isAcima
+                      ? "bg-rose-50 border-rose-200 text-rose-900"
+                      : "bg-emerald-50 border-emerald-200 text-emerald-900"
+                  }`}
+                >
+                  <div>
+                    <div className="font-bold">
+                      {modalAudit.isAcima
+                        ? `Acima do orçado (+${formatCurrencyBRL(modalAudit.excedente)})`
+                        : "Conforme (dentro do teto orçamentário)"}
+                    </div>
+                    <div className="font-mono-tabular text-[11px] opacity-90">
+                      Valor final (Col. W): {formatCurrencyBRL(modalAudit.valorFinalTotal)} · Teto:{" "}
+                      {formatCurrencyBRL(SELO_TETO_ORCAMENTO)}
+                    </div>
+                  </div>
+                  <span className="font-mono-tabular font-extrabold text-sm shrink-0">
+                    {modalAudit.percentualTeto.toFixed(1).replace(".", ",")}%
+                  </span>
+                </div>
+              );
+            })()}
 
             <form onSubmit={handleSaveSealModal} className="space-y-4">
               <div className="grid grid-cols-2 gap-3">

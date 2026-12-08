@@ -10,19 +10,23 @@ import {
   ChevronUp,
   Clock,
   Download,
+  Link2,
   MapPin,
   Printer,
   RefreshCw,
   Search,
   Share2,
   SlidersHorizontal,
+  Trash2,
   TrendingUp,
   Wrench,
+  X,
 } from "lucide-react";
 import { computeOfflineResumo, db } from "../db/dexieDb";
 import { useIsDesktop } from "../hooks/useIsDesktop";
 import { getSupabaseClient } from "../lib/supabaseClient";
 import { syncColunaWFromGoogleSheets } from "../services/sheetsImporter";
+import { deleteOrphanServicos, reassignOrphanServicos } from "../services/orphanServicosFix";
 import type {
   AreaItem,
   PoligonalItem,
@@ -35,6 +39,7 @@ import {
   formatCurrencyBRL,
   formatDateBR,
   normalizeArea,
+  normalizeSeal,
   normalizeText,
   todayIsoDate,
 } from "../services/checklistClient";
@@ -43,6 +48,7 @@ import {
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
   SELO_TETO_ORCAMENTO,
+  type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
 import type {
   PrazoPrintOption,
@@ -54,12 +60,14 @@ import { getConstrutoraTheme } from "../utils/construtoraTheme";
 interface ResumoViewProps {
   construtoras: string[];
   areas: AreaItem[];
+  poligonaisPorArea?: Record<string, string[]>;
   poligonaisDetalhadas?: PoligonalItem[];
   selosEmAndamento: SeloItem[];
   selosTodos?: SeloItem[];
   gasUrl?: string;
   isOnline?: boolean;
   isConnected: boolean;
+  canManageDeletes?: boolean;
   syncVersion?: number;
   onOpenSetup: () => void;
   onInspectSeloServicos?: (target: {
@@ -89,12 +97,14 @@ function formatDurationEstimate(days: number): string {
 export const ResumoView: React.FC<ResumoViewProps> = ({
   construtoras,
   areas,
+  poligonaisPorArea = {},
   poligonaisDetalhadas = [],
   selosEmAndamento,
   selosTodos,
   gasUrl,
   isOnline = true,
   isConnected,
+  canManageDeletes = true,
   syncVersion = 0,
   onOpenSetup,
   onInspectSeloServicos,
@@ -140,6 +150,21 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     text: string;
   } | null>(null);
   const autoSyncedColWRef = useRef(false);
+
+  // Inspetor e correção de itens sem localização no Teto Orçamentário
+  const [inspectingAuditGroup, setInspectingAuditGroup] = useState<SeloOrcamentoAuditado | null>(
+    null,
+  );
+  const [selectedOrphanIds, setSelectedOrphanIds] = useState<Set<string>>(new Set());
+  const [fixLocalizacao, setFixLocalizacao] = useState("");
+  const [fixPoligonal, setFixPoligonal] = useState("");
+  const [fixProprietario, setFixProprietario] = useState("");
+  const [fixingOrphans, setFixingOrphans] = useState(false);
+  const [confirmDeleteOrphans, setConfirmDeleteOrphans] = useState(false);
+  const [orphanActionMsg, setOrphanActionMsg] = useState<{
+    type: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
 
   // Garante que no celular a aba de valores nunca seja exibida
   const activeSubTab: ResumoSubTab = !isDesktop && subTab === "teto" ? "geral" : subTab;
@@ -613,6 +638,217 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
   const handlePrintPage = () => {
     window.print();
+  };
+
+  const locMissingCount = useMemo(
+    () => (orcamentoResumo ? orcamentoResumo.todosAuditados.filter((x) => !x.localizacao).length : 0),
+    [orcamentoResumo],
+  );
+
+  const inspectingServicos = useMemo(() => {
+    if (!inspectingAuditGroup) return [];
+    const idSet = new Set(inspectingAuditGroup.servicoIds || []);
+    if (idSet.size > 0) {
+      return allServicosCache.filter((s) => s.id && idSet.has(s.id));
+    }
+    const targetSeal = normalizeSeal(inspectingAuditGroup.numeroSelo);
+    return allServicosCache.filter((s) => {
+      const hasLoc = Boolean(String(s.localizacaoTratada || "").trim());
+      if (hasLoc) return false;
+      const seal = normalizeSeal(s.seloConcatenado || `${s.colunaI || ""}${s.colunaJ || ""}`);
+      return seal === targetSeal;
+    });
+  }, [inspectingAuditGroup, allServicosCache]);
+
+  const allAreasSorted = useMemo(() => {
+    const seen = new Map<string, AreaItem>();
+    for (const a of areas) {
+      const key = normalizeArea(a.nome);
+      if (key && !seen.has(key)) seen.set(key, a);
+    }
+    return Array.from(seen.values()).sort((a, b) =>
+      a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }),
+    );
+  }, [areas]);
+
+  const poligonaisForFixArea = useMemo(() => {
+    if (!fixLocalizacao) return [];
+    const targetLoc = normalizeArea(fixLocalizacao);
+    const set = new Set<string>();
+    for (const p of poligonaisDetalhadas) {
+      if (normalizeArea(p.localizacao) === targetLoc && p.poligonal?.trim()) {
+        set.add(p.poligonal.trim());
+      }
+    }
+    for (const [areaName, polys] of Object.entries(poligonaisPorArea)) {
+      if (normalizeArea(areaName) === targetLoc && Array.isArray(polys)) {
+        for (const poly of polys) {
+          if (poly?.trim()) set.add(poly.trim());
+        }
+      }
+    }
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
+    );
+  }, [fixLocalizacao, poligonaisDetalhadas, poligonaisPorArea]);
+
+  useEffect(() => {
+    if (!fixLocalizacao) {
+      setFixPoligonal("");
+      return;
+    }
+    if (poligonaisForFixArea.length === 1) {
+      setFixPoligonal(poligonaisForFixArea[0]);
+    } else if (!poligonaisForFixArea.includes(fixPoligonal)) {
+      setFixPoligonal(poligonaisForFixArea[0] || "1");
+    }
+  }, [fixLocalizacao, poligonaisForFixArea, fixPoligonal]);
+
+  const openOrphanInspector = (item: SeloOrcamentoAuditado) => {
+    const idSet = new Set(item.servicoIds || []);
+    const matched =
+      idSet.size > 0
+        ? allServicosCache.filter((s) => s.id && idSet.has(s.id))
+        : allServicosCache.filter(
+            (s) =>
+              !String(s.localizacaoTratada || "").trim() &&
+              normalizeSeal(s.seloConcatenado || `${s.colunaI || ""}${s.colunaJ || ""}`) ===
+                normalizeSeal(item.numeroSelo),
+          );
+    setInspectingAuditGroup(item);
+    setSelectedOrphanIds(
+      new Set(matched.map((s) => s.id).filter((id): id is string => Boolean(id))),
+    );
+    setFixLocalizacao(localizacao || "");
+    setFixPoligonal("");
+    setFixProprietario("");
+    setConfirmDeleteOrphans(false);
+    setOrphanActionMsg(null);
+  };
+
+  const toggleOrphanSelection = (id: string) => {
+    setSelectedOrphanIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleToggleAllOrphans = () => {
+    const allIds = inspectingServicos.map((s) => s.id).filter((id): id is string => Boolean(id));
+    if (selectedOrphanIds.size === allIds.length) {
+      setSelectedOrphanIds(new Set());
+    } else {
+      setSelectedOrphanIds(new Set(allIds));
+    }
+  };
+
+  const handleReassignOrphans = async () => {
+    if (fixingOrphans) return;
+    const targets = inspectingServicos.filter((s) => s.id && selectedOrphanIds.has(s.id));
+    if (targets.length === 0) {
+      setOrphanActionMsg({ type: "warning", text: "Selecione ao menos 1 item para vincular." });
+      return;
+    }
+    if (!fixLocalizacao.trim() || !fixPoligonal.trim()) {
+      setOrphanActionMsg({
+        type: "warning",
+        text: "Escolha a localização e a poligonal de destino.",
+      });
+      return;
+    }
+    setFixingOrphans(true);
+    setOrphanActionMsg(null);
+    try {
+      const res = await reassignOrphanServicos({
+        supabase: getSupabaseClient(),
+        items: targets,
+        localizacao: fixLocalizacao,
+        poligonal: fixPoligonal,
+        proprietario: fixProprietario,
+        selosReferencia: selosAtivos,
+      });
+      await loadServicosTeto();
+      const remainingIds = inspectingServicos
+        .filter((s) => s.id && !selectedOrphanIds.has(s.id))
+        .map((s) => s.id!);
+      if (res.failedCount > 0) {
+        setOrphanActionMsg({
+          type: "warning",
+          text: `${res.updatedCount} vinculados, ${res.failedCount} falharam (${res.errors[0] || ""}).`,
+        });
+      } else if (remainingIds.length === 0) {
+        setInspectingAuditGroup(null);
+        setColWMessage({
+          type: "success",
+          text: `${res.updatedCount} itens do Selo ${inspectingAuditGroup?.numeroSelo} vinculados a ${fixLocalizacao} (Pol. ${fixPoligonal}).`,
+        });
+      } else {
+        setInspectingAuditGroup((prev) =>
+          prev ? { ...prev, servicoIds: remainingIds, qtdItens: remainingIds.length } : null,
+        );
+        setSelectedOrphanIds(new Set(remainingIds));
+        setOrphanActionMsg({
+          type: "success",
+          text: `${res.updatedCount} itens vinculados a ${fixLocalizacao} (Pol. ${fixPoligonal}).`,
+        });
+      }
+    } catch (err) {
+      setOrphanActionMsg({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao vincular itens.",
+      });
+    } finally {
+      setFixingOrphans(false);
+    }
+  };
+
+  const handleDeleteOrphans = async () => {
+    if (fixingOrphans || !canManageDeletes) return;
+    const targets = inspectingServicos.filter((s) => s.id && selectedOrphanIds.has(s.id));
+    if (targets.length === 0) return;
+    setFixingOrphans(true);
+    setOrphanActionMsg(null);
+    try {
+      const res = await deleteOrphanServicos({
+        supabase: getSupabaseClient(),
+        items: targets,
+      });
+      await loadServicosTeto();
+      setConfirmDeleteOrphans(false);
+      const remainingIds = inspectingServicos
+        .filter((s) => s.id && !selectedOrphanIds.has(s.id))
+        .map((s) => s.id!);
+      if (res.failedCount > 0) {
+        setOrphanActionMsg({
+          type: "warning",
+          text: `${res.deletedCount} excluídos, ${res.failedCount} falharam (${res.errors[0] || "Permissão de administrador necessária"}).`,
+        });
+      } else if (remainingIds.length === 0) {
+        setInspectingAuditGroup(null);
+        setColWMessage({
+          type: "success",
+          text: `${res.deletedCount} itens órfãos removidos do Selo ${inspectingAuditGroup?.numeroSelo}.`,
+        });
+      } else {
+        setInspectingAuditGroup((prev) =>
+          prev ? { ...prev, servicoIds: remainingIds, qtdItens: remainingIds.length } : null,
+        );
+        setSelectedOrphanIds(new Set(remainingIds));
+        setOrphanActionMsg({
+          type: "success",
+          text: `${res.deletedCount} itens excluídos com sucesso.`,
+        });
+      }
+    } catch (err) {
+      setOrphanActionMsg({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao excluir itens.",
+      });
+    } finally {
+      setFixingOrphans(false);
+    }
   };
 
   return (
@@ -2013,6 +2249,20 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 </div>
               )}
 
+              {locMissingCount > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">
+                      {locMissingCount} {locMissingCount === 1 ? "selo está" : "selos estão"} com "Localização não informada"
+                    </p>
+                    <p className="text-amber-900">
+                      Esses registros vieram da aba de serviços/Excel com número do selo e Coluna W preenchidos, mas sem localização/Coluna G — por isso linhas de áreas diferentes com o mesmo selo acabam somadas juntas. Clique em <strong>Ajustar</strong> na coluna Serviços para ver a origem, vincular à área correta ou excluir duplicados.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
                   <button
@@ -2161,23 +2411,34 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                   {formatDecimal(item.percentualTeto, 1)}%
                                 </span>
                               </td>
-                              {onInspectSeloServicos && (
+                              {(onInspectSeloServicos || !item.localizacao) && (
                                 <td className="py-3 px-3 text-right">
-                                  <button
-                                    type="button"
-                                    disabled={!canInspect}
-                                    onClick={() =>
-                                      onInspectSeloServicos({
-                                        localizacao: item.localizacao,
-                                        poligonal: item.poligonal || "1",
-                                        numeroSelo: item.numeroSelo,
-                                      })
-                                    }
-                                    className="min-h-[34px] px-2.5 rounded-lg border border-violet-200 bg-violet-50/80 hover:bg-violet-100 disabled:opacity-40 text-[#5b21b6] text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-                                  >
-                                    <Wrench className="w-3 h-3" />
-                                    <span>Ver serviços</span>
-                                  </button>
+                                  {item.localizacao ? (
+                                    <button
+                                      type="button"
+                                      disabled={!canInspect}
+                                      onClick={() =>
+                                        onInspectSeloServicos?.({
+                                          localizacao: item.localizacao,
+                                          poligonal: item.poligonal || "1",
+                                          numeroSelo: item.numeroSelo,
+                                        })
+                                      }
+                                      className="min-h-[34px] px-2.5 rounded-lg border border-violet-200 bg-violet-50/80 hover:bg-violet-100 disabled:opacity-40 text-[#5b21b6] text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                    >
+                                      <Wrench className="w-3 h-3" />
+                                      <span>Ver serviços</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => openOrphanInspector(item)}
+                                      className="min-h-[34px] px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                    >
+                                      <AlertTriangle className="w-3 h-3 text-amber-700" />
+                                      <span>Ajustar ({item.qtdItens})</span>
+                                    </button>
+                                  )}
                                 </td>
                               )}
                             </tr>
@@ -2591,6 +2852,259 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
         )}
       </div>
+
+      {/* MODAL DE INSPEÇÃO E CORREÇÃO DE SELOS SEM LOCALIZAÇÃO */}
+      {inspectingAuditGroup && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4 print:hidden">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 bg-amber-50/60">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-950 text-xs font-bold">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Sem localização / Coluna G</span>
+                  </span>
+                  <h3 className="text-base sm:text-lg font-bold text-slate-900 font-mono-tabular">
+                    Selo {inspectingAuditGroup.numeroSelo}
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-600">
+                  {inspectingServicos.length}{" "}
+                  {inspectingServicos.length === 1 ? "linha encontrada" : "linhas encontradas"} no
+                  banco de serviços sem área preenchida (soma atual:{" "}
+                  <strong className="font-mono-tabular text-slate-900">
+                    {formatCurrencyBRL(
+                      inspectingServicos.reduce((sum, s) => {
+                        const raw = s.valorFinal ?? s.colW?.valor;
+                        const n =
+                          typeof raw === "number"
+                            ? raw
+                            : Number(String(raw ?? "").replace(/[^\d.,-]/g, "").replace(",", "."));
+                        return Number.isFinite(n) ? sum + n : sum;
+                      }, 0),
+                    )}
+                  </strong>
+                  ).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectingAuditGroup(null)}
+                aria-label="Fechar"
+                className="min-h-[36px] min-w-[36px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {orphanActionMsg && (
+                <div
+                  className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                    orphanActionMsg.type === "success"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                      : orphanActionMsg.type === "warning"
+                        ? "bg-amber-50 border-amber-200 text-amber-900"
+                        : "bg-rose-50 border-rose-200 text-rose-900"
+                  }`}
+                >
+                  {orphanActionMsg.text}
+                </div>
+              )}
+
+              {/* Formulário para vincular selecionados a Área + Poligonal */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-900">
+                    Vincular itens selecionados ({selectedOrphanIds.size} de {inspectingServicos.length})
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleToggleAllOrphans}
+                    className="text-xs font-semibold text-blue-700 hover:text-blue-800"
+                  >
+                    {selectedOrphanIds.size === inspectingServicos.length
+                      ? "Desmarcar todos"
+                      : "Selecionar todos"}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Localização (Área)
+                    </label>
+                    <select
+                      value={fixLocalizacao}
+                      onChange={(e) => setFixLocalizacao(e.target.value)}
+                      className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-900"
+                    >
+                      <option value="">Selecione a área...</option>
+                      {allAreasSorted.map((a) => (
+                        <option key={a.id || a.nome} value={a.nome}>
+                          {a.nome} ({a.construtora})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Poligonal
+                    </label>
+                    {poligonaisForFixArea.length > 0 ? (
+                      <select
+                        value={fixPoligonal}
+                        onChange={(e) => setFixPoligonal(e.target.value)}
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-900"
+                      >
+                        {poligonaisForFixArea.map((poly) => (
+                          <option key={poly} value={poly}>
+                            Poligonal {poly}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={fixPoligonal}
+                        onChange={(e) => setFixPoligonal(e.target.value)}
+                        placeholder="Ex: 1, 2..."
+                        className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-900"
+                      />
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Proprietário (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={fixProprietario}
+                      onChange={(e) => setFixProprietario(e.target.value)}
+                      placeholder="Manter atual se vazio"
+                      className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-xs text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={fixingOrphans || selectedOrphanIds.size === 0 || !fixLocalizacao}
+                    onClick={() => void handleReassignOrphans()}
+                    className="min-h-[40px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#12553d] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>
+                      {fixingOrphans
+                        ? "Salvando..."
+                        : `Vincular selecionados (${selectedOrphanIds.size})`}
+                    </span>
+                  </button>
+
+                  {canManageDeletes && (
+                    <div className="flex items-center gap-2">
+                      {!confirmDeleteOrphans ? (
+                        <button
+                          type="button"
+                          disabled={fixingOrphans || selectedOrphanIds.size === 0}
+                          onClick={() => setConfirmDeleteOrphans(true)}
+                          className="min-h-[40px] px-3.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-xs font-semibold inline-flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Excluir selecionados</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            disabled={fixingOrphans}
+                            onClick={() => void handleDeleteOrphans()}
+                            className="min-h-[40px] px-3.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-semibold"
+                          >
+                            Confirmar exclusão ({selectedOrphanIds.size})
+                          </button>
+                          <button
+                            type="button"
+                            disabled={fixingOrphans}
+                            onClick={() => setConfirmDeleteOrphans(false)}
+                            className="min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-semibold"
+                          >
+                            Cancelar
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Lista detalhada das linhas encontradas */}
+              {inspectingServicos.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-6">
+                  Nenhum item pendente encontrado para este selo.
+                </p>
+              ) : (
+                <div className="border border-slate-200 rounded-xl overflow-hidden divide-y divide-slate-100">
+                  {inspectingServicos.map((s) => {
+                    const checked = Boolean(s.id && selectedOrphanIds.has(s.id));
+                    const rawVal = s.valorFinal ?? s.colW?.valor;
+                    const numericVal =
+                      typeof rawVal === "number"
+                        ? rawVal
+                        : Number(
+                            String(rawVal ?? "")
+                              .replace(/[^\d.,-]/g, "")
+                              .replace(",", "."),
+                          );
+                    return (
+                      <label
+                        key={s.id || `${s.rowNumber}-${s.colO?.valorFormatado}`}
+                        className={`flex items-start gap-3 p-3 cursor-pointer transition-colors ${
+                          checked ? "bg-blue-50/40" : "hover:bg-slate-50"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => s.id && toggleOrphanSelection(s.id)}
+                          className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700"
+                        />
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {s.colO?.valorFormatado || "Serviço sem descrição"}
+                            </span>
+                            <span className="text-xs font-bold font-mono-tabular text-slate-900 shrink-0">
+                              {Number.isFinite(numericVal)
+                                ? formatCurrencyBRL(numericVal)
+                                : s.colW?.valorFormatado || "—"}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                            <span>Tipo: {s.colM?.valorFormatado || "—"}</span>
+                            <span>Proprietário: {s.proprietario || "—"}</span>
+                            <span>
+                              Origem:{" "}
+                              {s.rowNumber && s.rowNumber > 0
+                                ? `Planilha linha ${s.rowNumber}`
+                                : "Importado / Excel"}
+                            </span>
+                            {s.colunaG && <span>Coluna G: {s.colunaG}</span>}
+                            {s.chaveConcatenada && <span>Chave: {s.chaveConcatenada}</span>}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 };
