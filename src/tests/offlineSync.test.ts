@@ -22,11 +22,16 @@ import {
   createLocalSeloAndEnqueue,
   createLocalServicoSeloAndEnqueue,
   createLocalVistoriaAndEnqueue,
+  deleteLocalSeloAndEnqueue,
   editLocalCadastroAndEnqueue,
   updateLocalSeloAndEnqueue,
   updateLocalServicoSeloAndEnqueue,
 } from "../services/syncEngine";
-import { groupServicosComAlteracao } from "../utils/servicosReportPdf";
+import {
+  deriveUnitPriceFromRow,
+  getItemQtdPrevista,
+  groupServicosComAlteracao,
+} from "../utils/servicosGroup";
 import {
   SELO_TETO_ORCAMENTO,
   computeControlePrazosSelos,
@@ -56,12 +61,29 @@ import {
   sanitizeExternalUrl,
 } from "../services/checklistClient";
 import {
+  buildCatalogoUnitPriceMap,
+  buildSelosFinancialSummaries,
+  computeRowFinancialBreakdown,
+} from "../utils/servicosFinancials";
+import { buildServicosReportWorkbook } from "../utils/servicosReportExcel";
+import { buildServicosReportPdf } from "../utils/servicosReportPdf";
+import {
+  auditSealDuplicatesAndFormatting,
+  formatCanonicalSealNumber,
+} from "../utils/sealCanonical";
+import { unifyAndStandardizeSeals } from "../services/sealUnification";
+import {
   deleteEntireAreaDirect,
   deletePoligonalOrAreaDirect,
 } from "../services/bulkPrevistosSync";
 import { mergeOfficialSheetSeloWithServer } from "../services/sheetsImporter";
 import { buildRecoverableSealDiffs } from "../services/fieldRecovery";
 import { deleteOrphanServicos, reassignOrphanServicos } from "../services/orphanServicosFix";
+import {
+  computeDurationDays,
+  filterAndSortFinalizedSelos,
+  subtractDaysIso,
+} from "../utils/sealListFilter";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -419,6 +441,16 @@ class InMemoryServerMock implements SyncTransport {
           col_q_titulo: item.colQ.titulo,
           col_q_valor: item.colQ.valorFormatado,
         },
+        version: 1,
+      };
+    } else if (params.op_type === "excluir_selo") {
+      const targetId = String(params.payload.id || "");
+      this.selos = this.selos.filter((s) => s.id !== targetId);
+      response = {
+        ok: true,
+        status: "applied",
+        entity_type: "selo",
+        entity_id: targetId,
         version: 1,
       };
     } else {
@@ -2556,7 +2588,519 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(fixedResumo.todosAuditados[0].isAcima).toBe(false);
     expect(fixedResumo.todosAuditados[0].valorFinalTotal).toBe(12000);
   });
+
+  it("calcula preço unitário e quantidade prevista no modo PC para Unidade+Quantidade+Col W e Qtd+Total", () => {
+    const baseItem = {
+      id: "unit-test-1",
+      rowNumber: 15,
+      colunaG: "2 - Rua Vasco da gama",
+      poligonalTratada: "2",
+      localizacaoTratada: "Rua Vasco da gama",
+      proprietario: "Ana Clara",
+      colunaI: "H",
+      colunaJ: "6",
+      seloConcatenado: "H6",
+      chaveConcatenada: "Rua Vasco da gama|2|H6",
+      colM: { coluna: "M", titulo: "Tipo de serviço", valor: "FACHADA", valorFormatado: "FACHADA" },
+      colO: {
+        coluna: "O",
+        titulo: "Serviço",
+        valor: "PLACA DE IDENTIFICAÇÃO",
+        valorFormatado: "PLACA DE IDENTIFICAÇÃO",
+      },
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+    };
+
+    const rowUnidade: ServicoSeloItem = {
+      ...baseItem,
+      colP: { coluna: "P", titulo: "Unidade medida", valor: "UN", valorFormatado: "UN" },
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: "1", valorFormatado: "1" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 26.49, valorFormatado: "R$ 26,49" },
+      valorFinal: 26.49,
+    };
+    expect(getItemQtdPrevista(rowUnidade)).toBe(1);
+    expect(deriveUnitPriceFromRow(rowUnidade)).toBe(26.49);
+
+    const rowM2ComAdicao: ServicoSeloItem = {
+      ...baseItem,
+      id: "unit-test-2",
+      colP: { coluna: "P", titulo: "Unidade medida", valor: "M²", valorFormatado: "M²" },
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: "35", valorFormatado: "35" },
+      adicao: 5,
+      supressao: 0,
+      colW: { coluna: "W", titulo: "Valor final", valor: 281.6, valorFormatado: "R$ 281,60" },
+      valorFinal: 281.6,
+    };
+    expect(getItemQtdPrevista(rowM2ComAdicao)).toBe(35);
+    expect(deriveUnitPriceFromRow(rowM2ComAdicao)).toBe(7.04);
+
+    const rowClassica: ServicoSeloItem = {
+      ...baseItem,
+      id: "unit-test-3",
+      colP: { coluna: "P", titulo: "Qtd", valor: 10, valorFormatado: "10,00" },
+      colQ: { coluna: "Q", titulo: "Total", valor: 500, valorFormatado: "R$ 500,00" },
+      valorFinal: 500,
+    };
+    expect(getItemQtdPrevista(rowClassica)).toBe(10);
+    expect(deriveUnitPriceFromRow(rowClassica)).toBe(50);
+  });
+
+  it("calcula Valor Original vs Valor c/ Adição/Supressão, Excel com fórmulas e PDF multi-selos", () => {
+    const catalogoMap = buildCatalogoUnitPriceMap(
+      [
+        { tipo: "FACHADA", descricao: "CHAPISCO", unidade: "M²", valorUnitario: 25 },
+        { tipo: "ELÉTRICA", descricao: "TOMADA DUPLA", unidade: "UN", valorUnitario: 80 },
+      ],
+      [],
+    );
+
+    const rows: ServicoSeloItem[] = [
+      {
+        id: "r1",
+        rowNumber: 10,
+        colunaG: "2 - Alto da bica",
+        poligonalTratada: "2",
+        localizacaoTratada: "Alto da bica",
+        proprietario: "João Silva",
+        colunaI: "A",
+        colunaJ: "02",
+        seloConcatenado: "A02",
+        chaveConcatenada: "2|Alto da bica|A02",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: 100, valorFormatado: "100" },
+        colQ: { coluna: "Q", titulo: "Total", valor: 2500, valorFormatado: "R$ 2.500,00" },
+        colW: { coluna: "W", titulo: "Valor final", valor: 2500, valorFormatado: "R$ 2.500,00" },
+        valorFinal: 2500,
+        adicao: 10,
+        adicaoTitulo: "Adição",
+        supressao: 4,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "09/12/2026",
+        logRegistro: "Adição +10 / Supressão -4",
+        _pending: true,
+      },
+      {
+        id: "r2",
+        rowNumber: 0,
+        colunaG: "2 - Alto da bica",
+        poligonalTratada: "2",
+        localizacaoTratada: "Alto da bica",
+        proprietario: "João Silva",
+        colunaI: "A",
+        colunaJ: "02",
+        seloConcatenado: "A02",
+        chaveConcatenada: "2|Alto da bica|A02",
+        colM: { coluna: "M", titulo: "Tipo", valor: "ELÉTRICA", valorFormatado: "ELÉTRICA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "TOMADA DUPLA", valorFormatado: "TOMADA DUPLA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: 0, valorFormatado: "0" },
+        colQ: { coluna: "Q", titulo: "Total", valor: 0, valorFormatado: "R$ 0,00" },
+        adicao: 3,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "09/12/2026",
+        logRegistro: "Novo serviço no app",
+        _pending: true,
+      },
+    ];
+
+    const bd = computeRowFinancialBreakdown(rows[0], catalogoMap);
+    expect(bd.valorOriginal).toBe(2500);
+    expect(bd.valorAdicao).toBe(250);
+    expect(bd.valorSupressao).toBe(100);
+    expect(bd.valorFinalCalculado).toBe(2650);
+
+    const rowUnchanged: ServicoSeloItem = {
+      id: "r3-unchanged",
+      rowNumber: 25,
+      colunaG: "2 - Alto da bica",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica",
+      proprietario: "Maria Sem Alteração",
+      colunaI: "B",
+      colunaJ: "01",
+      seloConcatenado: "B01",
+      chaveConcatenada: "2|Alto da bica|B01",
+      colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+      colP: { coluna: "P", titulo: "Qtd", valor: 10, valorFormatado: "10" },
+      colQ: { coluna: "Q", titulo: "Total", valor: 250, valorFormatado: "R$ 250,00" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 250, valorFormatado: "R$ 250,00" },
+      valorFinal: 250,
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+    };
+
+    const summaries = buildSelosFinancialSummaries({
+      servicos: [...rows, rowUnchanged],
+      catalogoUnitPriceMap: catalogoMap,
+      areas: [{ id: "a1", nome: "Alto da bica", construtora: "Elite", version: 1 }],
+    });
+    expect(summaries).toHaveLength(2);
+    const seloAlterado = summaries.find((s) => s.numeroSelo === "A02")!;
+    expect(seloAlterado.valorOriginalTotal).toBe(2500);
+    expect(seloAlterado.valorAdicoesTotal).toBe(490);
+    expect(seloAlterado.valorSupressoesTotal).toBe(100);
+    expect(seloAlterado.valorFinalCalculadoTotal).toBe(2890);
+
+    const wbPc = buildServicosReportWorkbook({
+      selosSummaries: summaries,
+      somenteQuantidades: false,
+    });
+    expect(wbPc.SheetNames).toEqual([
+      "Resumo da Obra",
+      "Composição por Selo",
+      "Adições e Supressões",
+    ]);
+    const wsResumo = wbPc.Sheets["Resumo da Obra"];
+    // Apenas A02 deve constar; B01 (sem alteração) fica fora e a linha 7 é o total da obra
+    expect(wsResumo["A6"]?.v).toBe("A02");
+    expect(String(wsResumo["A7"]?.v)).toContain("VALOR FINAL DA OBRA");
+    expect(wsResumo["F6"]?.f).toContain("'Composição por Selo'!");
+    expect(wsResumo["I6"]?.f).toBe("MAX(0,F6+G6-H6)");
+    expect(wsResumo["K6"]?.f).toBe('IF(I6>$B$3,"Acima do orçado","Conforme")');
+    expect(wsResumo["I7"]?.f).toBe("SUM(I6:I6)");
+
+    const wsComp = wbPc.Sheets["Composição por Selo"];
+    expect(String(wsComp["A4"]?.v)).toContain("SELO A02");
+    expect(wsComp["L8"]?.f).toBe("MAX(0,F8+H8-J8)");
+
+    const wbMob = buildServicosReportWorkbook({
+      selosSummaries: summaries,
+      somenteQuantidades: true,
+    });
+    expect(wbMob.SheetNames).toEqual(["Adições e Supressões"]);
+    expect(wbMob.Sheets["Adições e Supressões"]["L5"]?.f).toBe("MAX(0,I5+J5-K5)");
+
+    const pdf = buildServicosReportPdf({
+      groups: groupServicosComAlteracao([...rows, rowUnchanged]),
+      filtroResumo: "Multi-selos",
+      selosSummaries: summaries,
+      includeFinancials: true,
+    });
+    expect(pdf.blob.size).toBeGreaterThan(500);
+  });
+
+  it("padroniza selos (A2 -> A02), bloqueia duplicados mesmo finalizados e unifica registros existentes", async () => {
+    expect(formatCanonicalSealNumber("a 2", "pad2")).toBe("A02");
+    expect(formatCanonicalSealNumber("E6", "pad2")).toBe("E06");
+    expect(formatCanonicalSealNumber("A02", "strip0")).toBe("A2");
+
+    const { db, engine } = makeTestHarness();
+    await db.areas.put(toAreaRecord({ id: "area-el", nome: "Alto da bica", construtora: "Elite", version: 1 }));
+
+    const created = await createLocalSeloAndEnqueue(db, engine, {
+      numero_selo: "A2",
+      localizacao: "Alto da bica",
+      poligonal: "1",
+      data_inicio: "2026-12-01",
+    });
+    expect(created.numero_selo).toBe("A02");
+
+    await updateLocalSeloAndEnqueue(db, engine, created, {
+      data_inicio: "2026-12-01",
+      data_fim: "2026-12-05",
+      pendencia: "",
+    });
+    await expect(
+      createLocalSeloAndEnqueue(db, engine, {
+        numero_selo: "a 2",
+        localizacao: "Alto da bica",
+        poligonal: "1",
+        data_inicio: "2026-12-08",
+      }),
+    ).rejects.toThrow(/já está cadastrado/i);
+
+    const testDb = createChecklistDb(`unify_test_${Math.random()}`);
+    await testDb.selos.bulkPut([
+      toSeloRecord({
+        id: "dup-a2",
+        numero_selo: "A2",
+        localizacao: "Vasco da Gama",
+        poligonal: "2",
+        data_inicio: "2026-10-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "Calha",
+        version: 1,
+      }),
+      toSeloRecord({
+        id: "prim-a02",
+        numero_selo: "A02",
+        localizacao: "Vasco da Gama",
+        poligonal: "2",
+        data_inicio: "2026-10-05",
+        data_fim: "2026-11-10",
+        status: "finalizado",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/laudo/view",
+        version: 2,
+      }),
+      toSeloRecord({
+        id: "single-e6",
+        numero_selo: "E6",
+        localizacao: "Vasco da Gama",
+        poligonal: "2",
+        data_inicio: "2026-10-23",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        version: 1,
+      }),
+    ]);
+    await testDb.servicos_selos.put(
+      toServicoSeloRecord({
+        id: "srv-a2",
+        selo_id: "dup-a2",
+        rowNumber: 20,
+        colunaG: "2 - Vasco da Gama",
+        poligonalTratada: "2",
+        localizacaoTratada: "Vasco da Gama",
+        proprietario: "Carlos",
+        colunaI: "A",
+        colunaJ: "2",
+        seloConcatenado: "A2",
+        chaveConcatenada: "2|Vasco da Gama|A2",
+        colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PINTURA", valorFormatado: "PINTURA" },
+        colP: { coluna: "P", titulo: "Qtd", valor: 10, valorFormatado: "10" },
+        colQ: { coluna: "Q", titulo: "Total", valor: 100, valorFormatado: "100" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      }),
+    );
+
+    const selosAll = await testDb.selos.toArray();
+    const servsAll = await testDb.servicos_selos.toArray();
+    const audit = auditSealDuplicatesAndFormatting({
+      selos: selosAll,
+      servicos: servsAll,
+      style: "pad2",
+    });
+    expect(audit.duplicateGroups).toHaveLength(1);
+    expect(audit.duplicateGroups[0].primary.id).toBe("prim-a02");
+    expect(audit.duplicateGroups[0].mergedPayload.data_inicio).toBe("2026-10-01");
+    expect(audit.duplicateGroups[0].mergedPayload.pendencia).toBe("Calha");
+    expect(audit.formatFixes).toHaveLength(1);
+    expect(audit.formatFixes[0].targetNumero).toBe("E06");
+
+    const unified = await unifyAndStandardizeSeals({
+      supabase: null,
+      targetDb: testDb,
+      audit,
+      selectedDuplicateKeys: new Set(audit.duplicateGroups.map((g) => g.key)),
+      standardizeSingleSeals: true,
+      servicosPool: servsAll,
+    });
+    expect(unified.unifiedGroupsCount).toBe(1);
+    expect(unified.removedDuplicatesCount).toBe(1);
+    expect(unified.standardizedSelosCount).toBe(1);
+    expect(unified.updatedServicosCount).toBe(1);
+
+    const remainingSelos = await testDb.selos.toArray();
+    expect(remainingSelos.map((s) => s.numero_selo).sort()).toEqual(["A02", "E06"]);
+    const updatedSrv = await testDb.servicos_selos.get("srv-a2");
+    expect(updatedSrv?.selo_id).toBe("prim-a02");
+    expect(updatedSrv?.seloConcatenado).toBe("A02");
+    expect(updatedSrv?.colunaJ).toBe("02");
+  });
+
+  it("filtra e ordena selos finalizados na janela de 60 dias e sinaliza resultados mais antigos", () => {
+    expect(subtractDaysIso("2026-12-10", 60)).toBe("2026-10-11");
+    expect(computeDurationDays("2026-11-01", "2026-11-10")).toBe(9);
+
+    const selos: SeloItem[] = [
+      {
+        id: "f-recente",
+        numero_selo: "A10",
+        localizacao: "Alto da bica",
+        poligonal: "1",
+        data_inicio: "2026-11-10",
+        data_fim: "2026-12-01",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "f-limite",
+        numero_selo: "A02",
+        localizacao: "Alto da bica",
+        poligonal: "1",
+        data_inicio: "2026-09-20",
+        data_fim: "2026-10-11",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "f-antigo",
+        numero_selo: "B55",
+        localizacao: "Alto da bica",
+        poligonal: "1",
+        data_inicio: "2026-08-01",
+        data_fim: "2026-09-15",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "aberto",
+        numero_selo: "B55",
+        localizacao: "Alto da bica",
+        poligonal: "1",
+        data_inicio: "2026-12-05",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const res60 = filterAndSortFinalizedSelos({
+      selos,
+      localizacao: "Alto da bica",
+      poligonal: "1",
+      period: "60d",
+      sort: "fim-desc",
+      referenceDateIso: "2026-12-10",
+      daysWindow: 60,
+    });
+    expect(res60.totalInPoligonal).toBe(3);
+    expect(res60.withinWindowCount).toBe(2);
+    expect(res60.items.map((s) => s.id)).toEqual(["f-recente", "f-limite"]);
+
+    const buscaAntigo = filterAndSortFinalizedSelos({
+      selos,
+      localizacao: "Alto da bica",
+      poligonal: "1",
+      seloFilter: "B55",
+      period: "60d",
+      sort: "fim-desc",
+      referenceDateIso: "2026-12-10",
+      daysWindow: 60,
+    });
+    expect(buscaAntigo.items).toHaveLength(0);
+    expect(buscaAntigo.olderMatchedCount).toBe(1);
+
+    const resTodos = filterAndSortFinalizedSelos({
+      selos,
+      localizacao: "Alto da bica",
+      poligonal: "1",
+      period: "todos",
+      sort: "alfabetica",
+      referenceDateIso: "2026-12-10",
+    });
+    expect(resTodos.items.map((s) => s.numero_selo)).toEqual(["A02", "A10", "B55"]);
+  });
+
+  it("espelha criar_selo, atualizar_selo, excluir_selo e registrar_vistoria para o Google Sheets e preserva legacy_id", async () => {
+    const db = createChecklistDb(`mirror_sheets_${Math.random()}`);
+    const server = new InMemoryServerMock();
+    const legacyUpdates: Array<{ id: string; legacyId: string }> = [];
+    const transportWithLegacy: SyncTransport = {
+      applyOperation: (params) => server.applyOperation(params),
+      pullAll: (options) => server.pullAll(options),
+      async updateSeloLegacyId(id, legacyId) {
+        legacyUpdates.push({ id, legacyId });
+        const target = server.selos.find((s) => s.id === id);
+        if (target) target.legacy_id = legacyId;
+      },
+    };
+
+    const calls: string[] = [];
+    const engine = new OfflineFirstSyncEngine({
+      db,
+      getTransport: () => transportWithLegacy,
+      isOnline: () => true,
+      getGasUrl: () => "https://script.google.com/macros/s/fake-deployment-id/exec",
+      mirrorCreateSeloToSheets: async (payload) => {
+        calls.push(`createSelo:${payload.numero_selo}`);
+        return {
+          id: "sheet-row-77",
+          numero_selo: payload.numero_selo,
+          localizacao: payload.localizacao,
+          poligonal: payload.poligonal,
+          data_inicio: payload.data_inicio,
+          data_fim: null,
+          status: "em_andamento",
+          pendencia: "",
+        };
+      },
+      mirrorUpdateSeloToSheets: async (sheetId, payload) => {
+        calls.push(`updateSelo:${sheetId}:${payload.data_fim ?? ""}`);
+        return {
+          id: sheetId,
+          numero_selo: "A05",
+          localizacao: "Alto da bica",
+          poligonal: "2",
+          data_inicio: payload.data_inicio,
+          data_fim: payload.data_fim,
+          status: payload.data_fim ? "finalizado" : "em_andamento",
+          pendencia: payload.pendencia,
+        };
+      },
+      mirrorDeleteSeloToSheets: async (sheetId) => {
+        calls.push(`deleteSelo:${sheetId}`);
+      },
+      mirrorCreateVistoriaToSheets: async (payload) => {
+        calls.push(`createVistoria:${payload.localizacao}:${payload.efetivo}`);
+      },
+    });
+
+    await db.areas.put(toAreaRecord({ id: "a1", nome: "Alto da bica", construtora: "Elite", version: 1 }));
+    server.areas.push({ id: "a1", nome: "Alto da bica", construtora: "Elite", version: 1 });
+
+    const selo = await createLocalSeloAndEnqueue(db, engine, {
+      numero_selo: "A5",
+      localizacao: "Alto da bica",
+      poligonal: "2",
+      data_inicio: "2026-12-01",
+    });
+    await engine.syncNow({ skipPull: true });
+
+    const storedAfterCreate = await db.selos.get(selo.id);
+    expect(storedAfterCreate?.legacy_id).toBe("sheet-row-77");
+    expect(legacyUpdates).toEqual([{ id: selo.id, legacyId: "sheet-row-77" }]);
+
+    await updateLocalSeloAndEnqueue(db, engine, storedAfterCreate!, {
+      data_inicio: "2026-12-01",
+      data_fim: "2026-12-09",
+      pendencia: "Conferido",
+    });
+    await engine.syncNow({ skipPull: true });
+    await createLocalVistoriaAndEnqueue(db, engine, {
+      localizacao: "Alto da bica",
+      poligonal: "2",
+      data_visitoria: "2026-12-09",
+      efetivo: 6,
+    });
+    await engine.syncNow({ skipPull: true });
+
+    const storedAfterFinish = await db.selos.get(selo.id);
+    await deleteLocalSeloAndEnqueue(db, engine, storedAfterFinish!);
+    await engine.syncNow({ skipPull: true });
+
+    expect(calls).toEqual([
+      "createSelo:A05",
+      "updateSelo:sheet-row-77:2026-12-09",
+      "createVistoria:Alto da bica:6",
+      "deleteSelo:sheet-row-77",
+    ]);
+    const finalStatus = await engine.getStatus();
+    expect(finalStatus.sheetsMirrorWarning).toBeNull();
+  });
 });
+
 
 
 

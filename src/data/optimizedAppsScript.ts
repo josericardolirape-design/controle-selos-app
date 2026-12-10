@@ -1,5 +1,5 @@
-// Código otimizado do Google Apps Script (v2) — compatível 100% com a planilha atual
-// e com o link antigo, mas sem o delay no celular e com correções de fuso/proteção.
+// Código otimizado do Google Apps Script (v2.10) — compatível 100% com a planilha atual
+// com laudos PDF no Drive, Coluna W, catálogo e quantidades previstas na aba Poligonais.
 
 export const OPTIMIZED_APPS_SCRIPT_CODE = `const SELOS_HEADERS = [
   "id",
@@ -327,7 +327,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.9-drive-pdf",
+      version: "2.10-drive-pdf",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
       supportsDrivePdfUpload: true,
@@ -389,7 +389,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosTodos: allSelos,
       supportsServicosSelos: true,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.9-drive-pdf",
+      versaoScript: "2.10-drive-pdf",
     };
   }
 
@@ -922,6 +922,7 @@ function ensureSinglePolygon_(data, localizacao, poligonal, now) {
     id: Utilities.getUuid(),
     localizacao,
     poligonal,
+    qtd_selos_previstos: "",
     criado_em: now,
     atualizado_em: now,
   });
@@ -1090,6 +1091,7 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
   let sheet = spreadsheet.getSheetByName("Poligonais");
   if (!sheet) return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
 
+  const lastRow = sheet.getLastRow();
   const width = Math.max(POLIGONAIS_HEADERS.length, LEGACY_POLIGONAIS_HEADERS.length, sheet.getLastColumn());
   const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((v) => String(v).trim());
   if (current.every((v) => v === "")) return ensureSheet_(spreadsheet, "Poligonais", POLIGONAIS_HEADERS);
@@ -1097,7 +1099,7 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
   const normCurrent = current.map((h) => normalizeArea_(h).replace(/\\s+/g, "_"));
   const expectedPrefix = POLIGONAIS_HEADERS.every(
     (header, index) => normCurrent[index] === normalizeArea_(header).replace(/\\s+/g, "_"),
-  );
+  ) && normCurrent.slice(POLIGONAIS_HEADERS.length).every((v) => !v);
   if (expectedPrefix) {
     sheet.setFrozenRows(1);
     return sheet;
@@ -1105,7 +1107,7 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
 
   const isLegacy = LEGACY_POLIGONAIS_HEADERS.every(
     (header, index) => normCurrent[index] === normalizeArea_(header).replace(/\\s+/g, "_"),
-  );
+  ) && normCurrent.slice(LEGACY_POLIGONAIS_HEADERS.length).every((v) => !v);
   if (isLegacy) {
     const polys = readRows_(sheet, LEGACY_POLIGONAIS_HEADERS, tz);
     for (const poly of polys) poly.qtd_selos_previstos = "";
@@ -1118,8 +1120,12 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
   normCurrent.forEach((h, idx) => {
     if (h && !headerIndex.has(h)) headerIndex.set(h, idx);
   });
-  if (headerIndex.has("localizacao") && headerIndex.has("poligonal")) {
-    const lastRow = sheet.getLastRow();
+  const locKeys = ["localizacao", "local", "area", "obra"];
+  const polyKeys = ["poligonal", "poligonais", "quadra", "trecho"];
+  const hasLocCol = locKeys.some((k) => headerIndex.has(k));
+  const hasPolyCol = polyKeys.some((k) => headerIndex.has(k));
+
+  if (hasLocCol && hasPolyCol) {
     const values = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, width).getValues() : [];
     const now = new Date().toISOString();
     const polys = [];
@@ -1132,21 +1138,35 @@ function ensurePoligonaisSheet_(spreadsheet, tz) {
         }
         return "";
       };
-      const loc = String(getVal(["localizacao", "area", "obra"])).replace(/\\s+/g, " ").trim();
-      const poly = String(getVal(["poligonal"])).replace(/\\s+/g, " ").trim();
+      const loc = String(getVal(locKeys)).replace(/\\s+/g, " ").trim();
+      const poly = String(getVal(polyKeys)).replace(/\\s+/g, " ").trim();
       if (!loc || !poly) continue;
       const id = String(getVal(["id"])).trim() || Utilities.getUuid();
-      const prevRaw = getVal(["qtd_selos_previstos", "selos_previstos", "previstos", "qtd_previstos"]);
+      const prevRaw = getVal([
+        "qtd_selos_previstos",
+        "selos_previstos",
+        "previstos",
+        "qtd_previstos",
+        "qtd_selos",
+        "quantidade_prevista",
+      ]);
       polys.push({
         id,
         localizacao: loc,
         poligonal: poly,
         qtd_selos_previstos: prevRaw === null || prevRaw === undefined ? "" : prevRaw,
-        criado_em: getVal(["criado_em"]) || now,
-        atualizado_em: getVal(["atualizado_em", "criado_em"]) || now,
+        criado_em: getVal(["criado_em", "created_at"]) || now,
+        atualizado_em: getVal(["atualizado_em", "updated_at", "criado_em", "created_at"]) || now,
       });
     }
     writeRows_(sheet, POLIGONAIS_HEADERS, polys);
+    sheet.setFrozenRows(1);
+    return sheet;
+  }
+
+  if (lastRow <= 1) {
+    sheet.getRange(1, 1, 1, width).clearContent();
+    sheet.getRange(1, 1, 1, POLIGONAIS_HEADERS.length).setValues([POLIGONAIS_HEADERS]);
     sheet.setFrozenRows(1);
     return sheet;
   }
@@ -2220,7 +2240,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.9-drive-pdf",
+      versaoScript: "2.10-drive-pdf",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2274,7 +2294,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 5,
-    versaoScript: "2.9-drive-pdf",
+    versaoScript: "2.10-drive-pdf",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",

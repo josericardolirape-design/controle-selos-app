@@ -16,14 +16,19 @@ import {
   toVistoriaRecord,
 } from "../db/dexieDb";
 import {
+  GasApiError,
   createCadastroSheetRow,
+  createSeloSheetRow,
   createServicoSeloRow,
+  createVistoriaSheetRow,
+  deleteSeloSheetRow,
   editCadastroSheetRow,
   isValidGasUrl,
   normalizeArea,
   normalizeSeal,
   normalizeText,
   parseMoneyValue,
+  updateSeloSheetRow,
   updateServicoSeloRow,
 } from "./checklistClient";
 import type {
@@ -35,6 +40,7 @@ import type {
   SyncOutboxItem,
   SyncStatusState,
 } from "../types/checklist";
+import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 
 export interface SyncRpcResponse {
   ok: boolean;
@@ -98,6 +104,7 @@ export interface SyncTransport {
   }): Promise<SyncRpcResponse>;
   pullAll(options?: RemotePullOptions): Promise<RemotePullPayload>;
   updateServicoLegacyRowNumber?(id: string, rowNumber: number): Promise<void>;
+  updateSeloLegacyId?(id: string, legacyId: string): Promise<void>;
 }
 
 function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem {
@@ -437,6 +444,20 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
         // não bloqueia caso ocorra conflito de concorrência no link da linha
       }
     },
+
+    async updateSeloLegacyId(id: string, legacyId: string) {
+      const cleanLegacy = String(legacyId || "").trim();
+      if (!id || !cleanLegacy) return;
+      try {
+        await client
+          .from("selos")
+          .update({ legacy_id: cleanLegacy })
+          .eq("id", id)
+          .is("legacy_id", null);
+      } catch {
+        // não bloqueia caso ocorra falha ao vincular legacy_id
+      }
+    },
   };
 }
 
@@ -462,6 +483,10 @@ export async function saveSharedGasUrlToSupabase(
 
 export type MirrorCreateServicoFn = typeof createServicoSeloRow;
 export type MirrorUpdateServicoFn = typeof updateServicoSeloRow;
+export type MirrorCreateSeloFn = typeof createSeloSheetRow;
+export type MirrorUpdateSeloFn = typeof updateSeloSheetRow;
+export type MirrorDeleteSeloFn = typeof deleteSeloSheetRow;
+export type MirrorCreateVistoriaFn = typeof createVistoriaSheetRow;
 
 export class OfflineFirstSyncEngine {
   private readonly targetDb: ChecklistDexieDB;
@@ -472,6 +497,10 @@ export class OfflineFirstSyncEngine {
   private readonly onMissingRemoteGasUrl?: () => void;
   private readonly mirrorCreateServicoFn: MirrorCreateServicoFn;
   private readonly mirrorUpdateServicoFn: MirrorUpdateServicoFn;
+  private readonly mirrorCreateSeloFn: MirrorCreateSeloFn;
+  private readonly mirrorUpdateSeloFn: MirrorUpdateSeloFn;
+  private readonly mirrorDeleteSeloFn: MirrorDeleteSeloFn;
+  private readonly mirrorCreateVistoriaFn: MirrorCreateVistoriaFn;
   private readonly listeners = new Set<() => void>();
   private isSyncing = false;
   private lastError: string | null = null;
@@ -488,6 +517,10 @@ export class OfflineFirstSyncEngine {
     onMissingRemoteGasUrl?: () => void;
     mirrorCreateServicoToSheets?: MirrorCreateServicoFn;
     mirrorUpdateServicoToSheets?: MirrorUpdateServicoFn;
+    mirrorCreateSeloToSheets?: MirrorCreateSeloFn;
+    mirrorUpdateSeloToSheets?: MirrorUpdateSeloFn;
+    mirrorDeleteSeloToSheets?: MirrorDeleteSeloFn;
+    mirrorCreateVistoriaToSheets?: MirrorCreateVistoriaFn;
   }) {
     this.targetDb = options.db;
     this.getTransport = options.getTransport;
@@ -499,6 +532,10 @@ export class OfflineFirstSyncEngine {
     this.onMissingRemoteGasUrl = options.onMissingRemoteGasUrl;
     this.mirrorCreateServicoFn = options.mirrorCreateServicoToSheets || createServicoSeloRow;
     this.mirrorUpdateServicoFn = options.mirrorUpdateServicoToSheets || updateServicoSeloRow;
+    this.mirrorCreateSeloFn = options.mirrorCreateSeloToSheets || createSeloSheetRow;
+    this.mirrorUpdateSeloFn = options.mirrorUpdateSeloToSheets || updateSeloSheetRow;
+    this.mirrorDeleteSeloFn = options.mirrorDeleteSeloToSheets || deleteSeloSheetRow;
+    this.mirrorCreateVistoriaFn = options.mirrorCreateVistoriaToSheets || createVistoriaSheetRow;
   }
 
   subscribe(listener: () => void): () => void {
@@ -670,6 +707,12 @@ export class OfflineFirstSyncEngine {
       await this.targetDb.selos.put(
         toSeloRecord({
           id: String(s.id),
+          legacy_id:
+            "legacy_id" in s
+              ? s.legacy_id
+                ? String(s.legacy_id)
+                : null
+              : existingLocalSelo?.legacy_id ?? null,
           area_id: s.area_id ? String(s.area_id) : null,
           numero_selo: String(s.numero_selo),
           localizacao: String(s.localizacao),
@@ -1072,17 +1115,45 @@ export class OfflineFirstSyncEngine {
     return this.getStatus();
   }
 
+  private async ensureAreaInSheet(
+    localizacao: string,
+    poligonal: string,
+    gasUrl: string,
+  ): Promise<void> {
+    const cleanLoc = localizacao.trim();
+    const cleanPoly = poligonal.trim();
+    if (!cleanLoc || !cleanPoly) return;
+    const area = await this.targetDb.areas
+      .where("nome_normalizado")
+      .equals(normalizeArea(cleanLoc))
+      .first();
+    await createCadastroSheetRow(
+      {
+        localizacao: area?.nome || cleanLoc,
+        poligonal: cleanPoly,
+        construtora: area?.construtora || "Sem construtora",
+      },
+      gasUrl,
+    );
+  }
+
   private async mirrorServicoToGoogleSheets(
     op: SyncOutboxItem,
     res: SyncRpcResponse,
     transport: SyncTransport,
   ): Promise<void> {
+    if (!res.ok || res.status !== "applied" || res.deduplicated || !this.getGasUrl) {
+      return;
+    }
+
+    const gasUrl = (this.getGasUrl() || "").trim();
+    if (!gasUrl || !isValidGasUrl(gasUrl)) {
+      this.sheetsMirrorWarning =
+        "Gravado no Supabase, mas o link /exec do Google Sheets não está configurado para atualização automática.";
+      return;
+    }
+
     if (op.op_type === "criar_cadastro" || op.op_type === "editar_cadastro") {
-      if (!res.ok || res.status !== "applied" || res.deduplicated || !this.getGasUrl) {
-        return;
-      }
-      const gasUrl = (this.getGasUrl() || "").trim();
-      if (!gasUrl || !isValidGasUrl(gasUrl)) return;
       try {
         if (op.op_type === "criar_cadastro") {
           await createCadastroSheetRow(
@@ -1116,8 +1187,197 @@ export class OfflineFirstSyncEngine {
             gasUrl,
           );
         }
-      } catch {
-        // Espelho de cadastro na planilha é best-effort e não bloqueia a fila do Supabase
+        this.sheetsMirrorWarning = null;
+      } catch (mirrorErr) {
+        const msg =
+          mirrorErr instanceof Error
+            ? mirrorErr.message
+            : "Não foi possível atualizar o cadastro no Google Sheets.";
+        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+      }
+      return;
+    }
+
+    if (op.op_type === "registrar_vistoria") {
+      const vistLoc = String(res.vistoria?.localizacao || op.payload.localizacao || "").trim();
+      const vistPoly = String(res.vistoria?.poligonal || op.payload.poligonal || "").trim();
+      const vistData = String(res.vistoria?.data_visitoria || op.payload.data_visitoria || "").trim();
+      const vistEfetivo = Number(res.vistoria?.efetivo ?? op.payload.efetivo ?? 0);
+      if (!vistLoc || !vistPoly || !vistData || !Number.isFinite(vistEfetivo) || vistEfetivo <= 0) {
+        return;
+      }
+      try {
+        try {
+          await this.mirrorCreateVistoriaFn(
+            {
+              localizacao: vistLoc,
+              poligonal: vistPoly,
+              data_visitoria: vistData,
+              efetivo: Math.round(vistEfetivo),
+            },
+            gasUrl,
+          );
+        } catch (err) {
+          if (err instanceof GasApiError && err.code === "area_nao_encontrada") {
+            await this.ensureAreaInSheet(vistLoc, vistPoly, gasUrl);
+            await this.mirrorCreateVistoriaFn(
+              {
+                localizacao: vistLoc,
+                poligonal: vistPoly,
+                data_visitoria: vistData,
+                efetivo: Math.round(vistEfetivo),
+              },
+              gasUrl,
+            );
+          } else {
+            throw err;
+          }
+        }
+        this.sheetsMirrorWarning = null;
+      } catch (mirrorErr) {
+        const msg =
+          mirrorErr instanceof Error
+            ? mirrorErr.message
+            : "Não foi possível espelhar a vistoria no Google Sheets.";
+        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+      }
+      return;
+    }
+
+    if (op.op_type === "criar_selo" || op.op_type === "atualizar_selo") {
+      const rawSelo = res.selo;
+      const serverId = String(rawSelo?.id || op.entity_id);
+      const localSelo = await this.targetDb.selos.get(serverId);
+      const numeroSelo = String(rawSelo?.numero_selo || localSelo?.numero_selo || op.payload.numero_selo || "").trim();
+      const localizacao = String(rawSelo?.localizacao || localSelo?.localizacao || op.payload.localizacao || "").trim();
+      const poligonal = String(rawSelo?.poligonal || localSelo?.poligonal || op.payload.poligonal || "").trim();
+      const dataInicio = String(rawSelo?.data_inicio || localSelo?.data_inicio || op.payload.data_inicio || "").trim();
+      const dataFim =
+        rawSelo && "data_fim" in rawSelo
+          ? rawSelo.data_fim
+            ? String(rawSelo.data_fim).trim()
+            : null
+          : op.payload.data_fim
+            ? String(op.payload.data_fim).trim()
+            : localSelo?.data_fim ?? null;
+      const pendencia = String(rawSelo?.pendencia ?? op.payload.pendencia ?? localSelo?.pendencia ?? "").trim();
+
+      let sheetSeloId =
+        (rawSelo?.legacy_id ? String(rawSelo.legacy_id).trim() : "") ||
+        (localSelo?.legacy_id ? String(localSelo.legacy_id).trim() : "");
+
+      const resolveOrCreateSheetSelo = async (): Promise<{ id: string; createdFresh: boolean }> => {
+        if (!numeroSelo || !localizacao || !poligonal || !dataInicio) {
+          throw new Error("Dados insuficientes para localizar o selo na planilha.");
+        }
+        const createOnSheet = () =>
+          this.mirrorCreateSeloFn(
+            {
+              numero_selo: numeroSelo,
+              localizacao,
+              poligonal,
+              data_inicio: dataInicio,
+            },
+            gasUrl,
+          );
+        try {
+          const created = await createOnSheet();
+          return { id: String(created.id || "").trim(), createdFresh: true };
+        } catch (err) {
+          if (err instanceof GasApiError && err.code === "area_nao_encontrada") {
+            await this.ensureAreaInSheet(localizacao, poligonal, gasUrl);
+            try {
+              const created = await createOnSheet();
+              return { id: String(created.id || "").trim(), createdFresh: true };
+            } catch (retryErr) {
+              if (retryErr instanceof GasApiError && retryErr.code === "selo_duplicado") {
+                const existente = (retryErr.details as { existente?: { id?: string } } | null)?.existente;
+                if (existente?.id) return { id: String(existente.id).trim(), createdFresh: false };
+              }
+              throw retryErr;
+            }
+          }
+          if (err instanceof GasApiError && err.code === "selo_duplicado") {
+            const existente = (err.details as { existente?: { id?: string } } | null)?.existente;
+            if (existente?.id) return { id: String(existente.id).trim(), createdFresh: false };
+          }
+          throw err;
+        }
+      };
+
+      try {
+        let createdFresh = false;
+        if (!sheetSeloId) {
+          const resolved = await resolveOrCreateSheetSelo();
+          sheetSeloId = resolved.id;
+          createdFresh = resolved.createdFresh;
+        }
+
+        const shouldPatch =
+          op.op_type === "atualizar_selo" || !createdFresh || Boolean(dataFim) || Boolean(pendencia);
+        if (sheetSeloId && shouldPatch) {
+          try {
+            await this.mirrorUpdateSeloFn(
+              sheetSeloId,
+              {
+                data_inicio: dataInicio,
+                data_fim: dataFim,
+                pendencia,
+              },
+              gasUrl,
+            );
+          } catch (patchErr) {
+            if (patchErr instanceof GasApiError && patchErr.code === "not_found") {
+              const resolved = await resolveOrCreateSheetSelo();
+              sheetSeloId = resolved.id;
+              if (sheetSeloId && (!resolved.createdFresh || Boolean(dataFim) || Boolean(pendencia))) {
+                await this.mirrorUpdateSeloFn(
+                  sheetSeloId,
+                  {
+                    data_inicio: dataInicio,
+                    data_fim: dataFim,
+                    pendencia,
+                  },
+                  gasUrl,
+                );
+              }
+            } else {
+              throw patchErr;
+            }
+          }
+        }
+
+        if (sheetSeloId && sheetSeloId !== localSelo?.legacy_id) {
+          await this.targetDb.selos.update(serverId, { legacy_id: sheetSeloId });
+          await transport.updateSeloLegacyId?.(serverId, sheetSeloId);
+        }
+        this.sheetsMirrorWarning = null;
+      } catch (mirrorErr) {
+        const msg =
+          mirrorErr instanceof Error
+            ? mirrorErr.message
+            : "Não foi possível espelhar o selo no Google Sheets.";
+        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+      }
+      return;
+    }
+
+    if (op.op_type === "excluir_selo") {
+      const sheetSeloId = String(op.payload.legacy_id || "").trim();
+      if (!sheetSeloId) return;
+      try {
+        await this.mirrorDeleteSeloFn(sheetSeloId, gasUrl);
+        this.sheetsMirrorWarning = null;
+      } catch (mirrorErr) {
+        if (mirrorErr instanceof GasApiError && mirrorErr.code === "not_found") {
+          this.sheetsMirrorWarning = null;
+          return;
+        }
+        const msg =
+          mirrorErr instanceof Error
+            ? mirrorErr.message
+            : "Não foi possível excluir o selo no Google Sheets.";
+        this.sheetsMirrorWarning = `Excluído no Supabase, mas o Google Sheets retornou: ${msg}`;
       }
       return;
     }
@@ -1125,15 +1385,7 @@ export class OfflineFirstSyncEngine {
     if (op.op_type !== "criar_servico_selo" && op.op_type !== "atualizar_servico_selo") {
       return;
     }
-    if (!res.ok || res.status !== "applied" || res.deduplicated || !res.servico_selo) {
-      return;
-    }
-    if (!this.getGasUrl) return;
-
-    const gasUrl = (this.getGasUrl() || "").trim();
-    if (!gasUrl || !isValidGasUrl(gasUrl)) {
-      this.sheetsMirrorWarning =
-        "Gravado no Supabase, mas o link /exec do Google Sheets não está configurado para atualização automática.";
+    if (!res.servico_selo) {
       return;
     }
 
@@ -1455,6 +1707,8 @@ export async function createLocalSeloAndEnqueue(
   const areaKey = normalizeArea(payload.localizacao);
   const polyKey = normalizeText(payload.poligonal);
   const sealKey = normalizeSeal(payload.numero_selo);
+  const canonicalNumero =
+    formatCanonicalSealNumber(payload.numero_selo, "pad2") || payload.numero_selo.trim();
 
   const dup = await targetDb.selos
     .where("localizacao_normalizada")
@@ -1462,15 +1716,15 @@ export async function createLocalSeloAndEnqueue(
     .filter(
       (s) =>
         !s.deleted_at &&
-        s.status === "em_andamento" &&
         s.poligonal_normalizada === polyKey &&
         s.numero_selo_normalizado === sealKey,
     )
     .first();
 
   if (dup) {
+    const statusText = dup.status === "finalizado" ? "finalizado" : "em andamento";
     throw new Error(
-      `O selo ${dup.numero_selo} já está em andamento em ${dup.localizacao} (${dup.poligonal}).`,
+      `O selo equivalente ${dup.numero_selo} (${statusText}) já está cadastrado em ${dup.localizacao} (${dup.poligonal}).`,
     );
   }
 
@@ -1480,7 +1734,7 @@ export async function createLocalSeloAndEnqueue(
   const record = toSeloRecord({
     id,
     area_id: area?.id ?? null,
-    numero_selo: payload.numero_selo.trim(),
+    numero_selo: canonicalNumero,
     localizacao: payload.localizacao.trim(),
     poligonal: payload.poligonal.trim(),
     data_inicio: payload.data_inicio,
@@ -1499,9 +1753,10 @@ export async function createLocalSeloAndEnqueue(
     op_type: "criar_selo",
     entity_type: "selo",
     entity_id: id,
-    label: `Novo selo ${payload.numero_selo} · ${payload.localizacao}`,
+    label: `Novo selo ${canonicalNumero} · ${payload.localizacao}`,
     payload: {
       ...payload,
+      numero_selo: canonicalNumero,
       id,
       ...(nextPdfUrl ? { laudo_pdf_url: nextPdfUrl } : {}),
     },
@@ -1597,7 +1852,12 @@ export async function deleteLocalSeloAndEnqueue(
     entity_type: "selo",
     entity_id: selo.id,
     label: `Excluir selo ${selo.numero_selo}`,
-    payload: { id: selo.id },
+    payload: {
+      id: selo.id,
+      ...(current?.legacy_id || selo.legacy_id
+        ? { legacy_id: current?.legacy_id || selo.legacy_id }
+        : {}),
+    },
     expected_version: current?.version ?? selo.version ?? 1,
   });
 }

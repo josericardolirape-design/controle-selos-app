@@ -168,6 +168,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
   // Garante que no celular a aba de valores nunca seja exibida
   const activeSubTab: ResumoSubTab = !isDesktop && subTab === "teto" ? "geral" : subTab;
+  const hasResumoFilter = Boolean(construtora.trim() || localizacao.trim());
 
   const localizacoesDisponiveis = useMemo(() => {
     const targetComp = construtora ? normalizeText(construtora) : "";
@@ -210,8 +211,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     try {
       const [res, selosDexie] = await Promise.all([
         computeOfflineResumo(db, {
-          inicio,
-          fim,
+          inicio: hasResumoFilter ? "2000-01-01" : inicio,
+          fim: hasResumoFilter ? todayIsoDate() : fim,
           construtora: construtora || undefined,
           localizacao: localizacao || undefined,
         }),
@@ -224,7 +225,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [inicio, fim, construtora, localizacao]);
+  }, [inicio, fim, construtora, localizacao, hasResumoFilter]);
 
   const loadServicosTeto = useCallback(async () => {
     if (!isDesktop || activeSubTab !== "teto") {
@@ -480,7 +481,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         } else if (summary.needsScriptUpdate && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
             type: "warning",
-            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.9 (aba Fila & Sync) e clique aqui novamente.`,
+            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.10 (aba Fila & Sync) e clique aqui novamente.`,
           });
         } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
@@ -984,27 +985,31 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   : "Filtro de selos finalizados"}
             </p>
             <h2 className="text-base font-bold text-slate-900">
-              {activeSubTab === "geral" ? "Período" : "Localização e construtora"}
+              {activeSubTab === "geral"
+                ? hasResumoFilter
+                  ? "Filtros personalizados"
+                  : "Período"
+                : "Localização e construtora"}
             </h2>
             {!showFilterBody && (
               <p className="text-xs text-slate-500 font-mono-tabular truncate mt-0.5">
                 {activeSubTab === "geral"
-                  ? `${formatDateBR(inicio)} – ${formatDateBR(fim)}`
-                  : "Todas as obras"}
-                {construtora ? ` · ${construtora}` : ""}
-                {localizacao ? ` · ${localizacao}` : ""}
+                  ? hasResumoFilter
+                    ? filtroSubtitulo
+                    : `${formatDateBR(inicio)} – ${formatDateBR(fim)}`
+                  : filtroSubtitulo || "Todas as obras"}
               </p>
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {!isDesktop && (
+            {!isDesktop && activeSubTab === "geral" && !hasResumoFilter && (
               <button
                 type="button"
                 onClick={() => setFiltersExpanded((prev) => !prev)}
                 className="min-h-[40px] px-3 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-xs font-semibold text-blue-800 flex items-center gap-1.5"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>{filtersExpanded ? "Ocultar" : "Filtros"}</span>
+                <span>{filtersExpanded ? "Ocultar datas" : "Período"}</span>
                 {filtersExpanded ? (
                   <ChevronUp className="w-3.5 h-3.5" />
                 ) : (
@@ -1091,14 +1096,53 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
         )}
 
-        {showFilterBody && (
+        {/* Filtro por área / localização (sempre visível no celular e PC) */}
+        <div className="space-y-1.5 pt-1 border-t border-slate-100">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="resumo-localizacao"
+              className="text-xs font-bold text-slate-700 flex items-center gap-1.5"
+            >
+              <MapPin className="w-3.5 h-3.5 text-blue-700" />
+              <span>Filtrar por área / localização</span>
+            </label>
+            {localizacao && (
+              <button
+                type="button"
+                onClick={() => setLocalizacao("")}
+                className="text-[11px] font-semibold text-slate-500 hover:text-slate-800"
+              >
+                Limpar
+              </button>
+            )}
+          </div>
+          <select
+            id="resumo-localizacao"
+            value={localizacao}
+            onChange={(e) => setLocalizacao(e.target.value)}
+            className="w-full min-h-[46px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+          >
+            <option value="">
+              Todas as áreas ({localizacoesDisponiveis.length})
+            </option>
+            {localizacoesDisponiveis.map((loc) => (
+              <option key={loc} value={loc}>
+                {loc}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {showFilterBody &&
+          ((activeSubTab === "geral" && !hasResumoFilter) ||
+            (isDesktop && activeSubTab !== "geral")) && (
           <>
             <div
               className={`grid grid-cols-1 sm:grid-cols-2 ${
-                activeSubTab === "geral" ? "lg:grid-cols-4" : "lg:grid-cols-2"
+                activeSubTab === "geral" ? "lg:grid-cols-3" : "lg:grid-cols-1"
               } gap-4`}
             >
-              {activeSubTab === "geral" && (
+              {activeSubTab === "geral" && !hasResumoFilter && (
                 <>
                   <div>
                     <label
@@ -1153,33 +1197,14 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   ))}
                 </select>
               </div>
-              <div>
-                <label
-                  htmlFor="resumo-localizacao"
-                  className="block text-xs font-semibold text-slate-700 mb-1.5"
-                >
-                  Filtrar por localização (opcional)
-                </label>
-                <select
-                  id="resumo-localizacao"
-                  value={localizacao}
-                  onChange={(e) => setLocalizacao(e.target.value)}
-                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                >
-                  <option value="">Todas as localizações</option>
-                  {localizacoesDisponiveis.map((loc) => (
-                    <option key={loc} value={loc}>
-                      {loc}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
 
-            {activeSubTab === "geral" && (
+            {activeSubTab === "geral" && !hasResumoFilter && (
               <p className="text-xs text-slate-500">
-                O período considera a data de fim dos selos e a data das visitorias. O resumo total construtoras soma
-                todas as construtoras; o filtro altera o detalhamento por localização e selos abaixo.
+                O período considera a data de fim dos selos e a data das vistorias. O{" "}
+                <strong>Resumo total construtoras</strong> e o{" "}
+                <strong>Desempenho por construtora</strong> aparecem apenas quando{" "}
+                <strong>Todas as construtoras</strong> estão selecionadas (sem filtro de área).
               </p>
             )}
           </>
@@ -1196,129 +1221,132 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       {/* ABA: VISÃO GERAL (PC e Celular) */}
       {data && activeSubTab === "geral" && (
         <>
-          {/* 1. Resumo Total */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-bold text-slate-900">Resumo total construtoras</h2>
-                <p className="text-xs text-slate-500 font-mono-tabular">
-                  {formatDateBR(data.resumo.inicio)} a {formatDateBR(data.resumo.fim)}
-                </p>
-              </div>
-              <div className="text-xs font-semibold text-[#176b4d] font-mono-tabular">
-                {totalEmAndamento} em andamento atualmente
-              </div>
-            </div>
+          {/* 1. Resumo Total e 2. Desempenho por Construtora (somente quando "Todas as construtoras" e sem filtro de área) */}
+          {!hasResumoFilter && (
+            <>
+              <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-bold text-slate-900">Resumo total construtoras</h2>
+                    <p className="text-xs text-slate-500 font-mono-tabular">
+                      {formatDateBR(data.resumo.inicio)} a {formatDateBR(data.resumo.fim)}
+                    </p>
+                  </div>
+                  <div className="text-xs font-semibold text-[#176b4d] font-mono-tabular">
+                    {totalEmAndamento} em andamento atualmente
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Finalizados</div>
-                <div className="text-2xl font-bold font-mono-tabular text-slate-900">
-                  {data.resumo.finalizados}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">Finalizados</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-slate-900">
+                      {data.resumo.finalizados}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">Total de selos</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-slate-900">
+                      {data.resumo.total_selos ?? 0}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">% Executado</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-[#176b4d]">
+                      {data.resumo.percentual_executado !== null &&
+                      data.resumo.percentual_executado !== undefined
+                        ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">Média de efetivo</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-slate-900">
+                      {formatDecimal(data.resumo.media_efetivo, 2)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">Tempo médio de execução</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-[#176b4d]">
+                      {data.resumo.tempo_medio_execucao !== null &&
+                      data.resumo.tempo_medio_execucao !== undefined
+                        ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
+                    <div className="text-xs font-medium text-slate-500">Localizações</div>
+                    <div className="text-2xl font-bold font-mono-tabular text-slate-900">
+                      {data.resumo.total_localizacoes}
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Total de selos</div>
-                <div className="text-2xl font-bold font-mono-tabular text-slate-900">
-                  {data.resumo.total_selos ?? 0}
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">% Executado</div>
-                <div className="text-2xl font-bold font-mono-tabular text-[#176b4d]">
-                  {data.resumo.percentual_executado !== null &&
-                  data.resumo.percentual_executado !== undefined
-                    ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
-                    : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Média de efetivo</div>
-                <div className="text-2xl font-bold font-mono-tabular text-slate-900">
-                  {formatDecimal(data.resumo.media_efetivo, 2)}
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Tempo médio de execução</div>
-                <div className="text-2xl font-bold font-mono-tabular text-[#176b4d]">
-                  {data.resumo.tempo_medio_execucao !== null &&
-                  data.resumo.tempo_medio_execucao !== undefined
-                    ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
-                    : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-1">
-                <div className="text-xs font-medium text-slate-500">Localizações</div>
-                <div className="text-2xl font-bold font-mono-tabular text-slate-900">
-                  {data.resumo.total_localizacoes}
-                </div>
-              </div>
-            </div>
-          </section>
+              </section>
 
-          {/* 2. Desempenho por Construtora (diretamente abaixo do Resumo total) */}
-          <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-slate-900">Desempenho por construtora</h2>
-              <BarChart3 className="w-4 h-4 text-slate-400" />
-            </div>
+              <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-base font-bold text-slate-900">Desempenho por construtora</h2>
+                  <BarChart3 className="w-4 h-4 text-slate-400" />
+                </div>
 
-            {data.resumo_construtoras.length === 0 ? (
-              <p className="text-sm text-slate-500 py-4 text-center">
-                Nenhum registro encontrado neste período.
-              </p>
-            ) : (
-              <div className="overflow-x-auto -mx-4 sm:mx-0">
-                <table className="w-full text-left border-collapse min-w-[540px]">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
-                      <th className="py-2.5 px-4 sm:px-3">Construtora</th>
-                      <th className="py-2.5 px-3 text-right">Finalizados</th>
-                      <th className="py-2.5 px-3 text-right">Total de selos</th>
-                      <th className="py-2.5 px-3 text-right">% Executado</th>
-                      <th className="py-2.5 px-3 text-right">Média efetivo</th>
-                      <th className="py-2.5 px-4 sm:px-3 text-right">Produtividade</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-sm">
-                    {data.resumo_construtoras.map((item) => {
-                      const compTheme = getConstrutoraTheme(item.construtora);
-                      return (
-                        <tr key={item.construtora} className="hover:bg-slate-50/70">
-                          <td className="py-3 px-4 sm:px-3">
-                            <span
-                              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-bold ${compTheme.badgeClass}`}
-                            >
-                              <span className={`w-2 h-2 rounded-full ${compTheme.dotClass}`} />
-                              <span>{item.construtora}</span>
-                            </span>
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono-tabular text-slate-800">
-                            {item.finalizados}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono-tabular text-slate-700">
-                            {item.total_selos ?? 0}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-[#176b4d]">
-                            {item.percentual_executado !== null &&
-                            item.percentual_executado !== undefined
-                              ? `${formatDecimal(item.percentual_executado, 1)}%`
-                              : "—"}
-                          </td>
-                          <td className="py-3 px-3 text-right font-mono-tabular text-slate-700">
-                            {formatDecimal(item.media_efetivo, 2)}
-                          </td>
-                          <td className="py-3 px-4 sm:px-3 text-right font-mono-tabular font-semibold text-[#176b4d]">
-                            {formatDecimal(item.produtividade, 4)}
-                          </td>
+                {data.resumo_construtoras.length === 0 ? (
+                  <p className="text-sm text-slate-500 py-4 text-center">
+                    Nenhum registro encontrado neste período.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto -mx-4 sm:mx-0">
+                    <table className="w-full text-left border-collapse min-w-[540px]">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
+                          <th className="py-2.5 px-4 sm:px-3">Construtora</th>
+                          <th className="py-2.5 px-3 text-right">Finalizados</th>
+                          <th className="py-2.5 px-3 text-right">Total de selos</th>
+                          <th className="py-2.5 px-3 text-right">% Executado</th>
+                          <th className="py-2.5 px-3 text-right">Média efetivo</th>
+                          <th className="py-2.5 px-4 sm:px-3 text-right">Produtividade</th>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-sm">
+                        {data.resumo_construtoras.map((item) => {
+                          const compTheme = getConstrutoraTheme(item.construtora);
+                          return (
+                            <tr key={item.construtora} className="hover:bg-slate-50/70">
+                              <td className="py-3 px-4 sm:px-3">
+                                <span
+                                  className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg border text-xs font-bold ${compTheme.badgeClass}`}
+                                >
+                                  <span className={`w-2 h-2 rounded-full ${compTheme.dotClass}`} />
+                                  <span>{item.construtora}</span>
+                                </span>
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono-tabular text-slate-800">
+                                {item.finalizados}
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono-tabular text-slate-700">
+                                {item.total_selos ?? 0}
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono-tabular font-semibold text-[#176b4d]">
+                                {item.percentual_executado !== null &&
+                                item.percentual_executado !== undefined
+                                  ? `${formatDecimal(item.percentual_executado, 1)}%`
+                                  : "—"}
+                              </td>
+                              <td className="py-3 px-3 text-right font-mono-tabular text-slate-700">
+                                {formatDecimal(item.media_efetivo, 2)}
+                              </td>
+                              <td className="py-3 px-4 sm:px-3 text-right font-mono-tabular font-semibold text-[#176b4d]">
+                                {formatDecimal(item.produtividade, 4)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
 
           {/* 3. Resumo por Localização */}
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
@@ -1604,7 +1632,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 <CalendarClock className="w-5 h-5 text-blue-700 shrink-0" />
               </div>
 
-              {previsoesContrato.porConstrutora.length > 0 && (
+              {!construtora.trim() && !localizacao.trim() && previsoesContrato.porConstrutora.length > 0 && (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   {previsoesContrato.porConstrutora.map((comp) => {
                     const compTheme = getConstrutoraTheme(comp.construtora);
@@ -2234,7 +2262,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           ) : orcamentoResumo.totalAuditados === 0 ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
               {orcamentoResumo.semValorFinalCount > 0
-                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.9 implantado na planilha) para carregar os valores.`
+                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.10 implantado na planilha) para carregar os valores.`
                 : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar pendentes (Col. W)' para carregar da Google Planilha."}
             </div>
           ) : (
@@ -2472,9 +2500,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               <div>
                 <h1 className="text-xl font-bold text-[#176b4d]">Checklist de Obras — Resumo Geral</h1>
                 <p className="text-xs text-slate-600">
-                  Período: {formatDateBR(data.resumo.inicio)} a {formatDateBR(data.resumo.fim)} ·{" "}
-                  {construtora || "Todas as construtoras"}
-                  {localizacao ? ` · ${localizacao}` : ""}
+                  {hasResumoFilter
+                    ? `Filtro personalizado: ${[construtora, localizacao].filter(Boolean).join(" · ")}`
+                    : `Período: ${formatDateBR(data.resumo.inicio)} a ${formatDateBR(data.resumo.fim)} · Todas as construtoras`}
                 </p>
               </div>
               <span className="text-[11px] text-slate-500">
@@ -2482,42 +2510,44 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-6 gap-2 text-center">
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Em andam.</div>
-                <div className="text-base font-bold font-mono-tabular">{totalEmAndamento}</div>
-              </div>
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Finalizados</div>
-                <div className="text-base font-bold font-mono-tabular">{data.resumo.finalizados}</div>
-              </div>
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Total selos</div>
-                <div className="text-base font-bold font-mono-tabular">{data.resumo.total_selos ?? 0}</div>
-              </div>
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">% Executado</div>
-                <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
-                  {data.resumo.percentual_executado !== null && data.resumo.percentual_executado !== undefined
-                    ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
-                    : "—"}
+            {!construtora.trim() && !localizacao.trim() && (
+              <div className="grid grid-cols-6 gap-2 text-center">
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">Em andam.</div>
+                  <div className="text-base font-bold font-mono-tabular">{totalEmAndamento}</div>
+                </div>
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">Finalizados</div>
+                  <div className="text-base font-bold font-mono-tabular">{data.resumo.finalizados}</div>
+                </div>
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">Total selos</div>
+                  <div className="text-base font-bold font-mono-tabular">{data.resumo.total_selos ?? 0}</div>
+                </div>
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">% Executado</div>
+                  <div className="text-base font-bold font-mono-tabular text-[#176b4d]">
+                    {data.resumo.percentual_executado !== null && data.resumo.percentual_executado !== undefined
+                      ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
+                      : "—"}
+                  </div>
+                </div>
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">Média efetivo</div>
+                  <div className="text-base font-bold font-mono-tabular">
+                    {formatDecimal(data.resumo.media_efetivo, 2)}
+                  </div>
+                </div>
+                <div className="border border-slate-300 rounded-lg p-2">
+                  <div className="text-[10px] text-slate-500">Tempo médio</div>
+                  <div className="text-base font-bold font-mono-tabular">
+                    {data.resumo.tempo_medio_execucao !== null && data.resumo.tempo_medio_execucao !== undefined
+                      ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+                      : "—"}
+                  </div>
                 </div>
               </div>
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Média efetivo</div>
-                <div className="text-base font-bold font-mono-tabular">
-                  {formatDecimal(data.resumo.media_efetivo, 2)}
-                </div>
-              </div>
-              <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Tempo médio</div>
-                <div className="text-base font-bold font-mono-tabular">
-                  {data.resumo.tempo_medio_execucao !== null && data.resumo.tempo_medio_execucao !== undefined
-                    ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
-                    : "—"}
-                </div>
-              </div>
-            </div>
+            )}
 
             {resumoPorLocalizacao.length > 0 && (
               <div>
@@ -2599,7 +2629,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
             {isDesktop && printIncluirPrevisoes && previsoesContrato && (
               <>
-                {previsoesContrato.porConstrutora.length > 0 && (
+                {!construtora.trim() &&
+                  !localizacao.trim() &&
+                  previsoesContrato.porConstrutora.length > 0 && (
                   <div>
                     <h2 className="text-sm font-bold mb-1.5">Previsão Global de Contrato por Construtora</h2>
                     <table className="w-full text-left border-collapse text-xs">

@@ -1,5 +1,62 @@
-import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
+import { normalizeArea, normalizeSeal, normalizeText, parseMoneyValue } from "../services/checklistClient";
 import type { ServicoSeloItem } from "../types/checklist";
+
+export function getItemValorFinal(item: ServicoSeloItem): number | null {
+  if (typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)) {
+    return Math.round(item.valorFinal * 100) / 100;
+  }
+  return parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
+}
+
+export function hasColWData(item: ServicoSeloItem): boolean {
+  if (getItemValorFinal(item) !== null) return true;
+  const raw = String(item.colW?.valorFormatado || "").trim();
+  return Boolean(raw && raw !== "—" && raw !== "-");
+}
+
+function isColQQuantityLayout(item: ServicoSeloItem): {
+  qIsQuantity: boolean;
+  pVal: number | null;
+  qVal: number | null;
+} {
+  const pTitle = String(item.colP?.titulo || "").toLowerCase();
+  const qTitle = String(item.colQ?.titulo || "").toLowerCase();
+  const pVal = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado);
+  const qVal = parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
+  const qIsQuantity =
+    (pTitle.includes("unid") &&
+      (qTitle.includes("quant") || qTitle.includes("qtd"))) ||
+    (pVal === null &&
+      qVal !== null &&
+      (qTitle.includes("quant") ||
+        qTitle.includes("qtd") ||
+        (!qTitle.includes("total") && !qTitle.includes("valor"))));
+  return { qIsQuantity, pVal, qVal };
+}
+
+export function getItemQtdPrevista(item: ServicoSeloItem): number {
+  const { qIsQuantity, pVal, qVal } = isColQQuantityLayout(item);
+  if (qIsQuantity) {
+    return qVal ?? 0;
+  }
+  return pVal ?? 0;
+}
+
+export function deriveUnitPriceFromRow(row: ServicoSeloItem): number | null {
+  const { qIsQuantity, pVal, qVal } = isColQQuantityLayout(row);
+  if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
+    return Math.round((qVal / pVal) * 100) / 100;
+  }
+  const baseQty = qIsQuantity ? (qVal ?? 0) : (pVal ?? 0);
+  const vf = getItemValorFinal(row);
+  if (vf !== null && vf > 0) {
+    const netQty = baseQty + Number(row.adicao ?? 0) - Number(row.supressao ?? 0);
+    if (netQty > 0) {
+      return Math.round((vf / netQty) * 100) / 100;
+    }
+  }
+  return null;
+}
 
 export interface ServicoSeloReportGroup {
   key: string;

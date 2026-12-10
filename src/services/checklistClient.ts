@@ -675,6 +675,53 @@ export async function editCadastroSheetRow(
   await gasPost<{ ok: true }>("/api/cadastros", "PATCH", payload, gasUrl);
 }
 
+export async function createSeloSheetRow(
+  payload: {
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+  },
+  gasUrl?: string,
+): Promise<SeloItem> {
+  const res = await gasPost<{ ok: true; selo: SeloItem }>("/api/selos", "POST", payload, gasUrl);
+  return normalizeSeloItem(res.selo);
+}
+
+export async function updateSeloSheetRow(
+  sheetSeloId: string,
+  payload: {
+    data_inicio: string;
+    data_fim: string | null;
+    pendencia: string;
+  },
+  gasUrl?: string,
+): Promise<SeloItem> {
+  const res = await gasPost<{ ok: true; selo: SeloItem }>(
+    `/api/selos/${encodeURIComponent(sheetSeloId)}`,
+    "PATCH",
+    payload,
+    gasUrl,
+  );
+  return normalizeSeloItem(res.selo);
+}
+
+export async function deleteSeloSheetRow(sheetSeloId: string, gasUrl?: string): Promise<void> {
+  await gasPost<{ ok: true }>(`/api/selos/${encodeURIComponent(sheetSeloId)}`, "DELETE", {}, gasUrl);
+}
+
+export async function createVistoriaSheetRow(
+  payload: {
+    localizacao: string;
+    poligonal: string;
+    data_visitoria: string;
+    efetivo: number;
+  },
+  gasUrl?: string,
+): Promise<void> {
+  await gasPost<{ ok: true }>("/api/visitorias", "POST", payload, gasUrl);
+}
+
 export function sanitizeExternalUrl(raw: string | null | undefined): string | null {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return null;

@@ -44,6 +44,13 @@ import {
 } from "../utils/executiveAnalytics";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
+import { formatCanonicalSealNumber } from "../utils/sealCanonical";
+import {
+  computeDurationDays,
+  filterAndSortFinalizedSelos,
+  type FinalizedPeriodFilter,
+  type FinalizedSortOrder,
+} from "../utils/sealListFilter";
 
 interface ChecklistViewProps {
   areas: AreaItem[];
@@ -180,8 +187,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [novoSeloNumero, setNovoSeloNumero] = useState("");
   const [novoSeloInicio, setNovoSeloInicio] = useState(todayIsoDate);
   const [seloFilter, setSeloFilter] = useState("");
+  const [sealListTab, setSealListTab] = useState<"em_andamento" | "finalizados">("em_andamento");
   const [sealSort, setSealSort] = useState<"tempo-desc" | "tempo-asc" | "alfabetica">("tempo-desc");
   const [visibleSealCount, setVisibleSealCount] = useState(10);
+  const [finalizadosPeriod, setFinalizadosPeriod] = useState<FinalizedPeriodFilter>("60d");
+  const [finalizadosSort, setFinalizadosSort] = useState<FinalizedSortOrder>("fim-desc");
+  const [visibleFinalizedCount, setVisibleFinalizedCount] = useState(20);
   const [seloMsg, setSeloMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   // Edit / Finish selo drawer state
@@ -351,7 +362,8 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       const pk = normalizeText(clean);
       if (clean && !seen.has(pk)) seen.set(pk, clean);
     }
-    for (const s of selosEmAndamento) {
+    const allSelosPool = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    for (const s of allSelosPool) {
       if (normalizeArea(s.localizacao) !== key) continue;
       const clean = String(s.poligonal || "").trim();
       const pk = normalizeText(clean);
@@ -360,7 +372,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     return Array.from(seen.values()).sort((a, b) =>
       a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }),
     );
-  }, [poligonaisPorArea, selosEmAndamento, selectedLocalizacao]);
+  }, [poligonaisPorArea, selosTodos, selosEmAndamento, selectedLocalizacao]);
 
   const openCountByPoligonal = useMemo(() => {
     const counts = new Map<string, number>();
@@ -433,18 +445,33 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     ).length;
   }, [selosEmAndamento, selectedLocalizacao, selectedPoligonal]);
 
-  const totalFinalizadosPoligonalCount = useMemo(() => {
-    if (!selectedLocalizacao || !selectedPoligonal) return 0;
-    const areaKey = normalizeArea(selectedLocalizacao);
-    const polyKey = normalizeText(selectedPoligonal);
-    const list = selosTodos || selosEmAndamento;
-    return list.filter(
-      (s) =>
-        s.status === "finalizado" &&
-        normalizeArea(s.localizacao) === areaKey &&
-        normalizeText(s.poligonal) === polyKey,
-    ).length;
-  }, [selosTodos, selosEmAndamento, selectedLocalizacao, selectedPoligonal]);
+  const finalizadosSummary = useMemo(() => {
+    const list = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    return filterAndSortFinalizedSelos({
+      selos: list,
+      localizacao: selectedLocalizacao,
+      poligonal: selectedPoligonal,
+      seloFilter,
+      period: finalizadosPeriod,
+      sort: finalizadosSort,
+      daysWindow: 60,
+    });
+  }, [
+    selosTodos,
+    selosEmAndamento,
+    selectedLocalizacao,
+    selectedPoligonal,
+    seloFilter,
+    finalizadosPeriod,
+    finalizadosSort,
+  ]);
+
+  const totalFinalizadosPoligonalCount = finalizadosSummary.totalInPoligonal;
+
+  useEffect(() => {
+    setVisibleSealCount(10);
+    setVisibleFinalizedCount(20);
+  }, [selectedLocalizacao, selectedPoligonal, seloFilter, sealListTab, finalizadosPeriod]);
 
   // Background refresh when location or polygon changes (non-blocking)
   useEffect(() => {
@@ -504,7 +531,8 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       const c = String(p || "").trim();
       if (c) knownPolys.add(c);
     });
-    selosEmAndamento.forEach((s) => {
+    const allSelosPool = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    allSelosPool.forEach((s) => {
       if (normalizeArea(s.localizacao) === areaKey && String(s.poligonal || "").trim()) {
         knownPolys.add(String(s.poligonal).trim());
       }
@@ -536,11 +564,15 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     setGlobalSealHint(null);
     setGlobalSealQuery("");
     setVisibleSealCount(10);
+    setVisibleFinalizedCount(20);
 
     if (selo.status === "em_andamento") {
+      setSealListTab("em_andamento");
       setSeloFilter(selo.numero_selo);
     } else {
-      setSeloFilter("");
+      setSealListTab("finalizados");
+      setFinalizadosPeriod("todos");
+      setSeloFilter(selo.numero_selo);
       openSealModal(selo, false);
     }
   };
@@ -741,24 +773,62 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     window.setTimeout(() => setVistoriaMsg(null), 4000);
   };
 
+  const canonicalNovoSelo = useMemo(
+    () => formatCanonicalSealNumber(novoSeloNumero, "pad2"),
+    [novoSeloNumero],
+  );
+
+  const equivalentExistingSeal = useMemo(() => {
+    const key = normalizeSeal(novoSeloNumero);
+    if (!key || !selectedLocalizacao) return { samePoly: null as SeloItem | null, otherPoly: null as SeloItem | null };
+    const areaNorm = normalizeArea(selectedLocalizacao);
+    const polyNorm = normalizeText(selectedPoligonal);
+    const pool = (selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento).filter(
+      (s) => !s.deleted_at,
+    );
+    let samePoly: SeloItem | null = null;
+    let otherPoly: SeloItem | null = null;
+    for (const s of pool) {
+      if (normalizeArea(s.localizacao) !== areaNorm) continue;
+      if (normalizeSeal(s.numero_selo) !== key) continue;
+      if (normalizeText(s.poligonal) === polyNorm) {
+        if (!samePoly || s.status === "finalizado") samePoly = s;
+      } else if (!otherPoly) {
+        otherPoly = s;
+      }
+    }
+    return { samePoly, otherPoly };
+  }, [novoSeloNumero, selectedLocalizacao, selectedPoligonal, selosTodos, selosEmAndamento]);
+
   const handleCriarSeloSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSeloMsg(null);
     if (!selectedLocalizacao || !selectedPoligonal) return;
-    const num = novoSeloNumero.trim();
-    if (!num) {
+    const rawNum = novoSeloNumero.trim();
+    if (!rawNum) {
       setSeloMsg({ type: "err", text: "Informe o número do selo." });
       return;
     }
+    if (equivalentExistingSeal.samePoly) {
+      const dup = equivalentExistingSeal.samePoly;
+      setSeloMsg({
+        type: "err",
+        text: `O selo equivalente ${dup.numero_selo} (${
+          dup.status === "finalizado" ? "finalizado" : "em andamento"
+        }) já existe nesta poligonal. Abra o registro existente em vez de duplicar.`,
+      });
+      return;
+    }
+    const numToSave = canonicalNovoSelo || rawNum;
     try {
       await onCriarSelo({
-        numero_selo: num,
+        numero_selo: numToSave,
         localizacao: selectedLocalizacao,
         poligonal: selectedPoligonal,
         data_inicio: novoSeloInicio,
       });
       setNovoSeloNumero("");
-      setSeloMsg({ type: "ok", text: `Selo ${num} adicionado.` });
+      setSeloMsg({ type: "ok", text: `Selo ${numToSave} adicionado.` });
       window.setTimeout(() => setSeloMsg(null), 3500);
     } catch (err) {
       setSeloMsg({
@@ -805,7 +875,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         text:
           err instanceof Error
             ? err.message
-            : "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.9 está implantado.",
+            : "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.10 está implantado.",
       });
     } finally {
       setUploadingSealPdf(false);
@@ -1669,217 +1739,531 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                 )}
               </div>
 
-              {/* Card 1: Selos em Andamento */}
+              {/* Card 1: Selos (Em andamento / Finalizados) */}
               <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2.5">
-                    <h2 className="text-base font-bold text-slate-900">Selos em andamento</h2>
-                    <span
-                      aria-label={`${totalOpenSelosCount} selos em andamento`}
-                      className="inline-flex items-center justify-center min-w-[28px] h-7 px-2 rounded-full bg-[#176b4d]/12 text-[#176b4d] text-xs font-bold font-mono-tabular"
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="tablist"
+                      aria-label="Status dos selos da poligonal"
+                      className="w-full sm:w-auto grid grid-cols-2 sm:inline-flex p-1 rounded-xl bg-slate-100 border border-slate-200 gap-1"
                     >
-                      {totalOpenSelosCount}
-                    </span>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={sealListTab === "em_andamento"}
+                        onClick={() => setSealListTab("em_andamento")}
+                        className={`min-h-[40px] px-3.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors ${
+                          sealListTab === "em_andamento"
+                            ? "bg-white text-slate-900 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        <span>Em andamento</span>
+                        <span
+                          className={`inline-flex items-center justify-center min-w-[24px] h-5 px-1.5 rounded-md text-[11px] font-bold font-mono-tabular ${
+                            sealListTab === "em_andamento"
+                              ? "bg-[#176b4d]/12 text-[#176b4d]"
+                              : "bg-slate-200/80 text-slate-700"
+                          }`}
+                        >
+                          {totalOpenSelosCount}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={sealListTab === "finalizados"}
+                        onClick={() => setSealListTab("finalizados")}
+                        className={`min-h-[40px] px-3.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors ${
+                          sealListTab === "finalizados"
+                            ? "bg-white text-slate-900 shadow-xs"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        <span>Finalizados</span>
+                        <span
+                          className={`inline-flex items-center justify-center min-w-[24px] h-5 px-1.5 rounded-md text-[11px] font-bold font-mono-tabular ${
+                            sealListTab === "finalizados"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-slate-200/80 text-slate-700"
+                          }`}
+                        >
+                          {totalFinalizadosPoligonalCount}
+                        </span>
+                      </button>
+                    </div>
                   </div>
+
                   <p className="text-xs text-slate-500">
-                    Toque em um selo abaixo para finalizar, editar ou anotar pendência.
+                    {sealListTab === "em_andamento"
+                      ? "Toque em um selo abaixo para finalizar, editar ou anotar pendência."
+                      : finalizadosPeriod === "60d"
+                        ? `Exibindo os selos finalizados nos últimos 60 dias (desde ${formatDateBR(finalizadosSummary.cutoffIso)}) para carregamento instantâneo no celular.`
+                        : `Exibindo todos os ${totalFinalizadosPoligonalCount} selos finalizados desta poligonal (carregamento em blocos de 20).`}
                   </p>
                 </div>
 
-                {/* Filtros da lista (busca por número + ordenação) */}
-                {(totalOpenSelosCount > 0 || seloFilter) && (
-                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_220px] gap-2.5">
-                    <div className="relative">
-                      <input
-                        type="text"
-                        aria-label="Filtrar número do selo em andamento"
-                        value={seloFilter}
-                        onChange={(e) => setSeloFilter(e.target.value)}
-                        placeholder="Filtrar número do selo em andamento..."
-                        className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                      />
-                      {seloFilter && (
-                        <button
-                          type="button"
-                          aria-label="Limpar filtro do selo"
-                          onClick={() => setSeloFilter("")}
-                          className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-                    <select
-                      aria-label="Ordenar selos em andamento"
-                      value={sealSort}
-                      onChange={(e) =>
-                        setSealSort(e.target.value as "tempo-desc" | "tempo-asc" | "alfabetica")
-                      }
-                      className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                    >
-                      <option value="tempo-desc">Maior tempo em andamento</option>
-                      <option value="tempo-asc">Menor tempo em andamento</option>
-                      <option value="alfabetica">Ordem numérica / alfabética</option>
-                    </select>
-                  </div>
-                )}
-
-                {/* Lista de selos em andamento */}
-                {filteredSelos.length === 0 ? (
-                  <div className="py-6 text-center text-sm text-slate-500">
-                    Nenhum selo em andamento nesta poligonal.
-                  </div>
-                ) : (
-                  <div className="divide-y divide-slate-100">
-                    {filteredSelos.slice(0, visibleSealCount).map((selo) => {
-                      const elapsed = daysElapsedLabel(selo.data_inicio);
-                      const orcAudit = getSeloOrcamentoAudit(selo);
-                      return (
-                        <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="text-base font-bold font-mono-tabular text-slate-900">
-                                  Selo {selo.numero_selo}
-                                </span>
-                                {orcAudit && (
-                                  <span
-                                    title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
-                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
-                                      orcAudit.isAcima
-                                        ? "border-rose-200 bg-rose-50 text-rose-800"
-                                        : "border-emerald-200 bg-emerald-50 text-emerald-800"
-                                    }`}
-                                  >
-                                    <span>
-                                      {orcAudit.isAcima ? "Acima do orçado" : "Conforme"}
-                                    </span>
-                                    <span className="hidden sm:inline font-mono-tabular font-semibold opacity-90">
-                                      · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
-                                    </span>
-                                  </span>
-                                )}
-                                {selo._conflict && (
-                                  <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
-                                    <AlertTriangle className="w-3 h-3" />
-                                    Conflito
-                                  </span>
-                                )}
-                                {selo._pending && !selo._conflict && (
-                                  <span className="text-xs font-medium text-amber-700 flex items-center gap-1">
-                                    <Clock className="w-3 h-3" />
-                                    Na fila
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-xs text-slate-500 font-mono-tabular">
-                                Início: {formatDateBR(selo.data_inicio)}
-                                {elapsed ? (
-                                  <>
-                                    {" "}
-                                    <span aria-hidden="true">·</span>{" "}
-                                    <span className="font-sans">{elapsed}</span>
-                                  </>
-                                ) : null}
-                                {selo.pendencia ? (
-                                  <>
-                                    {" "}
-                                    <span aria-hidden="true">·</span>{" "}
-                                    <span className="text-amber-700 font-sans font-medium">
-                                      Pendência: {selo.pendencia}
-                                    </span>
-                                  </>
-                                ) : null}
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {sanitizeExternalUrl(selo.laudo_pdf_url) && (
-                                <a
-                                  href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title="Abrir PDF do selo em 1 clique"
-                                  className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
-                                >
-                                  <FileText className="w-3.5 h-3.5 shrink-0" />
-                                  <span>PDF</span>
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => openSealModal(selo, true)}
-                                className="min-h-[44px] px-3.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-bold whitespace-nowrap transition-colors"
-                              >
-                                Finalizar
-                              </button>
-                              <button
-                                type="button"
-                                aria-label={`Editar selo ${selo.numero_selo}`}
-                                onClick={() => openSealModal(selo, false)}
-                                className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center transition-colors"
-                              >
-                                <Edit3 className="w-4 h-4" />
-                              </button>
-                              {canManageCadastrosAndDeletes &&
-                                (confirmDeleteId === selo.id ? (
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      disabled={deletingSeloId === selo.id}
-                                      onClick={() => setConfirmDeleteId(null)}
-                                      className="min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
-                                    >
-                                      Cancelar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={deletingSeloId === selo.id}
-                                      onClick={async () => {
-                                        setDeletingSeloId(selo.id);
-                                        try {
-                                          await onExcluirSelo(selo);
-                                          setConfirmDeleteId(null);
-                                        } finally {
-                                          setDeletingSeloId(null);
-                                        }
-                                      }}
-                                      className="min-h-[44px] px-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap transition-colors"
-                                    >
-                                      {deletingSeloId === selo.id ? "Excluindo..." : "Confirmar"}
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    aria-label={`Excluir selo ${selo.numero_selo}`}
-                                    onClick={() => setConfirmDeleteId(selo.id)}
-                                    className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center transition-colors"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                ))}
-                            </div>
-                          </div>
+                {sealListTab === "em_andamento" ? (
+                  <>
+                    {/* Filtros da lista em andamento */}
+                    {(totalOpenSelosCount > 0 || seloFilter) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-[1fr_220px] gap-2.5">
+                        <div className="relative">
+                          <input
+                            type="text"
+                            aria-label="Filtrar número do selo em andamento"
+                            value={seloFilter}
+                            onChange={(e) => setSeloFilter(e.target.value)}
+                            placeholder="Filtrar número do selo em andamento..."
+                            className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                          />
+                          {seloFilter && (
+                            <button
+                              type="button"
+                              aria-label="Limpar filtro do selo"
+                              onClick={() => setSeloFilter("")}
+                              className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                            >
+                              <X className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
-                      );
-                    })}
-
-                    {filteredSelos.length > visibleSealCount && (
-                      <div className="pt-3 flex items-center justify-between gap-3">
-                        <span className="text-xs text-slate-500 font-mono-tabular">
-                          Mostrando {visibleSealCount} de {filteredSelos.length}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setVisibleSealCount((c) => c + 10)}
-                          className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        <select
+                          aria-label="Ordenar selos em andamento"
+                          value={sealSort}
+                          onChange={(e) =>
+                            setSealSort(e.target.value as "tempo-desc" | "tempo-asc" | "alfabetica")
+                          }
+                          className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 focus:bg-white focus:border-[#176b4d] focus:outline-none"
                         >
-                          Mostrar mais
-                        </button>
+                          <option value="tempo-desc">Maior tempo em andamento</option>
+                          <option value="tempo-asc">Menor tempo em andamento</option>
+                          <option value="alfabetica">Ordem numérica / alfabética</option>
+                        </select>
                       </div>
                     )}
-                  </div>
+
+                    {/* Lista de selos em andamento */}
+                    {filteredSelos.length === 0 ? (
+                      <div className="py-6 text-center text-sm text-slate-500">
+                        Nenhum selo em andamento nesta poligonal.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100">
+                        {filteredSelos.slice(0, visibleSealCount).map((selo) => {
+                          const elapsed = daysElapsedLabel(selo.data_inicio);
+                          const orcAudit = getSeloOrcamentoAudit(selo);
+                          return (
+                            <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="text-base font-bold font-mono-tabular text-slate-900">
+                                      Selo {selo.numero_selo}
+                                    </span>
+                                    {orcAudit && (
+                                      <span
+                                        title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                                          orcAudit.isAcima
+                                            ? "border-rose-200 bg-rose-50 text-rose-800"
+                                            : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                        }`}
+                                      >
+                                        <span>
+                                          {orcAudit.isAcima ? "Acima do orçado" : "Conforme"}
+                                        </span>
+                                        <span className="hidden sm:inline font-mono-tabular font-semibold opacity-90">
+                                          · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
+                                        </span>
+                                      </span>
+                                    )}
+                                    {selo._conflict && (
+                                      <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
+                                        <AlertTriangle className="w-3 h-3" />
+                                        Conflito
+                                      </span>
+                                    )}
+                                    {selo._pending && !selo._conflict && (
+                                      <span className="text-xs font-medium text-amber-700 flex items-center gap-1">
+                                        <Clock className="w-3 h-3" />
+                                        Na fila
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs text-slate-500 font-mono-tabular">
+                                    Início: {formatDateBR(selo.data_inicio)}
+                                    {elapsed ? (
+                                      <>
+                                        {" "}
+                                        <span aria-hidden="true">·</span>{" "}
+                                        <span className="font-sans">{elapsed}</span>
+                                      </>
+                                    ) : null}
+                                    {selo.pendencia ? (
+                                      <>
+                                        {" "}
+                                        <span aria-hidden="true">·</span>{" "}
+                                        <span className="text-amber-700 font-sans font-medium">
+                                          Pendência: {selo.pendencia}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {sanitizeExternalUrl(selo.laudo_pdf_url) && (
+                                    <a
+                                      href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      title="Abrir PDF do selo em 1 clique"
+                                      className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                                      <span>PDF</span>
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => openSealModal(selo, true)}
+                                    className="min-h-[44px] px-3.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-bold whitespace-nowrap transition-colors"
+                                  >
+                                    Finalizar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Editar selo ${selo.numero_selo}`}
+                                    onClick={() => openSealModal(selo, false)}
+                                    className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center transition-colors"
+                                  >
+                                    <Edit3 className="w-4 h-4" />
+                                  </button>
+                                  {canManageCadastrosAndDeletes &&
+                                    (confirmDeleteId === selo.id ? (
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={deletingSeloId === selo.id}
+                                          onClick={() => setConfirmDeleteId(null)}
+                                          className="min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+                                        >
+                                          Cancelar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={deletingSeloId === selo.id}
+                                          onClick={async () => {
+                                            setDeletingSeloId(selo.id);
+                                            try {
+                                              await onExcluirSelo(selo);
+                                              setConfirmDeleteId(null);
+                                            } finally {
+                                              setDeletingSeloId(null);
+                                            }
+                                          }}
+                                          className="min-h-[44px] px-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap transition-colors"
+                                        >
+                                          {deletingSeloId === selo.id ? "Excluindo..." : "Confirmar"}
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        aria-label={`Excluir selo ${selo.numero_selo}`}
+                                        onClick={() => setConfirmDeleteId(selo.id)}
+                                        className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center transition-colors"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    ))}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {filteredSelos.length > visibleSealCount && (
+                          <div className="pt-3 flex items-center justify-between gap-3">
+                            <span className="text-xs text-slate-500 font-mono-tabular">
+                              Mostrando {visibleSealCount} de {filteredSelos.length}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setVisibleSealCount((c) => c + 10)}
+                              className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              Mostrar mais
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    {/* Controles da lista Finalizados (janela de 60 dias vs Todos + busca + ordenação) */}
+                    {totalFinalizadosPoligonalCount > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setFinalizadosPeriod("60d")}
+                            className={`min-h-[38px] px-3 rounded-xl border text-xs font-bold transition-colors ${
+                              finalizadosPeriod === "60d"
+                                ? "border-[#176b4d] bg-[#176b4d] text-white"
+                                : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                            }`}
+                          >
+                            Últimos 60 dias ({finalizadosSummary.withinWindowCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setFinalizadosPeriod("todos")}
+                            className={`min-h-[38px] px-3 rounded-xl border text-xs font-bold transition-colors ${
+                              finalizadosPeriod === "todos"
+                                ? "border-[#176b4d] bg-[#176b4d] text-white"
+                                : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                            }`}
+                          >
+                            Todos ({totalFinalizadosPoligonalCount})
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-[1fr_220px] gap-2.5">
+                          <div className="relative">
+                            <input
+                              type="text"
+                              aria-label="Filtrar número do selo finalizado"
+                              value={seloFilter}
+                              onChange={(e) => setSeloFilter(e.target.value)}
+                              placeholder="Filtrar número do selo finalizado..."
+                              className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 pl-3.5 pr-10 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                            />
+                            {seloFilter && (
+                              <button
+                                type="button"
+                                aria-label="Limpar filtro do selo finalizado"
+                                onClick={() => setSeloFilter("")}
+                                className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                          <select
+                            aria-label="Ordenar selos finalizados"
+                            value={finalizadosSort}
+                            onChange={(e) =>
+                              setFinalizadosSort(e.target.value as FinalizedSortOrder)
+                            }
+                            className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                          >
+                            <option value="fim-desc">Finalizados mais recentes</option>
+                            <option value="fim-asc">Finalizados mais antigos</option>
+                            <option value="alfabetica">Ordem numérica / alfabética</option>
+                          </select>
+                        </div>
+
+                        {finalizadosPeriod === "60d" &&
+                          seloFilter.trim().length > 0 &&
+                          finalizadosSummary.olderMatchedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setFinalizadosPeriod("todos")}
+                              className="w-full text-left rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 px-3.5 py-2.5 text-xs font-semibold text-amber-900 transition-colors"
+                            >
+                              Encontrado(s) +{finalizadosSummary.olderMatchedCount} selo(s) fora dos
+                              últimos 60 dias — toque aqui para ver Todos.
+                            </button>
+                          )}
+                      </div>
+                    )}
+
+                    {/* Lista de selos finalizados */}
+                    {finalizadosSummary.items.length === 0 ? (
+                      <div className="py-6 text-center space-y-2.5">
+                        <p className="text-sm text-slate-500">
+                          {totalFinalizadosPoligonalCount === 0
+                            ? "Nenhum selo finalizado nesta poligonal."
+                            : finalizadosPeriod === "60d" && !seloFilter.trim()
+                              ? `Nenhum selo finalizado nos últimos 60 dias nesta poligonal (${totalFinalizadosPoligonalCount} mais antigo(s) disponível(is)).`
+                              : "Nenhum selo finalizado encontrado para o filtro informado."}
+                        </p>
+                        {finalizadosPeriod === "60d" && totalFinalizadosPoligonalCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setFinalizadosPeriod("todos")}
+                            className="min-h-[40px] px-4 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700"
+                          >
+                            Ver todos os {totalFinalizadosPoligonalCount} finalizados
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-100">
+                        {finalizadosSummary.items.slice(0, visibleFinalizedCount).map((selo) => {
+                          const duration = computeDurationDays(selo.data_inicio, selo.data_fim);
+                          const orcAudit = getSeloOrcamentoAudit(selo);
+                          return (
+                            <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="text-base font-bold font-mono-tabular text-slate-900">
+                                      Selo {selo.numero_selo}
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] font-bold">
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      <span>Finalizado</span>
+                                    </span>
+                                    {orcAudit && (
+                                      <span
+                                        title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                                          orcAudit.isAcima
+                                            ? "border-rose-200 bg-rose-50 text-rose-800"
+                                            : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                        }`}
+                                      >
+                                        <span>
+                                          {orcAudit.isAcima ? "Acima do orçado" : "Conforme"}
+                                        </span>
+                                        <span className="hidden sm:inline font-mono-tabular font-semibold opacity-90">
+                                          · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
+                                        </span>
+                                      </span>
+                                    )}
+                                    {selo._conflict && (
+                                      <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
+                                        <AlertTriangle className="w-3 h-3" />
+                                        Conflito
+                                      </span>
+                                    )}
+                                    {selo._pending && !selo._conflict && (
+                                      <span className="text-xs font-medium text-amber-700 flex items-center gap-1">
+                                        <Clock className="w-3 h-3" />
+                                        Na fila
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-xs text-slate-500 font-mono-tabular">
+                                    {selo.data_fim ? `Fim: ${formatDateBR(selo.data_fim)}` : "Finalizado"}
+                                    {selo.data_inicio ? (
+                                      <>
+                                        {" "}
+                                        <span aria-hidden="true">·</span>{" "}
+                                        <span>Início: {formatDateBR(selo.data_inicio)}</span>
+                                      </>
+                                    ) : null}
+                                    {duration !== null ? (
+                                      <>
+                                        {" "}
+                                        <span aria-hidden="true">·</span>{" "}
+                                        <span className="font-sans">
+                                          {duration} {duration === 1 ? "dia" : "dias"}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                    {selo.pendencia ? (
+                                      <>
+                                        {" "}
+                                        <span aria-hidden="true">·</span>{" "}
+                                        <span className="text-amber-700 font-sans font-medium">
+                                          Pendência: {selo.pendencia}
+                                        </span>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {sanitizeExternalUrl(selo.laudo_pdf_url) && (
+                                    <a
+                                      href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      title="Abrir PDF do selo em 1 clique"
+                                      className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                                      <span>PDF</span>
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    aria-label={`Editar selo ${selo.numero_selo}`}
+                                    onClick={() => openSealModal(selo, false)}
+                                    className="min-h-[44px] px-3 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                                  >
+                                    <Edit3 className="w-3.5 h-3.5" />
+                                    <span>Editar</span>
+                                  </button>
+                                  {canManageCadastrosAndDeletes &&
+                                    (confirmDeleteId === selo.id ? (
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={deletingSeloId === selo.id}
+                                          onClick={() => setConfirmDeleteId(null)}
+                                          className="min-h-[44px] px-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+                                        >
+                                          Cancelar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={deletingSeloId === selo.id}
+                                          onClick={async () => {
+                                            setDeletingSeloId(selo.id);
+                                            try {
+                                              await onExcluirSelo(selo);
+                                              setConfirmDeleteId(null);
+                                            } finally {
+                                              setDeletingSeloId(null);
+                                            }
+                                          }}
+                                          className="min-h-[44px] px-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap transition-colors"
+                                        >
+                                          {deletingSeloId === selo.id ? "Excluindo..." : "Confirmar"}
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        aria-label={`Excluir selo ${selo.numero_selo}`}
+                                        onClick={() => setConfirmDeleteId(selo.id)}
+                                        className="min-h-[44px] min-w-[44px] rounded-xl border border-slate-200 hover:bg-red-50 hover:text-red-600 text-slate-500 flex items-center justify-center transition-colors"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    ))}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {finalizadosSummary.items.length > visibleFinalizedCount && (
+                          <div className="pt-3 flex items-center justify-between gap-3">
+                            <span className="text-xs text-slate-500 font-mono-tabular">
+                              Mostrando {visibleFinalizedCount} de {finalizadosSummary.items.length}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setVisibleFinalizedCount((c) => c + 20)}
+                              className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                            >
+                              Mostrar mais (+20 · restam{" "}
+                              {finalizadosSummary.items.length - visibleFinalizedCount})
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
                 )}
               </section>
 
@@ -1930,12 +2314,56 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   </div>
                   <button
                     type="submit"
-                    className="h-12 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-semibold text-sm whitespace-nowrap flex items-center justify-center gap-2 transition-all"
+                    disabled={Boolean(equivalentExistingSeal.samePoly)}
+                    className="h-12 px-5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 active:scale-[0.99] text-white font-semibold text-sm whitespace-nowrap flex items-center justify-center gap-2 transition-all"
                   >
                     <Plus className="w-4 h-4" />
                     <span>Adicionar selo</span>
                   </button>
                 </form>
+
+                {equivalentExistingSeal.samePoly ? (
+                  <div className="rounded-xl px-3.5 py-2.5 text-xs bg-amber-50 border border-amber-200 text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                      <span>
+                        Entrada bloqueada: já existe o selo equivalente{" "}
+                        <strong className="font-mono-tabular">
+                          {equivalentExistingSeal.samePoly.numero_selo}
+                        </strong>{" "}
+                        ({equivalentExistingSeal.samePoly.status === "finalizado"
+                          ? "Finalizado"
+                          : "Em andamento"}) nesta poligonal.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openSealModal(equivalentExistingSeal.samePoly!, false)}
+                      className="min-h-[34px] px-3 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-semibold shrink-0"
+                    >
+                      Abrir selo {equivalentExistingSeal.samePoly.numero_selo}
+                    </button>
+                  </div>
+                ) : (
+                  novoSeloNumero.trim() &&
+                  canonicalNovoSelo &&
+                  canonicalNovoSelo !== novoSeloNumero.trim() && (
+                    <div className="rounded-xl px-3.5 py-2 text-xs bg-slate-50 border border-slate-200 text-slate-700 flex items-center justify-between gap-2">
+                      <span>
+                        Padronização automática: será salvo como{" "}
+                        <strong className="font-mono-tabular text-[#176b4d]">
+                          {canonicalNovoSelo}
+                        </strong>{" "}
+                        para evitar duplicidade (ex.: A2 vs A02).
+                      </span>
+                      {equivalentExistingSeal.otherPoly && (
+                        <span className="text-[11px] text-amber-700 font-semibold">
+                          Obs.: existe em Poligonal {equivalentExistingSeal.otherPoly.poligonal}
+                        </span>
+                      )}
+                    </div>
+                  )
+                )}
 
                 {seloMsg && (
                   <div

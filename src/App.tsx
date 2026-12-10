@@ -162,6 +162,12 @@ export default function App() {
   const isDesktop = useIsDesktop();
   const supabaseReady = isSupabaseConfigured();
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
+  const [visitedTabs, setVisitedTabs] = useState<Record<ActiveTab, boolean>>({
+    checklist: true,
+    resumo: false,
+    servicos_selos: false,
+    sync: false,
+  });
   const [authChecking, setAuthChecking] = useState(true);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [localDemoMode, setLocalDemoMode] = useState(false);
@@ -195,13 +201,16 @@ export default function App() {
   } | null>(null);
   const lookupRequestCounterRef = useRef(0);
 
-  const [isLocationSearching, setIsLocationSearching] = useState(false);
-  const [isInputFocused, setIsInputFocused] = useState(false);
-  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false);
-  const blurTimerRef = useRef<number | null>(null);
   const lastAutoSyncMsRef = useRef<number>(0);
 
-  const hideMobileNav = isLocationSearching || isInputFocused || isKeyboardOpen;
+  const switchTab = useCallback((nextTab: ActiveTab) => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.tagName !== "BODY") {
+      active.blur();
+    }
+    setActiveTab(nextTab);
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }, []);
 
   const selosEmAndamento = useMemo(
     () =>
@@ -386,61 +395,6 @@ export default function App() {
     syncStatus.errorCount,
     syncStatus.syncing,
   ]);
-
-  // Recolhe barra inferior móvel quando teclado abre
-  useEffect(() => {
-    const isEditableElement = (el: EventTarget | null): el is HTMLElement => {
-      if (!(el instanceof HTMLElement)) return false;
-      const tag = el.tagName;
-      if (tag === "TEXTAREA") return true;
-      if (tag === "INPUT") {
-        const type = (el as HTMLInputElement).type;
-        return !["checkbox", "radio", "button", "submit", "reset"].includes(type);
-      }
-      return false;
-    };
-
-    const handleFocusIn = (e: FocusEvent) => {
-      if (blurTimerRef.current !== null) {
-        window.clearTimeout(blurTimerRef.current);
-        blurTimerRef.current = null;
-      }
-      if (isEditableElement(e.target)) {
-        setIsInputFocused(true);
-      }
-    };
-
-    const handleFocusOut = () => {
-      if (blurTimerRef.current !== null) {
-        window.clearTimeout(blurTimerRef.current);
-      }
-      blurTimerRef.current = window.setTimeout(() => {
-        setIsInputFocused(isEditableElement(document.activeElement));
-      }, 150);
-    };
-
-    document.addEventListener("focusin", handleFocusIn);
-    document.addEventListener("focusout", handleFocusOut);
-    return () => {
-      document.removeEventListener("focusin", handleFocusIn);
-      document.removeEventListener("focusout", handleFocusOut);
-      if (blurTimerRef.current !== null) {
-        window.clearTimeout(blurTimerRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    let maxHeight = vv.height;
-    const handleResize = () => {
-      if (vv.height > maxHeight) maxHeight = vv.height;
-      setIsKeyboardOpen(maxHeight - vv.height > 140);
-    };
-    vv.addEventListener("resize", handleResize);
-    return () => vv.removeEventListener("resize", handleResize);
-  }, []);
 
   const triggerSync = useCallback(
     async (forceRetryAll = false) => {
@@ -634,6 +588,10 @@ export default function App() {
   const canManageAdmin = !supabaseReady || userProfile?.role === "administrador";
 
   useEffect(() => {
+    setVisitedTabs((prev) => (prev[activeTab] ? prev : { ...prev, [activeTab]: true }));
+  }, [activeTab]);
+
+  useEffect(() => {
     if (!canManageAdmin && activeTab === "sync") {
       setActiveTab("checklist");
     }
@@ -672,13 +630,14 @@ export default function App() {
   const currentTabTheme = TAB_THEMES[activeTab];
 
   return (
-    <div className={`min-h-screen flex flex-col ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
+    <>
+    <div className={`min-h-dvh flex flex-col overflow-x-clip ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
       {/* Top Bar */}
       <header className={`sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md ${currentTabTheme.headerBorder} print:hidden`}>
         <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => setActiveTab("checklist")}
+            onClick={() => switchTab("checklist")}
             className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
           >
             <span className={`w-7 h-7 rounded-lg ${currentTabTheme.dotBg} text-white flex items-center justify-center transition-colors`}>
@@ -690,7 +649,7 @@ export default function App() {
           <nav aria-label="Abas principais" className="hidden md:flex items-center gap-1.5 text-sm">
             <button
               type="button"
-              onClick={() => setActiveTab("checklist")}
+              onClick={() => switchTab("checklist")}
               className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "checklist"
                   ? TAB_THEMES.checklist.desktopActive
@@ -702,7 +661,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab("resumo")}
+              onClick={() => switchTab("resumo")}
               className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "resumo"
                   ? TAB_THEMES.resumo.desktopActive
@@ -714,7 +673,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setActiveTab("servicos_selos")}
+              onClick={() => switchTab("servicos_selos")}
               className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "servicos_selos"
                   ? TAB_THEMES.servicos_selos.desktopActive
@@ -727,7 +686,7 @@ export default function App() {
             {canManageAdmin && (
               <button
                 type="button"
-                onClick={() => setActiveTab("sync")}
+                onClick={() => switchTab("sync")}
                 className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                   activeTab === "sync"
                     ? TAB_THEMES.sync.desktopActive
@@ -749,7 +708,7 @@ export default function App() {
             {canManageAdmin ? (
               <button
                 type="button"
-                onClick={() => setActiveTab("sync")}
+                onClick={() => switchTab("sync")}
                 title={isOnline ? "Conectado à internet" : "Modo offline"}
                 className={`min-h-[36px] px-2.5 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
                   isOnline
@@ -868,7 +827,7 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("sync")}
+                onClick={() => switchTab("sync")}
                 className="px-2.5 py-1 rounded-lg border border-red-300 text-red-800 font-semibold"
               >
                 Ver fila
@@ -887,7 +846,7 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => setActiveTab("servicos_selos")}
+              onClick={() => switchTab("servicos_selos")}
               className="px-2.5 py-1 rounded-lg border border-amber-300 text-amber-900 font-semibold"
             >
               Verificar Apps Script
@@ -897,135 +856,137 @@ export default function App() {
       )}
 
       {/* Conteúdo Principal */}
-      <main
-        className={`flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 md:pb-10 print:p-0 print:max-w-none ${
-          hideMobileNav ? "pb-6" : "pb-24"
-        }`}
-      >
-        {activeTab === "checklist" && (
-          <ChecklistView
-            areas={cache.areas}
-            construtoras={cache.construtoras}
-            poligonaisPorArea={cache.poligonaisPorArea}
-            poligonaisDetalhadas={cache.poligonaisDetalhadas}
-            selosEmAndamento={selosEmAndamento}
-            selosTodos={cache.selosTodos}
-            gasUrl={gasUrl}
-            isConnected={isOnline && supabaseReady}
-            syncVersion={syncVersion}
-            canManageCadastrosAndDeletes={canManageAdmin}
-            onRefreshPoligonais={async () => {}}
-            onRefreshSelos={async () => {}}
-            onCreateCadastro={handleCreateCadastro}
-            onEditCadastro={handleEditCadastro}
-            onDeletePoligonal={handleDeletePoligonal}
-            onDeleteArea={handleDeleteArea}
-            onRegistrarVistoria={handleRegistrarVistoria}
-            onCriarSelo={handleCriarSelo}
-            onAtualizarSelo={handleAtualizarSelo}
-            onExcluirSelo={handleExcluirSelo}
-            onSearchFocusChange={setIsLocationSearching}
-          />
-        )}
-
-        {activeTab === "resumo" && (
-          <Suspense
-            fallback={
-              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
-                <RefreshCw className="w-4 h-4 animate-spin text-blue-700" />
-                <span>Carregando resumo...</span>
-              </div>
-            }
-          >
-            <ResumoView
+      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-10 print:p-0 print:max-w-none">
+        {visitedTabs.checklist && (
+          <div className={activeTab === "checklist" ? "block" : "hidden print:hidden"}>
+            <ChecklistView
+              areas={cache.areas}
               construtoras={cache.construtoras}
-              areas={cache.areas}
               poligonaisPorArea={cache.poligonaisPorArea}
               poligonaisDetalhadas={cache.poligonaisDetalhadas}
               selosEmAndamento={selosEmAndamento}
               selosTodos={cache.selosTodos}
               gasUrl={gasUrl}
-              isOnline={isOnline}
               isConnected={isOnline && supabaseReady}
-              canManageDeletes={canManageAdmin}
               syncVersion={syncVersion}
-              onOpenSetup={() => void triggerSync(true)}
-              onInspectSeloServicos={handleInspectSeloServicos}
-            />
-          </Suspense>
-        )}
-
-        {activeTab === "servicos_selos" && (
-          <Suspense
-            fallback={
-              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
-                <RefreshCw className="w-4 h-4 animate-spin text-[#5b21b6]" />
-                <span>Carregando serviços...</span>
-              </div>
-            }
-          >
-            <ServicosSelosView
-              gasUrl={gasUrl}
-              areas={cache.areas}
-              poligonaisPorArea={cache.poligonaisPorArea}
-              selosEmAndamento={selosEmAndamento}
-              selosTodos={cache.selosTodos}
-              isConnected={Boolean(gasUrl.trim())}
-              isOnline={isOnline}
-              defaultResponsavel={userProfile?.nome || ""}
-              supportsServicosSelos={cache.supportsServicosSelos}
-              servicosSelosParserVersion={cache.servicosSelosParserVersion}
-              onMarkSupportsServicosSelos={(supported, parserVersion) =>
-                setCache((prev) => ({
-                  ...prev,
-                  supportsServicosSelos: supported,
-                  servicosSelosParserVersion:
-                    parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
-                }))
-              }
-              onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
-              onUpdateServicoSelo={handleUpdateServicoSelo}
-              onCreateServicoSelo={handleCreateServicoSelo}
-              canManageScript={canManageAdmin}
-              syncVersion={syncVersion}
-              onSearchFocusChange={setIsLocationSearching}
-              initialLookup={servicosLookupTarget}
-            />
-          </Suspense>
-        )}
-
-        {activeTab === "sync" && canManageAdmin && (
-          <Suspense
-            fallback={
-              <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
-                <RefreshCw className="w-4 h-4 animate-spin text-amber-700" />
-                <span>Carregando fila e sincronização...</span>
-              </div>
-            }
-          >
-            <SyncQueueView
-              outbox={outbox}
-              syncStatus={syncStatus}
-              userProfile={userProfile}
-              gasBackupUrl={gasUrl}
-              areas={cache.areas}
-              poligonaisDetalhadas={cache.poligonaisDetalhadas}
-              poligonaisPorArea={cache.poligonaisPorArea}
-              selosReferencia={
-                cache.selosTodos && cache.selosTodos.length > 0 ? cache.selosTodos : selosEmAndamento
-              }
-              onSyncNow={() => triggerSync(true)}
-              onRemoveItem={async (clientOpId) => {
-                await syncEngine.removeOutboxItem(clientOpId);
-                await refreshFromDexie();
-              }}
-              onOpenConflictModal={() => setShowConflictModal(true)}
-              onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
+              canManageCadastrosAndDeletes={canManageAdmin}
+              onRefreshPoligonais={async () => {}}
+              onRefreshSelos={async () => {}}
               onCreateCadastro={handleCreateCadastro}
-              onMigrationComplete={() => triggerSync(false)}
-              onSignOut={handleSignOut}
+              onEditCadastro={handleEditCadastro}
+              onDeletePoligonal={handleDeletePoligonal}
+              onDeleteArea={handleDeleteArea}
+              onRegistrarVistoria={handleRegistrarVistoria}
+              onCriarSelo={handleCriarSelo}
+              onAtualizarSelo={handleAtualizarSelo}
+              onExcluirSelo={handleExcluirSelo}
             />
-          </Suspense>
+          </div>
+        )}
+
+        {visitedTabs.resumo && (
+          <div className={activeTab === "resumo" ? "block" : "hidden print:hidden"}>
+            <Suspense
+              fallback={
+                <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                  <RefreshCw className="w-4 h-4 animate-spin text-blue-700" />
+                  <span>Carregando resumo...</span>
+                </div>
+              }
+            >
+              <ResumoView
+                construtoras={cache.construtoras}
+                areas={cache.areas}
+                poligonaisPorArea={cache.poligonaisPorArea}
+                poligonaisDetalhadas={cache.poligonaisDetalhadas}
+                selosEmAndamento={selosEmAndamento}
+                selosTodos={cache.selosTodos}
+                gasUrl={gasUrl}
+                isOnline={isOnline}
+                isConnected={isOnline && supabaseReady}
+                canManageDeletes={canManageAdmin}
+                syncVersion={syncVersion}
+                onOpenSetup={() => void triggerSync(true)}
+                onInspectSeloServicos={handleInspectSeloServicos}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {visitedTabs.servicos_selos && (
+          <div className={activeTab === "servicos_selos" ? "block" : "hidden print:hidden"}>
+            <Suspense
+              fallback={
+                <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                  <RefreshCw className="w-4 h-4 animate-spin text-[#5b21b6]" />
+                  <span>Carregando serviços...</span>
+                </div>
+              }
+            >
+              <ServicosSelosView
+                gasUrl={gasUrl}
+                areas={cache.areas}
+                poligonaisPorArea={cache.poligonaisPorArea}
+                selosEmAndamento={selosEmAndamento}
+                selosTodos={cache.selosTodos}
+                isConnected={Boolean(gasUrl.trim())}
+                isOnline={isOnline}
+                defaultResponsavel={userProfile?.nome || ""}
+                supportsServicosSelos={cache.supportsServicosSelos}
+                servicosSelosParserVersion={cache.servicosSelosParserVersion}
+                onMarkSupportsServicosSelos={(supported, parserVersion) =>
+                  setCache((prev) => ({
+                    ...prev,
+                    supportsServicosSelos: supported,
+                    servicosSelosParserVersion:
+                      parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
+                  }))
+                }
+                onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
+                onUpdateServicoSelo={handleUpdateServicoSelo}
+                onCreateServicoSelo={handleCreateServicoSelo}
+                canManageScript={canManageAdmin}
+                syncVersion={syncVersion}
+                initialLookup={servicosLookupTarget}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {visitedTabs.sync && canManageAdmin && (
+          <div className={activeTab === "sync" ? "block" : "hidden print:hidden"}>
+            <Suspense
+              fallback={
+                <div className="py-12 flex items-center justify-center gap-2 text-sm font-semibold text-slate-500">
+                  <RefreshCw className="w-4 h-4 animate-spin text-amber-700" />
+                  <span>Carregando fila e sincronização...</span>
+                </div>
+              }
+            >
+              <SyncQueueView
+                outbox={outbox}
+                syncStatus={syncStatus}
+                userProfile={userProfile}
+                gasBackupUrl={gasUrl}
+                areas={cache.areas}
+                poligonaisDetalhadas={cache.poligonaisDetalhadas}
+                poligonaisPorArea={cache.poligonaisPorArea}
+                selosReferencia={
+                  cache.selosTodos && cache.selosTodos.length > 0 ? cache.selosTodos : selosEmAndamento
+                }
+                onSyncNow={() => triggerSync(true)}
+                onRemoveItem={async (clientOpId) => {
+                  await syncEngine.removeOutboxItem(clientOpId);
+                  await refreshFromDexie();
+                }}
+                onOpenConflictModal={() => setShowConflictModal(true)}
+                onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
+                onCreateCadastro={handleCreateCadastro}
+                onMigrationComplete={() => triggerSync(false)}
+                onSignOut={handleSignOut}
+              />
+            </Suspense>
+          </div>
         )}
       </main>
 
@@ -1045,89 +1006,88 @@ export default function App() {
         />
       )}
 
-      {/* Navegação Inferior Fixa no Celular */}
-      <nav
-        aria-label="Navegação principal"
-        aria-hidden={hideMobileNav}
-        className={`md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe transition-all duration-150 print:hidden ${
-          hideMobileNav ? "translate-y-full opacity-0 pointer-events-none" : "translate-y-0 opacity-100"
-        }`}
-      >
-        <div className={`grid ${canManageAdmin ? "grid-cols-4" : "grid-cols-3"} h-16 items-stretch`}>
-          <button
-            type="button"
-            onClick={() => setActiveTab("checklist")}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === "checklist"
-                ? TAB_THEMES.checklist.mobileActive
-                : "text-slate-500 font-medium"
-            }`}
-          >
-            {activeTab === "checklist" && (
-              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.checklist.mobileTopBar}`} />
-            )}
-            <ListChecks className={`w-5 h-5 ${activeTab === "checklist" ? "text-[#176b4d]" : "text-emerald-700/60"}`} />
-            <span className="text-[11px] whitespace-nowrap">Checklist</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("resumo")}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === "resumo"
-                ? TAB_THEMES.resumo.mobileActive
-                : "text-slate-500 font-medium"
-            }`}
-          >
-            {activeTab === "resumo" && (
-              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.resumo.mobileTopBar}`} />
-            )}
-            <PieChart className={`w-5 h-5 ${activeTab === "resumo" ? "text-blue-700" : "text-blue-700/60"}`} />
-            <span className="text-[11px] whitespace-nowrap">Resumo</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab("servicos_selos")}
-            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-              activeTab === "servicos_selos"
-                ? TAB_THEMES.servicos_selos.mobileActive
-                : "text-slate-500 font-medium"
-            }`}
-          >
-            {activeTab === "servicos_selos" && (
-              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.servicos_selos.mobileTopBar}`} />
-            )}
-            <Wrench className={`w-5 h-5 ${activeTab === "servicos_selos" ? "text-[#5b21b6]" : "text-violet-700/60"}`} />
-            <span className="text-[11px] whitespace-nowrap">Serviços</span>
-          </button>
-
-          {canManageAdmin && (
-            <button
-              type="button"
-              onClick={() => setActiveTab("sync")}
-              className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
-                activeTab === "sync"
-                  ? TAB_THEMES.sync.mobileActive
-                  : "text-slate-500 font-medium"
-              }`}
-            >
-              {activeTab === "sync" && (
-                <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.sync.mobileTopBar}`} />
-              )}
-              <div className="relative">
-                <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""} ${activeTab === "sync" ? "text-amber-700" : "text-amber-700/60"}`} />
-                {(totalPendingAttention > 0 || conflicts.length > 0) && (
-                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
-                    {totalPendingAttention + conflicts.length}
-                  </span>
-                )}
-              </div>
-              <span className="text-[11px] whitespace-nowrap">Sync</span>
-            </button>
-          )}
-        </div>
-      </nav>
     </div>
+
+    {/* Navegação Inferior Fixa no Celular (fora do wrapper overflow-x-clip para nunca desaparecer) */}
+    <nav
+      aria-label="Navegação principal"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] pb-safe print:hidden"
+    >
+      <div className={`grid ${canManageAdmin ? "grid-cols-4" : "grid-cols-3"} h-16 items-stretch`}>
+        <button
+          type="button"
+          onClick={() => switchTab("checklist")}
+          className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            activeTab === "checklist"
+              ? TAB_THEMES.checklist.mobileActive
+              : "text-slate-500 font-medium"
+          }`}
+        >
+          {activeTab === "checklist" && (
+            <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.checklist.mobileTopBar}`} />
+          )}
+          <ListChecks className={`w-5 h-5 ${activeTab === "checklist" ? "text-[#176b4d]" : "text-emerald-700/60"}`} />
+          <span className="text-[11px] whitespace-nowrap">Checklist</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => switchTab("resumo")}
+          className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            activeTab === "resumo"
+              ? TAB_THEMES.resumo.mobileActive
+              : "text-slate-500 font-medium"
+          }`}
+        >
+          {activeTab === "resumo" && (
+            <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.resumo.mobileTopBar}`} />
+          )}
+          <PieChart className={`w-5 h-5 ${activeTab === "resumo" ? "text-blue-700" : "text-blue-700/60"}`} />
+          <span className="text-[11px] whitespace-nowrap">Resumo</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => switchTab("servicos_selos")}
+          className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+            activeTab === "servicos_selos"
+              ? TAB_THEMES.servicos_selos.mobileActive
+              : "text-slate-500 font-medium"
+          }`}
+        >
+          {activeTab === "servicos_selos" && (
+            <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.servicos_selos.mobileTopBar}`} />
+          )}
+          <Wrench className={`w-5 h-5 ${activeTab === "servicos_selos" ? "text-[#5b21b6]" : "text-violet-700/60"}`} />
+          <span className="text-[11px] whitespace-nowrap">Serviços</span>
+        </button>
+
+        {canManageAdmin && (
+          <button
+            type="button"
+            onClick={() => switchTab("sync")}
+            className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              activeTab === "sync"
+                ? TAB_THEMES.sync.mobileActive
+                : "text-slate-500 font-medium"
+            }`}
+          >
+            {activeTab === "sync" && (
+              <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.sync.mobileTopBar}`} />
+            )}
+            <div className="relative">
+              <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""} ${activeTab === "sync" ? "text-amber-700" : "text-amber-700/60"}`} />
+              {(totalPendingAttention > 0 || conflicts.length > 0) && (
+                <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
+                  {totalPendingAttention + conflicts.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] whitespace-nowrap">Sync</span>
+          </button>
+        )}
+      </div>
+    </nav>
+    </>
   );
 }

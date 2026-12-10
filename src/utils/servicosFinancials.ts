@@ -1,0 +1,421 @@
+import {
+  normalizeArea,
+  normalizeSeal,
+  normalizeText,
+  parseMoneyValue,
+} from "../services/checklistClient";
+import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
+import { resolveAreaByLocationName } from "./executiveAnalytics";
+import { deriveUnitPriceFromRow, getItemQtdPrevista, getItemValorFinal } from "./servicosGroup";
+
+export const SELO_TETO_ORCAMENTO = 16200;
+
+export interface CatalogoUnitPriceMap {
+  byPair: Map<string, number>;
+  byDesc: Map<string, number>;
+}
+
+export interface RowFinancialBreakdown {
+  qtdOriginal: number;
+  adicao: number;
+  supressao: number;
+  qtdFinal: number;
+  unitPrice: number | null;
+  valorOriginal: number;
+  valorAdicao: number;
+  valorSupressao: number;
+  impactoLiquido: number;
+  valorFinalCalculado: number;
+  valorColW: number | null;
+  unidadeLabel: string;
+  isAppAdded: boolean;
+}
+
+export interface SeloItemWithFinance {
+  item: ServicoSeloItem;
+  fin: RowFinancialBreakdown;
+}
+
+export interface SeloOrcamentoDetalhado {
+  key: string;
+  numeroSelo: string;
+  localizacao: string;
+  poligonal: string;
+  construtora: string;
+  proprietario: string;
+  status: "em_andamento" | "finalizado" | null;
+  qtdItensTotal: number;
+  qtdItensOriginais: number;
+  qtdItensAdicionadosApp: number;
+  qtdItensAlterados: number;
+  totalAdicaoQtd: number;
+  totalSupressaoQtd: number;
+  valorOriginalTotal: number;
+  valorAdicoesTotal: number;
+  valorSupressoesTotal: number;
+  impactoLiquidoTotal: number;
+  valorFinalCalculadoTotal: number;
+  valorColWTotal: number;
+  hasValorFinal: boolean;
+  teto: number;
+  diferencaOriginal: number;
+  percentualOriginal: number;
+  isAcimaOriginal: boolean;
+  diferencaCalculada: number;
+  percentualCalculado: number;
+  isAcimaCalculado: boolean;
+  itens: SeloItemWithFinance[];
+  itensAlterados: SeloItemWithFinance[];
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function detectColLayout(item: ServicoSeloItem): {
+  qIsQuantity: boolean;
+  pVal: number | null;
+  qVal: number | null;
+  unidadeLabel: string;
+} {
+  const pRaw = String(item.colP?.valorFormatado || item.colP?.valor || "").trim();
+  const pTitle = String(item.colP?.titulo || "").toLowerCase();
+  const qTitle = String(item.colQ?.titulo || "").toLowerCase();
+  const pVal = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado);
+  const qVal = parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
+  const qIsQuantity =
+    (pTitle.includes("unid") && (qTitle.includes("quant") || qTitle.includes("qtd"))) ||
+    (pVal === null &&
+      qVal !== null &&
+      (qTitle.includes("quant") ||
+        qTitle.includes("qtd") ||
+        (!qTitle.includes("total") && !qTitle.includes("valor"))));
+
+  const unidadeLabel = qIsQuantity && pRaw && pRaw !== "—" && pRaw !== "-" ? pRaw : "";
+  return { qIsQuantity, pVal, qVal, unidadeLabel };
+}
+
+export function buildCatalogoUnitPriceMap(
+  remoteCatalogo: ServicoCatalogoItem[],
+  servicosCache: ServicoSeloItem[] = [],
+): CatalogoUnitPriceMap {
+  const byPair = new Map<string, number>();
+  const byDesc = new Map<string, number>();
+
+  for (const item of remoteCatalogo) {
+    if (
+      typeof item.valorUnitario !== "number" ||
+      !Number.isFinite(item.valorUnitario) ||
+      item.valorUnitario <= 0
+    ) {
+      continue;
+    }
+    const descNorm = normalizeArea(item.descricao || "");
+    if (!descNorm) continue;
+    const tipoNorm = normalizeArea(item.tipo || "");
+    if (tipoNorm && !byPair.has(`${tipoNorm}::${descNorm}`)) {
+      byPair.set(`${tipoNorm}::${descNorm}`, item.valorUnitario);
+    }
+    if (!byDesc.has(descNorm)) {
+      byDesc.set(descNorm, item.valorUnitario);
+    }
+  }
+
+  // Complementa com linhas sincronizadas (não pendentes) da planilha para serviços ausentes no catálogo
+  for (const row of servicosCache) {
+    if (row._pending || row.rowNumber <= 0) continue;
+    const descNorm = normalizeArea(row.colO?.valorFormatado || "");
+    if (!descNorm) continue;
+    const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
+    const unit = deriveUnitPriceFromRow(row);
+    if (unit === null || unit <= 0) continue;
+    if (tipoNorm && !byPair.has(`${tipoNorm}::${descNorm}`)) {
+      byPair.set(`${tipoNorm}::${descNorm}`, unit);
+    }
+    if (!byDesc.has(descNorm)) {
+      byDesc.set(descNorm, unit);
+    }
+  }
+
+  return { byPair, byDesc };
+}
+
+export function resolveSafeUnitPrice(
+  row: ServicoSeloItem,
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap,
+): number | null {
+  const { qIsQuantity, pVal, qVal } = detectColLayout(row);
+  const isAppAdded = (row.rowNumber ?? 0) <= 0;
+
+  // 1. Para linhas originais no layout [Col P = Qtd, Col Q = Total Inicial], Q / P é exato da composição original
+  if (!isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
+    return round4(qVal / pVal);
+  }
+
+  // 2. Catálogo oficial da aba 'serviços' + irmãos sincronizados (não é afetado por edições _pending em fila offline)
+  if (catalogoUnitPriceMap) {
+    const descNorm = normalizeArea(row.colO?.valorFormatado || "");
+    if (descNorm) {
+      const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
+      const fromCat =
+        (tipoNorm ? catalogoUnitPriceMap.byPair.get(`${tipoNorm}::${descNorm}`) : undefined) ??
+        catalogoUnitPriceMap.byDesc.get(descNorm) ??
+        null;
+      if (fromCat !== null && fromCat > 0) {
+        return fromCat;
+      }
+    }
+  }
+
+  // 3. Para linhas incluídas no app que gravaram Qtd (P) e Total (Q) de referência
+  if (isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
+    return round4(qVal / pVal);
+  }
+
+  // 4. Fallback pela Coluna W apenas quando a linha não está pendente na fila offline
+  if (!isAppAdded && !row._pending) {
+    const derived = deriveUnitPriceFromRow(row);
+    if (derived !== null && derived > 0) {
+      return derived;
+    }
+  }
+
+  // 5. Se a linha está pendente sem catálogo, mas adicao == 0 e supressao == 0, Col W / qtdOriginal continua válida
+  if (!isAppAdded && Number(row.adicao ?? 0) === 0 && Number(row.supressao ?? 0) === 0) {
+    const derived = deriveUnitPriceFromRow(row);
+    if (derived !== null && derived > 0) {
+      return derived;
+    }
+  }
+
+  return null;
+}
+
+export function computeRowFinancialBreakdown(
+  row: ServicoSeloItem,
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap,
+): RowFinancialBreakdown {
+  const isAppAdded = (row.rowNumber ?? 0) <= 0;
+  const { qIsQuantity, qVal, unidadeLabel } = detectColLayout(row);
+  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round2(getItemQtdPrevista(row)));
+  const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
+  const supressao = Math.max(0, round2(Number(row.supressao ?? 0)));
+  const qtdFinal = Math.max(0, round2(qtdOriginal + adicao - supressao));
+
+  const unitPrice = resolveSafeUnitPrice(row, catalogoUnitPriceMap);
+  const vf = getItemValorFinal(row);
+
+  let valorOriginal = 0;
+  if (isAppAdded) {
+    valorOriginal = 0;
+  } else if (!qIsQuantity && qVal !== null) {
+    valorOriginal = round2(qVal);
+  } else if (unitPrice !== null && unitPrice > 0) {
+    valorOriginal = round2(qtdOriginal * unitPrice);
+  } else if (adicao === 0 && supressao === 0 && vf !== null) {
+    valorOriginal = vf;
+  } else if (vf !== null) {
+    valorOriginal = vf;
+  }
+
+  const valorAdicao = unitPrice !== null && unitPrice > 0 ? round2(adicao * unitPrice) : 0;
+  const valorSupressao = unitPrice !== null && unitPrice > 0 ? round2(supressao * unitPrice) : 0;
+  const impactoLiquido = round2(valorAdicao - valorSupressao);
+
+  let valorFinalCalculado: number;
+  if (!isAppAdded && adicao === 0 && supressao === 0 && vf !== null && (qIsQuantity || Math.abs(vf - valorOriginal) < 0.05)) {
+    valorFinalCalculado = vf;
+  } else if (unitPrice !== null && unitPrice > 0) {
+    valorFinalCalculado = Math.max(0, round2(valorOriginal + valorAdicao - valorSupressao));
+  } else if (vf !== null) {
+    valorFinalCalculado = vf;
+  } else {
+    valorFinalCalculado = valorOriginal;
+  }
+
+  return {
+    qtdOriginal,
+    adicao,
+    supressao,
+    qtdFinal,
+    unitPrice: unitPrice !== null && unitPrice > 0 ? round2(unitPrice) : null,
+    valorOriginal,
+    valorAdicao,
+    valorSupressao,
+    impactoLiquido,
+    valorFinalCalculado,
+    valorColW: vf,
+    unidadeLabel,
+    isAppAdded,
+  };
+}
+
+export function buildSelosFinancialSummaries(params: {
+  servicos: ServicoSeloItem[];
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap;
+  areas?: AreaItem[];
+  selosReferencia?: SeloItem[];
+  teto?: number;
+}): SeloOrcamentoDetalhado[] {
+  const teto = params.teto ?? SELO_TETO_ORCAMENTO;
+  const areas = params.areas ?? [];
+  const selosRef = (params.selosReferencia ?? []).filter((s) => !s.deleted_at);
+
+  const areaByKey = new Map<string, AreaItem>();
+  for (const a of areas) {
+    areaByKey.set(normalizeArea(a.nome), a);
+  }
+
+  const seloByCompositeKey = new Map<string, SeloItem>();
+  for (const s of selosRef) {
+    const k = `${normalizeArea(s.localizacao)}::${normalizeText(s.poligonal)}::${normalizeSeal(s.numero_selo)}`;
+    seloByCompositeKey.set(k, s);
+  }
+
+  const map = new Map<
+    string,
+    {
+      key: string;
+      numeroSelo: string;
+      localizacao: string;
+      poligonal: string;
+      construtora: string;
+      proprietario: string;
+      status: "em_andamento" | "finalizado" | null;
+      qtdItensOriginais: number;
+      qtdItensAdicionadosApp: number;
+      qtdItensAlterados: number;
+      totalAdicaoQtd: number;
+      totalSupressaoQtd: number;
+      valorOriginalTotal: number;
+      valorAdicoesTotal: number;
+      valorSupressoesTotal: number;
+      valorFinalCalculadoTotal: number;
+      valorColWTotal: number;
+      hasValorFinal: boolean;
+      itens: SeloItemWithFinance[];
+      itensAlterados: SeloItemWithFinance[];
+    }
+  >();
+
+  for (const row of params.servicos) {
+    const loc = String(row.localizacaoTratada || row.colunaG || "").trim();
+    const poly = String(row.poligonalTratada || "").trim();
+    const numSelo = String(
+      row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`,
+    ).trim();
+    const key = `${normalizeArea(loc)}::${normalizeText(poly)}::${normalizeSeal(numSelo)}`;
+
+    let entry = map.get(key);
+    if (!entry) {
+      const matchedSelo =
+        row.seloAbaSelos ||
+        seloByCompositeKey.get(key) ||
+        selosRef.find(
+          (s) =>
+            normalizeArea(s.localizacao) === normalizeArea(loc) &&
+            normalizeSeal(s.numero_selo) === normalizeSeal(numSelo) &&
+            (!poly || !s.poligonal || normalizeText(s.poligonal) === normalizeText(poly)),
+        ) ||
+        null;
+      const resolvedLoc = loc || matchedSelo?.localizacao || "Sem localização";
+      const matchedArea = resolveAreaByLocationName(resolvedLoc, areas, areaByKey);
+      entry = {
+        key,
+        numeroSelo: matchedSelo?.numero_selo || numSelo || "Sem selo",
+        localizacao: matchedArea?.nome || resolvedLoc,
+        poligonal: poly || matchedSelo?.poligonal || "-",
+        construtora: matchedArea?.construtora || "Sem construtora",
+        proprietario: String(row.proprietario || "").trim(),
+        status: matchedSelo?.status ?? null,
+        qtdItensOriginais: 0,
+        qtdItensAdicionadosApp: 0,
+        qtdItensAlterados: 0,
+        totalAdicaoQtd: 0,
+        totalSupressaoQtd: 0,
+        valorOriginalTotal: 0,
+        valorAdicoesTotal: 0,
+        valorSupressoesTotal: 0,
+        valorFinalCalculadoTotal: 0,
+        valorColWTotal: 0,
+        hasValorFinal: false,
+        itens: [],
+        itensAlterados: [],
+      };
+      map.set(key, entry);
+    }
+
+    if (!entry.proprietario && row.proprietario) {
+      entry.proprietario = String(row.proprietario).trim();
+    }
+
+    const fin = computeRowFinancialBreakdown(row, params.catalogoUnitPriceMap);
+    const wrapped: SeloItemWithFinance = { item: row, fin };
+    entry.itens.push(wrapped);
+
+    if (fin.isAppAdded) {
+      entry.qtdItensAdicionadosApp += 1;
+    } else {
+      entry.qtdItensOriginais += 1;
+    }
+
+    if (fin.adicao > 0 || fin.supressao > 0) {
+      entry.qtdItensAlterados += 1;
+      entry.itensAlterados.push(wrapped);
+    }
+
+    entry.totalAdicaoQtd = round2(entry.totalAdicaoQtd + fin.adicao);
+    entry.totalSupressaoQtd = round2(entry.totalSupressaoQtd + fin.supressao);
+    entry.valorOriginalTotal = round2(entry.valorOriginalTotal + fin.valorOriginal);
+    entry.valorAdicoesTotal = round2(entry.valorAdicoesTotal + fin.valorAdicao);
+    entry.valorSupressoesTotal = round2(entry.valorSupressoesTotal + fin.valorSupressao);
+    entry.valorFinalCalculadoTotal = round2(
+      entry.valorFinalCalculadoTotal + fin.valorFinalCalculado,
+    );
+    if (fin.valorColW !== null) {
+      entry.valorColWTotal = round2(entry.valorColWTotal + fin.valorColW);
+      entry.hasValorFinal = true;
+    } else if (fin.valorOriginal > 0 || fin.valorFinalCalculado > 0) {
+      entry.hasValorFinal = true;
+    }
+  }
+
+  return Array.from(map.values())
+    .map((g) => {
+      const impactoLiquidoTotal = round2(g.valorAdicoesTotal - g.valorSupressoesTotal);
+      const diferencaOriginal = round2(g.valorOriginalTotal - teto);
+      const percentualOriginal = Math.round((g.valorOriginalTotal / teto) * 1000) / 10;
+      const diferencaCalculada = round2(g.valorFinalCalculadoTotal - teto);
+      const percentualCalculado = Math.round((g.valorFinalCalculadoTotal / teto) * 1000) / 10;
+
+      return {
+        ...g,
+        qtdItensTotal: g.itens.length,
+        impactoLiquidoTotal,
+        teto,
+        diferencaOriginal,
+        percentualOriginal,
+        isAcimaOriginal: g.valorOriginalTotal > teto,
+        diferencaCalculada,
+        percentualCalculado,
+        isAcimaCalculado: g.valorFinalCalculadoTotal > teto,
+      };
+    })
+    .sort((a, b) => {
+      const locCmp = a.localizacao.localeCompare(b.localizacao, "pt-BR", { sensitivity: "base" });
+      if (locCmp !== 0) return locCmp;
+      const polyCmp = a.poligonal.localeCompare(b.poligonal, "pt-BR", {
+        numeric: true,
+        sensitivity: "base",
+      });
+      if (polyCmp !== 0) return polyCmp;
+      return a.numeroSelo.localeCompare(b.numeroSelo, "pt-BR", {
+        numeric: true,
+        sensitivity: "base",
+      });
+    });
+}

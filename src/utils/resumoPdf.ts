@@ -83,145 +83,146 @@ export function buildResumoPdf({
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9.5);
-  const periodLabel = `Periodo: ${formatDateBR(data.resumo.inicio)} a ${formatDateBR(data.resumo.fim)}`;
-  const companyLabel = construtoraFiltro
-    ? `Construtora: ${safeText(construtoraFiltro)}`
-    : "Construtora: Todas";
-  const locLabel = localizacaoFiltro ? `   |   Local: ${safeText(localizacaoFiltro)}` : "";
+  const hasResumoFilter = Boolean(construtoraFiltro.trim() || localizacaoFiltro.trim());
+  const headerSubtitle = hasResumoFilter
+    ? `Filtro personalizado: ${[construtoraFiltro ? `Construtora: ${safeText(construtoraFiltro)}` : "", localizacaoFiltro ? `Local: ${safeText(localizacaoFiltro)}` : ""].filter(Boolean).join("   |   ")}`
+    : `Periodo: ${formatDateBR(data.resumo.inicio)} a ${formatDateBR(data.resumo.fim)}   |   Construtora: Todas`;
   const generatedLabel = `Gerado em ${new Date().toLocaleDateString("pt-BR")} ${new Date().toLocaleTimeString("pt-BR", {
     hour: "2-digit",
     minute: "2-digit",
   })}`;
-  doc.text(truncateToWidth(doc, `${periodLabel}   |   ${companyLabel}${locLabel}`, contentWidth), margin, 19);
+  doc.text(truncateToWidth(doc, headerSubtitle, contentWidth), margin, 19);
   doc.setFontSize(8.5);
   doc.setTextColor(216, 240, 229);
   doc.text(generatedLabel, margin, 24);
 
   y = 36;
 
-  // 1. RESUMO TOTAL CONSTRUTORAS
-  doc.setTextColor(15, 23, 42);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(12);
-  doc.text("Resumo Total Construtoras", margin, y);
-  y += 4;
-
-  const kpis = [
-    { label: "Em andamento (atual)", value: String(totalEmAndamento) },
-    { label: "Finalizados", value: String(data.resumo.finalizados) },
-    { label: "Total de selos", value: String(data.resumo.total_selos ?? 0) },
-    {
-      label: "% Executado",
-      value:
-        data.resumo.percentual_executado !== null &&
-        data.resumo.percentual_executado !== undefined
-          ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
-          : "-",
-    },
-    { label: "Media de efetivo", value: formatDecimal(data.resumo.media_efetivo, 2) },
-    {
-      label: "Tempo medio execucao",
-      value:
-        data.resumo.tempo_medio_execucao !== null &&
-        data.resumo.tempo_medio_execucao !== undefined
-          ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
-          : "-",
-    },
-    { label: "Localizacoes atendidas", value: String(data.resumo.total_localizacoes) },
-  ];
-
-  const cols = 4;
-  const gap = 3;
-  const cardW = (contentWidth - gap * (cols - 1)) / cols;
-  const cardH = 15;
-
-  kpis.forEach((kpi, idx) => {
-    const row = Math.floor(idx / cols);
-    const col = idx % cols;
-    const x = margin + col * (cardW + gap);
-    const cardY = y + row * (cardH + gap);
-
-    doc.setFillColor(248, 250, 252);
-    doc.setDrawColor(226, 232, 240);
-    doc.roundedRect(x, cardY, cardW, cardH, 2, 2, "FD");
-
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(7.5);
-    doc.setTextColor(100, 116, 139);
-    doc.text(kpi.label, x + 2.5, cardY + 5);
-
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    doc.setTextColor(
-      idx === 3 || idx === 5 ? 23 : 15,
-      idx === 3 || idx === 5 ? 107 : 23,
-      idx === 3 || idx === 5 ? 77 : 42,
-    );
-    doc.text(kpi.value, x + 2.5, cardY + 12);
-  });
-
-  const kpiRows = Math.ceil(kpis.length / cols);
-  y += kpiRows * (cardH + gap) + 6;
-
-  // 2. DESEMPENHO POR CONSTRUTORA
-  if (data.resumo_construtoras.length > 0) {
-    ensureSpace(22);
+  if (!hasResumoFilter) {
+    // 1. RESUMO TOTAL CONSTRUTORAS
     doc.setTextColor(15, 23, 42);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(12);
-    doc.text("Desempenho por Construtora", margin, y);
+    doc.text("Resumo Total Construtoras", margin, y);
     y += 4;
 
-    doc.setFillColor(241, 245, 249);
-    doc.rect(margin, y, contentWidth, 7.5, "F");
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(8);
-    doc.setTextColor(71, 85, 105);
-    doc.text("Construtora", margin + 2, y + 5);
-    doc.text("Finaliz.", margin + 84, y + 5, { align: "right" });
-    doc.text("Total selos", margin + 108, y + 5, { align: "right" });
-    doc.text("% Exec.", margin + 130, y + 5, { align: "right" });
-    doc.text("Media", margin + 152, y + 5, { align: "right" });
-    doc.text("Produtiv.", margin + contentWidth - 2, y + 5, { align: "right" });
-    y += 7.5;
+    const kpis = [
+      { label: "Em andamento (atual)", value: String(totalEmAndamento) },
+      { label: "Finalizados", value: String(data.resumo.finalizados) },
+      { label: "Total de selos", value: String(data.resumo.total_selos ?? 0) },
+      {
+        label: "% Executado",
+        value:
+          data.resumo.percentual_executado !== null &&
+          data.resumo.percentual_executado !== undefined
+            ? `${formatDecimal(data.resumo.percentual_executado, 1)}%`
+            : "-",
+      },
+      { label: "Media de efetivo", value: formatDecimal(data.resumo.media_efetivo, 2) },
+      {
+        label: "Tempo medio execucao",
+        value:
+          data.resumo.tempo_medio_execucao !== null &&
+          data.resumo.tempo_medio_execucao !== undefined
+            ? `${formatDecimal(data.resumo.tempo_medio_execucao, 1)} d`
+            : "-",
+      },
+      { label: "Localizacoes atendidas", value: String(data.resumo.total_localizacoes) },
+    ];
 
-    data.resumo_construtoras.forEach((c) => {
-      ensureSpace(8);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text(truncateToWidth(doc, c.construtora, 66), margin + 2, y + 4.8);
+    const cols = 4;
+    const gap = 3;
+    const cardW = (contentWidth - gap * (cols - 1)) / cols;
+    const cardH = 15;
+
+    kpis.forEach((kpi, idx) => {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
+      const x = margin + col * (cardW + gap);
+      const cardY = y + row * (cardH + gap);
+
+      doc.setFillColor(248, 250, 252);
+      doc.setDrawColor(226, 232, 240);
+      doc.roundedRect(x, cardY, cardW, cardH, 2, 2, "FD");
 
       doc.setFont("helvetica", "normal");
-      doc.text(String(c.finalizados), margin + 84, y + 4.8, { align: "right" });
-      doc.text(String(c.total_selos ?? 0), margin + 108, y + 4.8, { align: "right" });
+      doc.setFontSize(7.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(kpi.label, x + 2.5, cardY + 5);
 
       doc.setFont("helvetica", "bold");
-      doc.setTextColor(23, 107, 77);
-      doc.text(
-        c.percentual_executado !== null && c.percentual_executado !== undefined
-          ? `${formatDecimal(c.percentual_executado, 1)}%`
-          : "-",
-        margin + 130,
-        y + 4.8,
-        { align: "right" },
+      doc.setFontSize(12);
+      doc.setTextColor(
+        idx === 3 || idx === 5 ? 23 : 15,
+        idx === 3 || idx === 5 ? 107 : 23,
+        idx === 3 || idx === 5 ? 77 : 42,
       );
-
-      doc.setFont("helvetica", "normal");
-      doc.setTextColor(15, 23, 42);
-      doc.text(formatDecimal(c.media_efetivo, 2), margin + 152, y + 4.8, { align: "right" });
-
-      doc.setFont("helvetica", "bold");
-      doc.setTextColor(23, 107, 77);
-      doc.text(formatDecimal(c.produtividade, 4), margin + contentWidth - 2, y + 4.8, {
-        align: "right",
-      });
-
-      doc.setDrawColor(241, 245, 249);
-      doc.line(margin, y + 7, margin + contentWidth, y + 7);
-      y += 7;
+      doc.text(kpi.value, x + 2.5, cardY + 12);
     });
-    y += 7;
+
+    const kpiRows = Math.ceil(kpis.length / cols);
+    y += kpiRows * (cardH + gap) + 6;
+
+    // 2. DESEMPENHO POR CONSTRUTORA
+    if (data.resumo_construtoras.length > 0) {
+      ensureSpace(22);
+      doc.setTextColor(15, 23, 42);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      doc.text("Desempenho por Construtora", margin, y);
+      y += 4;
+
+      doc.setFillColor(241, 245, 249);
+      doc.rect(margin, y, contentWidth, 7.5, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.setTextColor(71, 85, 105);
+      doc.text("Construtora", margin + 2, y + 5);
+      doc.text("Finaliz.", margin + 84, y + 5, { align: "right" });
+      doc.text("Total selos", margin + 108, y + 5, { align: "right" });
+      doc.text("% Exec.", margin + 130, y + 5, { align: "right" });
+      doc.text("Media", margin + 152, y + 5, { align: "right" });
+      doc.text("Produtiv.", margin + contentWidth - 2, y + 5, { align: "right" });
+      y += 7.5;
+
+      data.resumo_construtoras.forEach((c) => {
+        ensureSpace(8);
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.5);
+        doc.setTextColor(15, 23, 42);
+        doc.text(truncateToWidth(doc, c.construtora, 66), margin + 2, y + 4.8);
+
+        doc.setFont("helvetica", "normal");
+        doc.text(String(c.finalizados), margin + 84, y + 4.8, { align: "right" });
+        doc.text(String(c.total_selos ?? 0), margin + 108, y + 4.8, { align: "right" });
+
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(23, 107, 77);
+        doc.text(
+          c.percentual_executado !== null && c.percentual_executado !== undefined
+            ? `${formatDecimal(c.percentual_executado, 1)}%`
+            : "-",
+          margin + 130,
+          y + 4.8,
+          { align: "right" },
+        );
+
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(15, 23, 42);
+        doc.text(formatDecimal(c.media_efetivo, 2), margin + 152, y + 4.8, { align: "right" });
+
+        doc.setFont("helvetica", "bold");
+        doc.setTextColor(23, 107, 77);
+        doc.text(formatDecimal(c.produtividade, 4), margin + contentWidth - 2, y + 4.8, {
+          align: "right",
+        });
+
+        doc.setDrawColor(241, 245, 249);
+        doc.line(margin, y + 7, margin + contentWidth, y + 7);
+        y += 7;
+      });
+      y += 7;
+    }
   }
 
   // 3. RESUMO POR LOCALIZAÇÃO
@@ -542,8 +543,9 @@ export function buildPrazosPdf({
   y += 22;
 
   // Seção opcional de Previsão de término (PC)
+  const hasPrazosFilter = Boolean(construtoraFiltro.trim() || localizacaoFiltro.trim());
   if (incluirPrevisoes && previsoesContrato) {
-    if (previsoesContrato.porConstrutora.length > 0) {
+    if (!hasPrazosFilter && previsoesContrato.porConstrutora.length > 0) {
       ensureSpace(22);
       doc.setTextColor(15, 23, 42);
       doc.setFont("helvetica", "bold");

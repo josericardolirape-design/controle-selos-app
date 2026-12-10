@@ -76,7 +76,7 @@ function extractPolyCore(value: string): string {
   return norm.replace(/\b0+(?=\d)/g, "");
 }
 
-function resolveAreaByLocationName(
+export function resolveAreaByLocationName(
   locRaw: string,
   areas: AreaItem[],
   areaByKey: Map<string, AreaItem>,

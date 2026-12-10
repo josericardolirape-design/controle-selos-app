@@ -4,8 +4,29 @@ import { registerSW } from "virtual:pwa-register";
 import App from "./App.tsx";
 import "./index.css";
 
+const hadSwController =
+  typeof navigator !== "undefined" &&
+  "serviceWorker" in navigator &&
+  Boolean(navigator.serviceWorker.controller);
+let isSwRefreshing = false;
+
+if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadSwController || isSwRefreshing) return;
+    isSwRefreshing = true;
+    window.location.reload();
+  });
+}
+
 registerSW({
   immediate: true,
+  onRegisteredSW(_swUrl, registration) {
+    if (!registration) return;
+    void registration.update();
+    window.setInterval(() => {
+      void registration.update();
+    }, 5 * 60 * 1000);
+  },
 });
 
 interface ErrorBoundaryState {
