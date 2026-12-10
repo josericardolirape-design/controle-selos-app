@@ -870,12 +870,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         text: `PDF "${uploaded.fileName}" salvo no Google Drive. Clique em Salvar para vincular ao selo.`,
       });
     } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : "";
+      const isDrivePermissionError = /DriveApp|permiss[aã]o.*drive/i.test(rawMessage);
       setSealPdfStatus({
         type: "err",
-        text:
-          err instanceof Error
-            ? err.message
-            : "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.10 está implantado.",
+        text: isDrivePermissionError
+          ? 'O Apps Script na planilha ainda não recebeu permissão para salvar no Google Drive. Abra a planilha > Extensões > Apps Script, clique em "Executar" (função setupChecklist) para aceitar a permissão do Drive e depois faça Implantar > Gerenciar implantações > Editar > Nova versão.'
+          : rawMessage ||
+            "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.10 está implantado.",
       });
     } finally {
       setUploadingSealPdf(false);
