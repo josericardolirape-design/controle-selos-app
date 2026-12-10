@@ -36,6 +36,7 @@ export interface BuildServicosReportPdfParams {
   filtroResumo: string;
   selosSummaries?: SeloOrcamentoDetalhado[];
   includeFinancials?: boolean;
+  includeUnaltered?: boolean;
 }
 
 export function buildServicosReportPdf(params: BuildServicosReportPdfParams): {
@@ -96,8 +97,10 @@ export function buildServicosReportPdf(params: BuildServicosReportPdfParams): {
 
   y = 33;
 
-  // Regra estrita: exibe apenas selos que tiveram adição e/ou supressão
-  const summaries = (params.selosSummaries || []).filter((s) => s.qtdItensAlterados > 0);
+  const allowUnaltered = Boolean(params.includeUnaltered);
+  const summaries = (params.selosSummaries || []).filter((s) =>
+    allowUnaltered ? s.itens.length > 0 : s.qtdItensAlterados > 0,
+  );
   const alteredGroups = params.groups.filter((g) => g.itens.length > 0);
   const showFinancialSection = Boolean(params.includeFinancials && summaries.length > 0);
 
@@ -140,7 +143,9 @@ export function buildServicosReportPdf(params: BuildServicosReportPdfParams): {
     doc.setFontSize(10.5);
     doc.setTextColor(15, 23, 42);
     doc.text(
-      `Resumo da Obra - Selos Alterados (${summaries.length} selo(s), ${acimaCount} acima do teto)`,
+      allowUnaltered
+        ? `Resumo da Obra (${summaries.length} selo(s), ${acimaCount} acima do teto)`
+        : `Resumo da Obra - Selos Alterados (${summaries.length} selo(s), ${acimaCount} acima do teto)`,
       margin,
       y,
     );
@@ -447,10 +452,71 @@ export function buildServicosReportPdf(params: BuildServicosReportPdfParams): {
     y += cardH + 7;
 
     if (alteredGroups.length === 0) {
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(10);
-      doc.setTextColor(100, 116, 139);
-      doc.text("Nenhum selo com adicao ou supressao registrada para o filtro.", margin, y);
+      if (allowUnaltered && summaries.length > 0) {
+        for (const s of summaries) {
+          ensureSpace(24);
+          doc.setFillColor(241, 245, 249);
+          doc.setDrawColor(203, 213, 225);
+          doc.roundedRect(margin, y, contentWidth, 12.5, 1.5, 1.5, "FD");
+
+          doc.setFont("helvetica", "bold");
+          doc.setFontSize(9.2);
+          doc.setTextColor(15, 23, 42);
+          doc.text(
+            truncateToWidth(
+              doc,
+              `Selo ${s.numeroSelo} | ${s.localizacao} - Poligonal ${s.poligonal}`,
+              contentWidth - 52,
+            ),
+            margin + 2.5,
+            y + 5,
+          );
+
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(7.8);
+          doc.setTextColor(71, 85, 105);
+          doc.text(
+            truncateToWidth(
+              doc,
+              `Proprietario: ${s.proprietario || "Nao informado"} (${s.itens.length} itens)`,
+              contentWidth - 52,
+            ),
+            margin + 2.5,
+            y + 9.8,
+          );
+          y += 14;
+
+          for (const { item, fin } of s.itens) {
+            const desc = safePdfText(
+              [item.colM?.valorFormatado, item.colO?.valorFormatado].filter(Boolean).join(" - ") ||
+                "Servico sem descricao",
+            );
+            const descLines = doc.splitTextToSize(desc, contentWidth - 40) as string[];
+            const rowH = Math.max(8, descLines.length * 3.8 + 2.2);
+            ensureSpace(rowH + 2);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(7.8);
+            doc.setTextColor(15, 23, 42);
+            doc.text(descLines, margin + 2, y + 3.8);
+            doc.setFont("helvetica", "bold");
+            doc.text(
+              `${formatNumBR(fin.qtdFinal)} ${fin.unidadeLabel || ""}`.trim(),
+              margin + contentWidth - 2,
+              y + 3.8,
+              { align: "right" },
+            );
+            doc.setDrawColor(226, 232, 240);
+            doc.line(margin, y + rowH, margin + contentWidth, y + rowH);
+            y += rowH + 1;
+          }
+          y += 4;
+        }
+      } else {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10);
+        doc.setTextColor(100, 116, 139);
+        doc.text("Nenhum selo com adicao ou supressao registrada para o filtro.", margin, y);
+      }
     } else {
       for (const group of alteredGroups) {
         ensureSpace(24);

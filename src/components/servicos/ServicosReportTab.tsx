@@ -285,10 +285,14 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
           selosSummaries: selectedSeloSummaries,
           includeFinancials: isDesktop,
         },
-        true,
+        !isDesktop,
       );
       if (outcome === "shared") setReportActionMsg("PDF multi-selos compartilhado com sucesso.");
       else if (outcome === "downloaded") setReportActionMsg("PDF multi-selos gerado e baixado.");
+    } catch (err) {
+      setReportActionMsg(
+        err instanceof Error ? `Erro ao gerar PDF: ${err.message}` : "Não foi possível gerar o PDF.",
+      );
     } finally {
       setExportingPdf(false);
     }
@@ -308,6 +312,12 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
         isDesktop
           ? `Planilha Excel "${filename}" exportada com 3 abas e fórmulas dinâmicas.`
           : `Planilha Excel "${filename}" exportada com quantidades e fórmulas.`,
+      );
+    } catch (err) {
+      setReportActionMsg(
+        err instanceof Error
+          ? `Erro ao gerar Excel: ${err.message}`
+          : "Não foi possível gerar a planilha Excel.",
       );
     } finally {
       setExportingExcel(false);

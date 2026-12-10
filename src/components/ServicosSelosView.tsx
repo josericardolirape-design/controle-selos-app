@@ -560,53 +560,71 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     if (localizacaoQuery.trim()) parts.push(`Área: ${localizacaoQuery.trim()}`);
     if (poligonal.trim()) parts.push(`Poligonal: ${poligonal.trim()}`);
     if (selo.trim()) parts.push(`Selo: ${selo.trim()}`);
-    parts.push(`${alteredSearchSelos.length} selo(s) alterado(s)`);
+    if (alteredSearchSelos.length > 0) {
+      parts.push(`${alteredSearchSelos.length} selo(s) com aditivo/supressão`);
+    } else if (orcamentoPorSelo.length > 0) {
+      parts.push(`${orcamentoPorSelo.length} selo(s) pesquisado(s)`);
+    }
     return parts.join(" | ");
   };
 
   const handleExportSearchPdf = async () => {
-    if (alteredSearchSelos.length === 0) return;
+    if (orcamentoPorSelo.length === 0) return;
     setExportingSearchPdf(true);
+    setSearchError(null);
     try {
       const { shareOrDownloadServicosReportPdf } = await import("../utils/servicosReportPdf");
       const outcome = await shareOrDownloadServicosReportPdf(
         {
           groups: alteredSearchGroups,
           filtroResumo: buildSearchExportFilterLabel(),
-          selosSummaries: alteredSearchSelos,
+          selosSummaries: orcamentoPorSelo,
           includeFinancials: isDesktop,
+          includeUnaltered: true,
         },
-        true,
+        !isDesktop,
       );
       if (outcome === "shared" || outcome === "downloaded") {
         setSuccessNotice(
           outcome === "shared"
             ? "PDF da composição analítica compartilhado com sucesso."
-            : "PDF da composição analítica e Valor Final gerado.",
+            : "PDF da composição analítica e orçamento baixado com sucesso.",
         );
         window.setTimeout(() => setSuccessNotice(null), 5000);
       }
+    } catch (err) {
+      setSearchError(
+        err instanceof Error ? `Erro ao gerar PDF: ${err.message}` : "Não foi possível gerar o PDF.",
+      );
     } finally {
       setExportingSearchPdf(false);
     }
   };
 
   const handleExportSearchExcel = async () => {
-    if (alteredSearchSelos.length === 0) return;
+    if (orcamentoPorSelo.length === 0) return;
     setExportingSearchExcel(true);
+    setSearchError(null);
     try {
       const { exportServicosReportExcel } = await import("../utils/servicosReportExcel");
       const filename = exportServicosReportExcel({
-        selosSummaries: alteredSearchSelos,
+        selosSummaries: orcamentoPorSelo,
         somenteQuantidades: !isDesktop,
         filtroResumo: buildSearchExportFilterLabel(),
+        includeUnaltered: true,
       });
       setSuccessNotice(
         isDesktop
-          ? `Planilha "${filename}" exportada com composição analítica por selo e Valor Final da Obra.`
-          : `Planilha "${filename}" exportada com quantidades alteradas.`,
+          ? `Planilha "${filename}" exportada com composição analítica e Valor Final.`
+          : `Planilha "${filename}" exportada com quantidades.`,
       );
       window.setTimeout(() => setSuccessNotice(null), 5000);
+    } catch (err) {
+      setSearchError(
+        err instanceof Error
+          ? `Erro ao gerar Excel: ${err.message}`
+          : "Não foi possível gerar a planilha Excel.",
+      );
     } finally {
       setExportingSearchExcel(false);
     }
@@ -2038,8 +2056,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                           orc.isAcimaCalculado ? "text-red-800" : "text-emerald-800"
                         }`}
                       >
-                        Comparativo entre o <strong>Valor Original da Planilha</strong> e o{" "}
-                        <strong>Valor Calculado com Adição/Supressão</strong> (teto de{" "}
+                        Comparativo entre o <strong>Orçamento Inicial (Excel / Planilha)</strong> e o{" "}
+                        <strong>Valor Atualizado c/ Adição/Supressão</strong> (teto de{" "}
                         {formatCurrencyBRL(orc.teto)}).
                       </p>
                     </div>
@@ -2068,12 +2086,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   />
                 </div>
 
-                {/* BOX DUPLO: 1. Valor Original da Planilha | 2. Valor Calculado com Adição e/ou Supressão */}
+                {/* BOX DUPLO: 1. Orçamento Inicial (Excel / Planilha) | 2. Valor Atualizado c/ Adição e Supressão */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                   <div className="rounded-xl bg-white border border-slate-200 p-3.5 space-y-2 shadow-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600">
-                        Box 1 · Valor Original da Planilha
+                        Box 1 · Orçamento Inicial (Excel / Planilha)
                       </span>
                       <span
                         className={`text-[11px] font-bold px-2 py-0.5 rounded-md font-mono-tabular ${
@@ -2112,17 +2130,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                           orc.isAcimaCalculado ? "text-red-700" : "text-emerald-800"
                         }`}
                       >
-                        Box 2 · Valor c/ Adição e Supressão
+                        Box 2 · Valor Atualizado (c/ Adição e Supressão)
                       </span>
                       <span
                         className={`text-[11px] font-bold px-2 py-0.5 rounded-md font-mono-tabular ${
-                          orc.isAcimaCalculado
-                            ? "bg-red-100 text-red-800 border border-red-200"
-                            : "bg-emerald-100 text-emerald-800 border border-emerald-200"
+                          orc.qtdItensAlterados === 0
+                            ? "bg-slate-100 text-slate-700 border border-slate-200"
+                            : orc.isAcimaCalculado
+                              ? "bg-red-100 text-red-800 border border-red-200"
+                              : "bg-emerald-100 text-emerald-800 border border-emerald-200"
                         }`}
                       >
-                        {orc.impactoLiquidoTotal >= 0 ? "+" : "-"}
-                        {formatCurrencyBRL(Math.abs(orc.impactoLiquidoTotal))} líq.
+                        {orc.qtdItensAlterados === 0
+                          ? "Igual ao Box 1"
+                          : `${orc.impactoLiquidoTotal >= 0 ? "+" : "-"}${formatCurrencyBRL(Math.abs(orc.impactoLiquidoTotal))} líq.`}
                       </span>
                     </div>
                     <div
@@ -2140,11 +2161,94 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         - Supressões: {formatCurrencyBRL(orc.valorSupressoesTotal)}
                       </span>
                     </div>
+                    {colWDiffers && (
+                      <div className="text-[10px] text-amber-700 font-medium">
+                        Planilha (Col. W): {formatCurrencyBRL(orc.valorColWTotal)} (aguardando recálculo)
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <div className="rounded-xl bg-white/90 border border-slate-200 px-3 py-2">
+                {/* Resumo simples dos serviços aditivados / suprimidos neste selo */}
+                {orc.itensAlterados.length > 0 && (
+                  <div className="rounded-xl bg-white border border-slate-200 p-3 space-y-2 shadow-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-700">
+                        Serviços aditivados / suprimidos ({orc.itensAlterados.length})
+                      </span>
+                      <span className="text-[11px] font-semibold font-mono-tabular text-slate-500">
+                        {orc.impactoLiquidoTotal >= 0 ? "+" : "-"}
+                        {formatCurrencyBRL(Math.abs(orc.impactoLiquidoTotal))}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500">
+                            <th className="py-1.5 pr-3">Serviço</th>
+                            <th className="py-1.5 px-2 text-right">Quant.</th>
+                            <th className="py-1.5 px-2 text-right">Unit.</th>
+                            <th className="py-1.5 pl-2 text-right">Valor</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {orc.itensAlterados.map(({ item, fin }) => {
+                            const desc =
+                              item.colO?.valorFormatado ||
+                              item.colM?.valorFormatado ||
+                              "Serviço sem descrição";
+                            const unitStr =
+                              fin.unitPrice !== null && fin.unitPrice > 0
+                                ? formatCurrencyBRL(fin.unitPrice)
+                                : "—";
+                            const unLabel = fin.unidadeLabel ? ` ${fin.unidadeLabel}` : "";
+                            const qtyParts: string[] = [];
+                            if (fin.adicao > 0) {
+                              qtyParts.push(`+${formatNumInputDisplay(fin.adicao)}${unLabel}`);
+                            }
+                            if (fin.supressao > 0) {
+                              qtyParts.push(`-${formatNumInputDisplay(fin.supressao)}${unLabel}`);
+                            }
+                            const netVal = fin.impactoLiquido;
+                            return (
+                              <tr key={item.id || item.rowNumber}>
+                                <td className="py-1.5 pr-3 font-medium text-slate-800 max-w-[320px]">
+                                  <span className="block truncate" title={desc}>
+                                    {desc}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono-tabular whitespace-nowrap text-slate-700 font-semibold">
+                                  {qtyParts.join(" / ")}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-mono-tabular whitespace-nowrap text-slate-600">
+                                  {unitStr}
+                                </td>
+                                <td
+                                  className={`py-1.5 pl-2 text-right font-mono-tabular whitespace-nowrap font-bold ${
+                                    netVal > 0
+                                      ? "text-emerald-700"
+                                      : netVal < 0
+                                        ? "text-amber-700"
+                                        : "text-slate-700"
+                                  }`}
+                                >
+                                  {netVal > 0
+                                    ? `+${formatCurrencyBRL(netVal)}`
+                                    : netVal < 0
+                                      ? `-${formatCurrencyBRL(Math.abs(netVal))}`
+                                      : formatCurrencyBRL(0)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="rounded-xl bg-white/90 border border-slate-200 px-3.5 py-2.5">
                     <span className="text-[11px] font-semibold text-slate-500 block">
                       Teto do selo
                     </span>
@@ -2153,7 +2257,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     </span>
                   </div>
                   <div
-                    className={`rounded-xl px-3 py-2 border ${
+                    className={`rounded-xl px-3.5 py-2.5 border ${
                       orc.isAcimaCalculado
                         ? "bg-red-100/80 border-red-300"
                         : "bg-emerald-100/75 border-emerald-300"
@@ -2176,19 +2280,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         ? `+${formatCurrencyBRL(orc.diferencaCalculada)}`
                         : formatCurrencyBRL(Math.max(0, orc.teto - orc.valorFinalCalculadoTotal))}
                     </span>
-                  </div>
-                  <div className="rounded-xl bg-white/90 border border-slate-200 px-3 py-2">
-                    <span className="text-[11px] font-semibold text-slate-500 block">
-                      Coluna W (Planilha)
-                    </span>
-                    <span className="text-sm font-bold text-slate-800 font-mono-tabular">
-                      {orc.hasValorFinal ? formatCurrencyBRL(orc.valorColWTotal) : "—"}
-                    </span>
-                    {colWDiffers && (
-                      <span className="text-[10px] text-amber-700 font-semibold block">
-                        Aguardando recálculo da planilha
-                      </span>
-                    )}
                   </div>
                 </div>
               </div>
@@ -2329,12 +2420,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleExportSearchPdf()}
-                  disabled={exportingSearchPdf || alteredSearchSelos.length === 0}
-                  title={
-                    alteredSearchSelos.length === 0
-                      ? "Disponível apenas para selos com adição ou supressão"
-                      : "Exportar PDF da composição analítica e Valor Final (somente selos alterados)"
-                  }
+                  disabled={exportingSearchPdf || orcamentoPorSelo.length === 0}
+                  title="Exportar PDF da composição analítica e orçamento do selo"
                   className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                 >
                   <FileText className="w-3.5 h-3.5" />
@@ -2343,12 +2430,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleExportSearchExcel()}
-                  disabled={exportingSearchExcel || alteredSearchSelos.length === 0}
-                  title={
-                    alteredSearchSelos.length === 0
-                      ? "Disponível apenas para selos com adição ou supressão"
-                      : "Exportar Excel amigável da composição analítica e Valor Final (somente selos alterados)"
-                  }
+                  disabled={exportingSearchExcel || orcamentoPorSelo.length === 0}
+                  title="Exportar Excel da composição analítica e orçamento do selo"
                   className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-45 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
                 >
                   <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -2364,12 +2447,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               </div>
             )}
           </div>
-
-          {results.length > 0 && alteredSearchSelos.length === 0 && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-[11px] text-slate-600">
-              Exportação em PDF e Excel disponível apenas para selos que tiveram lançamento de adição e/ou supressão.
-            </div>
-          )}
 
           {results.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">

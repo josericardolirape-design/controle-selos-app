@@ -99,6 +99,34 @@ function detectColLayout(item: ServicoSeloItem): {
   return { qIsQuantity, pVal, qVal, unidadeLabel };
 }
 
+export function isRowAppAdded(row: ServicoSeloItem): boolean {
+  const propCol = String(row.proprietarioColuna || "").trim().toUpperCase();
+  if (propCol === "APP") return true;
+  const log = String(row.logRegistro || "");
+  if (/(?:servi[cç]o inclu[ií]do|novo servi[cç]o)\s+no\s+app/i.test(log)) {
+    return true;
+  }
+  if ((row.rowNumber ?? 0) <= 0) {
+    const pTitle = String(row.colP?.titulo || "").toLowerCase();
+    const qTitle = String(row.colQ?.titulo || "").toLowerCase();
+    const hasImportLog = /importado via excel/i.test(log);
+    if (
+      !hasImportLog &&
+      !pTitle.includes("unid") &&
+      !qTitle.includes("quant") &&
+      !qTitle.includes("qtd") &&
+      getItemValorFinal(row) === null
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasAppEditLog(row: ServicoSeloItem): boolean {
+  return /\|\s*Adi[çc][ãa]o:/i.test(String(row.logRegistro || ""));
+}
+
 export function buildCatalogoUnitPriceMap(
   remoteCatalogo: ServicoCatalogoItem[],
   servicosCache: ServicoSeloItem[] = [],
@@ -125,13 +153,34 @@ export function buildCatalogoUnitPriceMap(
     }
   }
 
-  // Complementa com linhas sincronizadas (não pendentes) da planilha para serviços ausentes no catálogo
-  for (const row of servicosCache) {
-    if (row._pending || row.rowNumber <= 0) continue;
+  // Primeiro prioriza linhas originais sem edição (Coluna W / Valor Total é exato para unitário)
+  const sortedCache = [...servicosCache].sort((a, b) => {
+    const aClean = Number(a.adicao ?? 0) === 0 && Number(a.supressao ?? 0) === 0 ? 0 : 1;
+    const bClean = Number(b.adicao ?? 0) === 0 && Number(b.supressao ?? 0) === 0 ? 0 : 1;
+    return aClean - bClean;
+  });
+
+  // Complementa com linhas sincronizadas (não pendentes e não incluídas no app) para serviços ausentes no catálogo
+  for (const row of sortedCache) {
+    if (row._pending || isRowAppAdded(row)) continue;
     const descNorm = normalizeArea(row.colO?.valorFormatado || "");
     if (!descNorm) continue;
     const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
-    const unit = deriveUnitPriceFromRow(row);
+    const { qIsQuantity, pVal, qVal } = detectColLayout(row);
+    const adicao = Number(row.adicao ?? 0);
+    const supressao = Number(row.supressao ?? 0);
+    let unit: number | null = null;
+    if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
+      unit = round4(qVal / pVal);
+    } else if (adicao === 0 && supressao === 0) {
+      const vf = getItemValorFinal(row);
+      const qty = getItemQtdPrevista(row);
+      if (vf !== null && vf > 0 && qty > 0) {
+        unit = round4(vf / qty);
+      }
+    } else if (row.rowNumber > 0 || !hasAppEditLog(row)) {
+      unit = deriveUnitPriceFromRow(row);
+    }
     if (unit === null || unit <= 0) continue;
     if (tipoNorm && !byPair.has(`${tipoNorm}::${descNorm}`)) {
       byPair.set(`${tipoNorm}::${descNorm}`, unit);
@@ -149,14 +198,44 @@ export function resolveSafeUnitPrice(
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
 ): number | null {
   const { qIsQuantity, pVal, qVal } = detectColLayout(row);
-  const isAppAdded = (row.rowNumber ?? 0) <= 0;
+  const isAppAdded = isRowAppAdded(row);
+  const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
+  const supressao = Math.max(0, round2(Number(row.supressao ?? 0)));
+  const vf = getItemValorFinal(row);
+  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round2(getItemQtdPrevista(row)));
 
   // 1. Para linhas originais no layout [Col P = Qtd, Col Q = Total Inicial], Q / P é exato da composição original
   if (!isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
     return round4(qVal / pVal);
   }
 
-  // 2. Catálogo oficial da aba 'serviços' + irmãos sincronizados (não é afetado por edições _pending em fila offline)
+  // 2. Para linhas originais sem edição no layout [Col P = Unid, Col Q = Qtd, Col W = Valor Total], W / Qtd é exato da própria linha (Excel ou Sheets)
+  if (
+    !isAppAdded &&
+    qIsQuantity &&
+    adicao === 0 &&
+    supressao === 0 &&
+    qtdOriginal > 0 &&
+    vf !== null &&
+    vf > 0
+  ) {
+    return round4(vf / qtdOriginal);
+  }
+
+  // 3. Para linhas importadas via Excel que receberam adição/supressão no app, o valor_final salvo na importação era o total original (antes do aditivo no app)
+  if (
+    !isAppAdded &&
+    qIsQuantity &&
+    (row.rowNumber ?? 0) <= 0 &&
+    hasAppEditLog(row) &&
+    qtdOriginal > 0 &&
+    vf !== null &&
+    vf > 0
+  ) {
+    return round4(vf / qtdOriginal);
+  }
+
+  // 4. Catálogo oficial da aba 'serviços' + irmãos sincronizados (não é afetado por edições _pending em fila offline)
   if (catalogoUnitPriceMap) {
     const descNorm = normalizeArea(row.colO?.valorFormatado || "");
     if (descNorm) {
@@ -171,21 +250,21 @@ export function resolveSafeUnitPrice(
     }
   }
 
-  // 3. Para linhas incluídas no app que gravaram Qtd (P) e Total (Q) de referência
+  // 5. Para linhas incluídas no app que gravaram Qtd (P) e Total (Q) de referência
   if (isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
     return round4(qVal / pVal);
   }
 
-  // 4. Fallback pela Coluna W apenas quando a linha não está pendente na fila offline
-  if (!isAppAdded && !row._pending) {
+  // 6. Fallback pela Coluna W quando a linha do Google Sheets não está pendente ou quando a alteração já veio no Excel
+  if (!isAppAdded && (!row._pending || (row.rowNumber ?? 0) <= 0)) {
     const derived = deriveUnitPriceFromRow(row);
     if (derived !== null && derived > 0) {
       return derived;
     }
   }
 
-  // 5. Se a linha está pendente sem catálogo, mas adicao == 0 e supressao == 0, Col W / qtdOriginal continua válida
-  if (!isAppAdded && Number(row.adicao ?? 0) === 0 && Number(row.supressao ?? 0) === 0) {
+  // 7. Se a linha está pendente sem catálogo, mas adicao == 0 e supressao == 0, Col W / qtdOriginal continua válida
+  if (!isAppAdded && adicao === 0 && supressao === 0) {
     const derived = deriveUnitPriceFromRow(row);
     if (derived !== null && derived > 0) {
       return derived;
@@ -199,7 +278,7 @@ export function computeRowFinancialBreakdown(
   row: ServicoSeloItem,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
 ): RowFinancialBreakdown {
-  const isAppAdded = (row.rowNumber ?? 0) <= 0;
+  const isAppAdded = isRowAppAdded(row);
   const { qIsQuantity, qVal, unidadeLabel } = detectColLayout(row);
   const qtdOriginal = isAppAdded ? 0 : Math.max(0, round2(getItemQtdPrevista(row)));
   const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
@@ -214,10 +293,12 @@ export function computeRowFinancialBreakdown(
     valorOriginal = 0;
   } else if (!qIsQuantity && qVal !== null) {
     valorOriginal = round2(qVal);
-  } else if (unitPrice !== null && unitPrice > 0) {
-    valorOriginal = round2(qtdOriginal * unitPrice);
   } else if (adicao === 0 && supressao === 0 && vf !== null) {
     valorOriginal = vf;
+  } else if ((row.rowNumber ?? 0) <= 0 && hasAppEditLog(row) && vf !== null) {
+    valorOriginal = vf;
+  } else if (unitPrice !== null && unitPrice > 0) {
+    valorOriginal = round2(qtdOriginal * unitPrice);
   } else if (vf !== null) {
     valorOriginal = vf;
   }
@@ -227,7 +308,13 @@ export function computeRowFinancialBreakdown(
   const impactoLiquido = round2(valorAdicao - valorSupressao);
 
   let valorFinalCalculado: number;
-  if (!isAppAdded && adicao === 0 && supressao === 0 && vf !== null && (qIsQuantity || Math.abs(vf - valorOriginal) < 0.05)) {
+  if (
+    !isAppAdded &&
+    adicao === 0 &&
+    supressao === 0 &&
+    vf !== null &&
+    (qIsQuantity || Math.abs(vf - valorOriginal) < 0.05)
+  ) {
     valorFinalCalculado = vf;
   } else if (unitPrice !== null && unitPrice > 0) {
     valorFinalCalculado = Math.max(0, round2(valorOriginal + valorAdicao - valorSupressao));

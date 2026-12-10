@@ -37,23 +37,31 @@ export interface BuildServicosReportExcelParams {
   selosSummaries: SeloOrcamentoDetalhado[];
   somenteQuantidades?: boolean;
   filtroResumo?: string;
+  includeUnaltered?: boolean;
 }
 
 export function buildServicosReportWorkbook({
   selosSummaries,
   somenteQuantidades = false,
   filtroResumo = "Selos com adição e/ou supressão",
+  includeUnaltered = false,
 }: BuildServicosReportExcelParams): XLSX.WorkBook {
   const wb = XLSX.utils.book_new();
   const generatedStr = new Date().toLocaleString("pt-BR");
 
-  // Regra estrita: disponibiliza apenas selos que tiveram adição e/ou supressão
-  const alteredSelos = selosSummaries.filter((s) => s.qtdItensAlterados > 0);
+  // Por padrão no relatório multi-selos exibe apenas selos alterados; na pesquisa permite exportar o selo completo
+  const alteredSelos = selosSummaries.filter((s) =>
+    includeUnaltered ? s.itens.length > 0 : s.qtdItensAlterados > 0,
+  );
 
   if (somenteQuantidades) {
-    // Celular: exporta apenas quantidades (sem valores R$) e apenas selos alterados
+    // Celular: exporta apenas quantidades (sem valores R$)
     const aoa: Array<Array<string | number>> = [
-      ["Checklist de Obras — Adições e Supressões (Somente Selos Alterados)"],
+      [
+        includeUnaltered
+          ? "Checklist de Obras — Composição de Serviços (Quantidades)"
+          : "Checklist de Obras — Adições e Supressões (Somente Selos Alterados)",
+      ],
       [`Filtro: ${filtroResumo}`, "", "", "", "", `Gerado em: ${generatedStr}`],
       [],
       [
@@ -77,7 +85,8 @@ export function buildServicosReportWorkbook({
 
     let rowIdx = 5; // 1-based Excel row for first item
     for (const selo of alteredSelos) {
-      for (const { item, fin } of selo.itensAlterados) {
+      const mobileRows = includeUnaltered ? selo.itens : selo.itensAlterados;
+      for (const { item, fin } of mobileRows) {
         aoa.push([
           selo.numeroSelo,
           selo.localizacao,
@@ -162,7 +171,11 @@ export function buildServicosReportWorkbook({
   const tetoValor = alteredSelos[0]?.teto ?? selosSummaries[0]?.teto ?? 16200;
 
   const compAoa: Array<Array<string | number>> = [
-    ["Checklist de Obras — Composição Analítica por Selo (Somente Selos com Adição/Supressão)"],
+    [
+      includeUnaltered
+        ? "Checklist de Obras — Composição Analítica por Selo"
+        : "Checklist de Obras — Composição Analítica por Selo (Somente Selos com Adição/Supressão)",
+    ],
     [`Filtro: ${filtroResumo}`, "", "", "", "", "", "", "", `Gerado em: ${generatedStr}`],
     [],
   ];
@@ -439,7 +452,11 @@ export function buildServicosReportWorkbook({
   // ABA 1 (PC): RESUMO DA OBRA (SOMENTE SELOS ALTERADOS + VALOR FINAL DA OBRA)
   // =========================================================================
   const resumoAoa: Array<Array<string | number>> = [
-    ["Checklist de Obras — Valor Final da Obra (Somente Selos com Adição / Supressão)"],
+    [
+      includeUnaltered
+        ? "Checklist de Obras — Valor Final da Obra (Selos Pesquisados)"
+        : "Checklist de Obras — Valor Final da Obra (Somente Selos com Adição / Supressão)",
+    ],
     [`Filtro: ${filtroResumo}`, "", "", "", "", "", `Gerado em: ${generatedStr}`],
     [
       "Teto Orçamentário por Selo (R$):",

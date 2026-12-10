@@ -64,6 +64,7 @@ import {
   buildCatalogoUnitPriceMap,
   buildSelosFinancialSummaries,
   computeRowFinancialBreakdown,
+  isRowAppAdded,
 } from "../utils/servicosFinancials";
 import { buildServicosReportWorkbook } from "../utils/servicosReportExcel";
 import { buildServicosReportPdf } from "../utils/servicosReportPdf";
@@ -3098,6 +3099,121 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     ]);
     const finalStatus = await engine.getStatus();
     expect(finalStatus.sheetsMirrorWarning).toBeNull();
+  });
+
+  it("classifica itens importados via Excel no Box 1 original e exporta selo pesquisado mesmo sem aditivo", () => {
+    const excelRow: ServicoSeloItem = {
+      id: "excel-h11-1",
+      rowNumber: 0,
+      colunaG: "4 - Ninho das cobras",
+      poligonalTratada: "4",
+      localizacaoTratada: "Ninho das cobras",
+      proprietario: "Maria das Dores Ramos",
+      proprietarioColuna: "C",
+      colunaI: "H",
+      colunaJ: "11",
+      seloConcatenado: "H11",
+      chaveConcatenada: "4|Ninho das cobras|H11",
+      colM: { coluna: "M", titulo: "Tipo", valor: "COBERTURA", valorFormatado: "COBERTURA" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "TELHAMENTO CERÂMICO", valorFormatado: "TELHAMENTO CERÂMICO" },
+      colP: { coluna: "P", titulo: "Unidade medida", valor: "M2", valorFormatado: "M2" },
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 1500, valorFormatado: "R$ 1.500,00" },
+      valorFinal: 1500,
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "[10/12/2026] Admin: Importado via Excel (H11.xlsx)",
+    };
+
+    expect(isRowAppAdded(excelRow)).toBe(false);
+
+    const appAddedRow: ServicoSeloItem = {
+      id: "app-h11-2",
+      rowNumber: 0,
+      colunaG: "4 - Ninho das cobras",
+      poligonalTratada: "4",
+      localizacaoTratada: "Ninho das cobras",
+      proprietario: "Maria das Dores Ramos",
+      proprietarioColuna: "APP",
+      colunaI: "H",
+      colunaJ: "11",
+      seloConcatenado: "H11",
+      chaveConcatenada: "4|Ninho das cobras|H11",
+      colM: { coluna: "M", titulo: "Tipo", valor: "COBERTURA", valorFormatado: "COBERTURA" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "TELHAMENTO CERÂMICO", valorFormatado: "TELHAMENTO CERÂMICO" },
+      colP: { coluna: "P", titulo: "Unidade medida", valor: "M2", valorFormatado: "M2" },
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: 0, valorFormatado: "0" },
+      adicao: 2,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "10/12/2026",
+      logRegistro: "10/12/2026 14:00 | Jose | Serviço incluído no app | Adição: 2",
+    };
+
+    expect(isRowAppAdded(appAddedRow)).toBe(true);
+
+    // Sem aditivos: Box 1 = Box 2 = R$ 1.500,00 e item contado como original
+    const catFromExcel = buildCatalogoUnitPriceMap([], [excelRow]);
+    const unalteredSummaries = buildSelosFinancialSummaries({
+      servicos: [excelRow],
+      catalogoUnitPriceMap: catFromExcel,
+      areas: [{ id: "a-nc", nome: "Ninho das cobras", construtora: "Elite", version: 1 }],
+    });
+    expect(unalteredSummaries).toHaveLength(1);
+    expect(unalteredSummaries[0].qtdItensOriginais).toBe(1);
+    expect(unalteredSummaries[0].valorOriginalTotal).toBe(1500);
+    expect(unalteredSummaries[0].valorFinalCalculadoTotal).toBe(1500);
+    expect(unalteredSummaries[0].qtdItensAlterados).toBe(0);
+
+    // Exportação da pesquisa com selo sem aditivos funciona quando includeUnaltered = true
+    const wbSearch = buildServicosReportWorkbook({
+      selosSummaries: unalteredSummaries,
+      somenteQuantidades: false,
+      includeUnaltered: true,
+    });
+    expect(wbSearch.Sheets["Resumo da Obra"]["A6"]?.v).toBe("H11");
+    expect(wbSearch.Sheets["Resumo da Obra"]["F6"]?.v).toBe(1500);
+
+    const pdfSearchPc = buildServicosReportPdf({
+      groups: [],
+      filtroResumo: "Selo H11",
+      selosSummaries: unalteredSummaries,
+      includeFinancials: true,
+      includeUnaltered: true,
+    });
+    expect(pdfSearchPc.blob.size).toBeGreaterThan(500);
+
+    const pdfSearchMob = buildServicosReportPdf({
+      groups: [],
+      filtroResumo: "Selo H11",
+      selosSummaries: unalteredSummaries,
+      includeFinancials: false,
+      includeUnaltered: true,
+    });
+    expect(pdfSearchMob.blob.size).toBeGreaterThan(500);
+
+    // Com aditivo no item importado via Excel: Box 1 segue 1500 e Box 2 soma +300 (= 1800)
+    const editedExcelRow: ServicoSeloItem = {
+      ...excelRow,
+      adicao: 2,
+      logRegistro: `10/12/2026 14:00 | Jose | Adição: 2 | Supressão: 0\n${excelRow.logRegistro}`,
+    };
+    const editedSummaries = buildSelosFinancialSummaries({
+      servicos: [editedExcelRow, appAddedRow],
+      catalogoUnitPriceMap: catFromExcel,
+      areas: [{ id: "a-nc", nome: "Ninho das cobras", construtora: "Elite", version: 1 }],
+    });
+    expect(editedSummaries).toHaveLength(1);
+    expect(editedSummaries[0].qtdItensOriginais).toBe(1);
+    expect(editedSummaries[0].qtdItensAdicionadosApp).toBe(1);
+    expect(editedSummaries[0].valorOriginalTotal).toBe(1500);
+    expect(editedSummaries[0].valorAdicoesTotal).toBe(600);
+    expect(editedSummaries[0].valorFinalCalculadoTotal).toBe(2100);
+    expect(editedSummaries[0].itensAlterados).toHaveLength(2);
   });
 });
 
