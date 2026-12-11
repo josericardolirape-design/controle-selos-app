@@ -3,13 +3,15 @@ import type { SeloItem, ServicoSeloItem } from "../types/checklist";
 
 export type SealCanonicalStyle = "pad2" | "strip0";
 
+export const DEFAULT_SEAL_CANONICAL_STYLE: SealCanonicalStyle = "strip0";
+
 /**
- * Padroniza códigos de selos equivalentes (ex.: "a 2", "A2", "A02" -> "A02" no modelo pad2,
- * ou "A2" no modelo strip0).
+ * Padroniza códigos de selos equivalentes (ex.: "a 02", "A02", "A2" -> "A2" no modelo padrão strip0,
+ * ou "A02" no modelo pad2).
  */
 export function formatCanonicalSealNumber(
   raw: string,
-  style: SealCanonicalStyle = "pad2",
+  style: SealCanonicalStyle = DEFAULT_SEAL_CANONICAL_STYLE,
 ): string {
   const cleaned = String(raw || "")
     .normalize("NFKC")
@@ -28,12 +30,15 @@ export function formatCanonicalSealNumber(
   });
 }
 
-export function splitSealPrefixAndNumber(raw: string): {
+export function splitSealPrefixAndNumber(
+  raw: string,
+  style: SealCanonicalStyle = DEFAULT_SEAL_CANONICAL_STYLE,
+): {
   concatenado: string;
   colunaI: string;
   colunaJ: string;
 } {
-  const canonical = formatCanonicalSealNumber(raw, "pad2");
+  const canonical = formatCanonicalSealNumber(raw, style);
   if (!canonical) {
     return { concatenado: "", colunaI: "", colunaJ: "" };
   }
@@ -117,7 +122,7 @@ export function auditSealDuplicatesAndFormatting(params: {
   servicos: ServicoSeloItem[];
   style?: SealCanonicalStyle;
 }): SealAuditSummary {
-  const style = params.style ?? "pad2";
+  const style = params.style ?? DEFAULT_SEAL_CANONICAL_STYLE;
   const activeSelos = params.selos.filter((s) => !s.deleted_at);
 
   const servicosByCompositeKey = new Map<string, ServicoSeloItem[]>();

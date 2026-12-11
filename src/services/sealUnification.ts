@@ -28,31 +28,7 @@ function splitForStyle(raw: string, style: SealCanonicalStyle): {
   colunaI: string;
   colunaJ: string;
 } {
-  const canonical = formatCanonicalSealNumber(raw, style);
-  if (style === "pad2") {
-    return splitSealPrefixAndNumber(canonical);
-  }
-  const mAlpha = canonical.match(/^([^\d-]+[- ]?)(\d.*)$/);
-  if (mAlpha) {
-    return {
-      concatenado: canonical,
-      colunaI: mAlpha[1].trim(),
-      colunaJ: mAlpha[2].trim(),
-    };
-  }
-  const m = canonical.match(/^([A-Z]+)(\d+.*)$/);
-  if (m) {
-    return {
-      concatenado: canonical,
-      colunaI: m[1],
-      colunaJ: m[2],
-    };
-  }
-  return {
-    concatenado: canonical,
-    colunaI: canonical,
-    colunaJ: "",
-  };
+  return splitSealPrefixAndNumber(raw, style);
 }
 
 async function updateSupabaseSelo(
@@ -164,7 +140,7 @@ export async function unifyAndStandardizeSeals(params: {
     }
   };
 
-  // 1. Unificar grupos duplicados selecionados (ex.: A2 + A02 -> mantém principal A02)
+  // 1. Unificar grupos duplicados selecionados (ex.: A02 + A2 -> mantém principal A2)
   for (const group of duplicateGroups) {
     if (!params.selectedDuplicateKeys.has(group.key)) continue;
     params.onProgress?.(`Unificando ${group.localizacao} · Selo ${group.targetNumero}...`);
@@ -238,7 +214,7 @@ export async function unifyAndStandardizeSeals(params: {
     unifiedGroupsCount += 1;
   }
 
-  // 2. Padronizar selos individuais fora do padrão (ex.: E6 -> E06) e serviços órfãos
+  // 2. Padronizar selos individuais fora do padrão (ex.: E06 -> E6) e serviços órfãos
   if (params.standardizeSingleSeals) {
     params.onProgress?.("Padronizando códigos de selos individuais...");
     for (const fix of formatFixes) {
@@ -283,7 +259,7 @@ export async function unifyAndStandardizeSeals(params: {
       );
     }
 
-    // Demais linhas de servicos_selos que ficaram com código fora do padrão (ex.: A2 -> A02)
+    // Demais linhas de servicos_selos que ficaram com código fora do padrão (ex.: A02 -> A2)
     for (const row of allServicos) {
       if (!row.id || updatedServicoIds.has(row.id)) continue;
       const rawSelo = String(row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`).trim();

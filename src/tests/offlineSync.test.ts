@@ -2805,7 +2805,9 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(pdf.blob.size).toBeGreaterThan(500);
   });
 
-  it("padroniza selos (A2 -> A02), bloqueia duplicados mesmo finalizados e unifica registros existentes", async () => {
+  it("padroniza selos sem zero à esquerda (A02 -> A2), bloqueia duplicados mesmo finalizados e unifica registros existentes", async () => {
+    expect(formatCanonicalSealNumber("a 02")).toBe("A2");
+    expect(formatCanonicalSealNumber("E06")).toBe("E6");
     expect(formatCanonicalSealNumber("a 2", "pad2")).toBe("A02");
     expect(formatCanonicalSealNumber("E6", "pad2")).toBe("E06");
     expect(formatCanonicalSealNumber("A02", "strip0")).toBe("A2");
@@ -2814,12 +2816,12 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     await db.areas.put(toAreaRecord({ id: "area-el", nome: "Alto da bica", construtora: "Elite", version: 1 }));
 
     const created = await createLocalSeloAndEnqueue(db, engine, {
-      numero_selo: "A2",
+      numero_selo: "A02",
       localizacao: "Alto da bica",
       poligonal: "1",
       data_inicio: "2026-12-01",
     });
-    expect(created.numero_selo).toBe("A02");
+    expect(created.numero_selo).toBe("A2");
 
     await updateLocalSeloAndEnqueue(db, engine, created, {
       data_inicio: "2026-12-01",
@@ -2861,8 +2863,8 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
         version: 2,
       }),
       toSeloRecord({
-        id: "single-e6",
-        numero_selo: "E6",
+        id: "single-e06",
+        numero_selo: "E06",
         localizacao: "Vasco da Gama",
         poligonal: "2",
         data_inicio: "2026-10-23",
@@ -2882,9 +2884,9 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
         localizacaoTratada: "Vasco da Gama",
         proprietario: "Carlos",
         colunaI: "A",
-        colunaJ: "2",
-        seloConcatenado: "A2",
-        chaveConcatenada: "2|Vasco da Gama|A2",
+        colunaJ: "02",
+        seloConcatenado: "A02",
+        chaveConcatenada: "2|Vasco da Gama|A02",
         colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
         colO: { coluna: "O", titulo: "Serviço", valor: "PINTURA", valorFormatado: "PINTURA" },
         colP: { coluna: "P", titulo: "Qtd", valor: 10, valorFormatado: "10" },
@@ -2903,14 +2905,15 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const audit = auditSealDuplicatesAndFormatting({
       selos: selosAll,
       servicos: servsAll,
-      style: "pad2",
     });
+    expect(audit.style).toBe("strip0");
     expect(audit.duplicateGroups).toHaveLength(1);
     expect(audit.duplicateGroups[0].primary.id).toBe("prim-a02");
+    expect(audit.duplicateGroups[0].targetNumero).toBe("A2");
     expect(audit.duplicateGroups[0].mergedPayload.data_inicio).toBe("2026-10-01");
     expect(audit.duplicateGroups[0].mergedPayload.pendencia).toBe("Calha");
     expect(audit.formatFixes).toHaveLength(1);
-    expect(audit.formatFixes[0].targetNumero).toBe("E06");
+    expect(audit.formatFixes[0].targetNumero).toBe("E6");
 
     const unified = await unifyAndStandardizeSeals({
       supabase: null,
@@ -2926,11 +2929,11 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(unified.updatedServicosCount).toBe(1);
 
     const remainingSelos = await testDb.selos.toArray();
-    expect(remainingSelos.map((s) => s.numero_selo).sort()).toEqual(["A02", "E06"]);
+    expect(remainingSelos.map((s) => s.numero_selo).sort()).toEqual(["A2", "E6"]);
     const updatedSrv = await testDb.servicos_selos.get("srv-a2");
     expect(updatedSrv?.selo_id).toBe("prim-a02");
-    expect(updatedSrv?.seloConcatenado).toBe("A02");
-    expect(updatedSrv?.colunaJ).toBe("02");
+    expect(updatedSrv?.seloConcatenado).toBe("A2");
+    expect(updatedSrv?.colunaJ).toBe("2");
   });
 
   it("filtra e ordena selos finalizados na janela de 60 dias e sinaliza resultados mais antigos", () => {
@@ -3105,7 +3108,7 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     await engine.syncNow({ skipPull: true });
 
     expect(calls).toEqual([
-      "createSelo:A05",
+      "createSelo:A5",
       "updateSelo:sheet-row-77:2026-12-09",
       "createVistoria:Alto da bica:6",
       "deleteSelo:sheet-row-77",

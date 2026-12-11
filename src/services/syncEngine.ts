@@ -1710,7 +1710,7 @@ export async function createLocalSeloAndEnqueue(
   const polyKey = normalizeText(payload.poligonal);
   const sealKey = normalizeSeal(payload.numero_selo);
   const canonicalNumero =
-    formatCanonicalSealNumber(payload.numero_selo, "pad2") || payload.numero_selo.trim();
+    formatCanonicalSealNumber(payload.numero_selo, "strip0") || payload.numero_selo.trim();
 
   const dup = await targetDb.selos
     .where("localizacao_normalizada")
@@ -1954,7 +1954,8 @@ export async function createLocalServicoSeloAndEnqueue(
 ): Promise<ServicoSeloItem> {
   const loc = payload.localizacao.trim();
   const poly = payload.poligonal.trim();
-  const numeroSelo = payload.numero_selo.trim();
+  const numeroSelo =
+    formatCanonicalSealNumber(payload.numero_selo, "strip0") || payload.numero_selo.trim();
   const servico = payload.servico.trim();
   const tipoServico = payload.tipo_servico.trim() || "SERVIÇO EXTRA";
   const proprietario = payload.proprietario.trim();

@@ -32,7 +32,7 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
   isOnline,
   onRefreshData,
 }) => {
-  const [style, setStyle] = useState<SealCanonicalStyle>("pad2");
+  const [style, setStyle] = useState<SealCanonicalStyle>("strip0");
   const [loading, setLoading] = useState(true);
   const [audit, setAudit] = useState<SealAuditSummary | null>(null);
   const [selosCount, setSelosCount] = useState(0);
@@ -83,8 +83,9 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
       auditDatabaseCodeDivergences({
         selos: selosPool.length > 0 ? selosPool : selosReferencia,
         servicos: servicosPool,
+        style,
       }),
-    [selosPool, selosReferencia, servicosPool],
+    [selosPool, selosReferencia, servicosPool, style],
   );
 
   const handleExportDbDivergences = async () => {
@@ -177,26 +178,6 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
             type="button"
-            onClick={() => setStyle("pad2")}
-            className={`p-3.5 rounded-xl border text-left transition-colors ${
-              style === "pad2"
-                ? "bg-emerald-50/70 border-[#176b4d] text-slate-900"
-                : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-white"
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-slate-900">
-                Modelo 2 dígitos · A02, E06, H05 (Padrão)
-              </span>
-              {style === "pad2" && <Check className="w-4 h-4 text-[#176b4d]" />}
-            </div>
-            <p className="text-[11px] text-slate-500 mt-1">
-              Converte entradas como A2, a 02 ou E6 para o código padronizado com zero à esquerda até 09 (A02, E06).
-            </p>
-          </button>
-
-          <button
-            type="button"
             onClick={() => setStyle("strip0")}
             className={`p-3.5 rounded-xl border text-left transition-colors ${
               style === "strip0"
@@ -206,12 +187,32 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-slate-900">
-                Modelo compacto · A2, E6, H5 (Sem zeros)
+                Modelo compacto · A2, E6, H5 (Padrão · Sem zero)
               </span>
               {style === "strip0" && <Check className="w-4 h-4 text-[#176b4d]" />}
             </div>
             <p className="text-[11px] text-slate-500 mt-1">
-              Remove zeros à esquerda (A02 → A2) para unificar no formato compacto.
+              Remove zeros à esquerda (A02 → A2, a 02 → A2) para unificar no mesmo padrão das planilhas Excel, RNL2 e laudos.
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setStyle("pad2")}
+            className={`p-3.5 rounded-xl border text-left transition-colors ${
+              style === "pad2"
+                ? "bg-emerald-50/70 border-[#176b4d] text-slate-900"
+                : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-white"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-900">
+                Modelo 2 dígitos · A02, E06, H05 (Com zero à esquerda)
+              </span>
+              {style === "pad2" && <Check className="w-4 h-4 text-[#176b4d]" />}
+            </div>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Adiciona zero à esquerda até 09 (A2 → A02, E6 → E06) caso deseje manter 2 dígitos.
             </p>
           </button>
         </div>
@@ -290,7 +291,7 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
             Todos os selos já estão únicos e padronizados neste modelo!
           </p>
           <p className="text-xs text-slate-500">
-            Novos cadastros agora convertem automaticamente entradas como A2 para A02 e bloqueiam duplicidades tanto em selos em andamento quanto finalizados.
+            Novos cadastros agora convertem automaticamente entradas como A02 para A2 (sem zero à esquerda) e bloqueiam duplicidades tanto em selos em andamento quanto finalizados.
           </p>
         </div>
       ) : (

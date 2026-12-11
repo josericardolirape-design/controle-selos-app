@@ -775,7 +775,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   };
 
   const canonicalNovoSelo = useMemo(
-    () => formatCanonicalSealNumber(novoSeloNumero, "pad2"),
+    () => formatCanonicalSealNumber(novoSeloNumero, "strip0"),
     [novoSeloNumero],
   );
 
@@ -2368,7 +2368,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         <strong className="font-mono-tabular text-[#176b4d]">
                           {canonicalNovoSelo}
                         </strong>{" "}
-                        para evitar duplicidade (ex.: A2 vs A02).
+                        para evitar duplicidade (ex.: A02 vs A2).
                       </span>
                       {equivalentExistingSeal.otherPoly && (
                         <span className="text-[11px] text-amber-700 font-semibold">

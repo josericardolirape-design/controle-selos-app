@@ -1450,7 +1450,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     const locTrim = newLocalizacao.trim();
     const polyTrim = newPoligonal.trim();
-    const seloTrim = formatCanonicalSealNumber(newNumeroSelo.trim(), "pad2") || newNumeroSelo.trim();
+    const seloTrim =
+      formatCanonicalSealNumber(newNumeroSelo.trim(), "strip0") || newNumeroSelo.trim();
     const servicoTrim = newServico.trim();
     const respTrim = responsavel.trim();
 

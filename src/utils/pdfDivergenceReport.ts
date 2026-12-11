@@ -5,7 +5,11 @@ import type {
   PdfBatchMatchResult,
   PdfCodeDivergenceCategory,
 } from "./pdfBatchMatcher";
-import { formatCanonicalSealNumber } from "./sealCanonical";
+import {
+  DEFAULT_SEAL_CANONICAL_STYLE,
+  type SealCanonicalStyle,
+  formatCanonicalSealNumber,
+} from "./sealCanonical";
 
 export interface PdfAreaDivergenceSummary {
   area: string;
@@ -286,7 +290,9 @@ function stripLeadingPolyNum(locNorm: string): string {
 export function auditDatabaseCodeDivergences(params: {
   selos: SeloItem[];
   servicos: ServicoSeloItem[];
+  style?: SealCanonicalStyle;
 }): DatabaseCodeDivergenceReport {
+  const style = params.style ?? DEFAULT_SEAL_CANONICAL_STYLE;
   const activeSelos = params.selos.filter((s) => !s.deleted_at);
   const seloById = new Map<string, SeloItem>();
   const seloByComposite = new Map<string, SeloItem[]>();
@@ -339,14 +345,14 @@ export function auditDatabaseCodeDivergences(params: {
         tipo: "duplicidade_ou_formato",
         tipoLabel: DB_TYPE_LABELS.duplicidade_ou_formato,
         codigoApp: group.map((g) => g.numero_selo).join(" / "),
-        codigoPlanilha: formatCanonicalSealNumber(group[0].numero_selo, "pad2"),
+        codigoPlanilha: formatCanonicalSealNumber(group[0].numero_selo, style),
         titular: "—",
         count: group.length,
         motivo: `Mesmo selo cadastrado ${group.length}x com grafias diferentes (${group.map((g) => g.numero_selo).join(" e ")}) na mesma área/poligonal.`,
       });
     } else {
       const s = group[0];
-      const canonical = formatCanonicalSealNumber(s.numero_selo, "pad2");
+      const canonical = formatCanonicalSealNumber(s.numero_selo, style);
       if (canonical && s.numero_selo.trim() !== canonical) {
         addIssue({
           area: s.localizacao,
@@ -356,7 +362,10 @@ export function auditDatabaseCodeDivergences(params: {
           codigoApp: s.numero_selo,
           codigoPlanilha: canonical,
           titular: "—",
-          motivo: `Código cadastrado sem zero à esquerda/padronização (${s.numero_selo} vs ${canonical}).`,
+          motivo:
+            style === "strip0"
+              ? `Código cadastrado com zero à esquerda ou fora do padrão compacto (${s.numero_selo} vs ${canonical}).`
+              : `Código cadastrado sem zero à esquerda/padronização (${s.numero_selo} vs ${canonical}).`,
         });
       }
     }
