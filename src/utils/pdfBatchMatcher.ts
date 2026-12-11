@@ -10,11 +10,24 @@ export interface PdfBatchInputFile {
   file?: File;
 }
 
+export interface QuadraUnidadeTag {
+  quadra: string;
+  unidade: string;
+  combinedNorm: string;
+  rawPair: string;
+}
+
 export interface ParsedPdfFilenameClues {
-  /** Códigos de selo normalizados por prioridade (ex.: "u26", "a14", "104") */
+  /** Códigos de selo normalizados por prioridade (ex.: "c26", "b6", "a14", "104") */
   primarySealCodesNorm: string[];
   /** Códigos numéricos secundários encontrados no nome */
   secondarySealCodesNorm: string[];
+  /** Dígitos finais de unidade/selo extraídos dos códigos (ex.: "c26" / "u26" -> "26") */
+  unitNumberTokens: string[];
+  /** Par Q<Quadra>_U<Unidade> detectado no nome do arquivo (ex.: QC_U26 -> C26) */
+  quadraUnidadeTag?: QuadraUnidadeTag;
+  /** Rótulo bruto do código identificado no nome do arquivo */
+  rawCodeLabel: string;
   /** Núcleo da poligonal se encontrado no nome ou pasta (ex.: "2") */
   polyCoreHint: string;
   /** Tokens de texto normalizados do nome/caminho (úteis para área e proprietário) */
@@ -32,6 +45,23 @@ export interface PdfMatchCandidate {
 
 export type PdfBatchMatchStatus = "matched" | "ambiguous" | "unmatched";
 
+export type PdfCodeDivergenceCategory =
+  | "exato"
+  | "padrao_qu"
+  | "codigo_diferente"
+  | "somente_titular"
+  | "ambiguo"
+  | "sem_vinculo";
+
+export interface PdfCodeDivergenceInfo {
+  isDivergent: boolean;
+  category: PdfCodeDivergenceCategory;
+  pdfCode: string;
+  appCode: string;
+  area: string;
+  reason: string;
+}
+
 export interface PdfBatchMatchResult {
   id: string;
   fileName: string;
@@ -47,6 +77,7 @@ export interface PdfBatchMatchResult {
   matchReasons: string[];
   alreadyHasPdf: boolean;
   duplicateTargetInBatch: boolean;
+  divergence: PdfCodeDivergenceInfo;
 }
 
 export type ServicoTitularSource = Pick<
@@ -60,6 +91,7 @@ export type ServicoTitularSource = Pick<
   | "colunaI"
   | "colunaJ"
 > & {
+  colunaG?: string;
   localizacao_normalizada?: string;
   poligonal_normalizada?: string;
   selo_normalizado?: string;
@@ -125,6 +157,16 @@ function addUnique(list: string[], value: string) {
   }
 }
 
+function stripLeadingNumberPrefix(locNorm: string): string {
+  return locNorm.replace(/^\d+\s+/, "").trim();
+}
+
+function extractTrailingDigits(codeNorm: string): string {
+  const match = String(codeNorm || "").match(/(\d{1,4})[a-z]{0,2}$/i);
+  if (!match?.[1]) return "";
+  return match[1].replace(/^0+(?=\d)/, "");
+}
+
 function isLikelyCpfOrCnpjOrYear(rawDigits: string): boolean {
   if (/^\d{11}$/.test(rawDigits) || /^\d{14}$/.test(rawDigits)) return true;
   if (/^\d{8}$/.test(rawDigits)) return true;
@@ -180,12 +222,41 @@ export function parsePdfFilenameClues(
     polyCoreHint = extractPolyCore(polyMatch[1]) || polyMatch[1].toLowerCase();
   }
 
-  // 2. Padrões explícitos de selo no nome do arquivo: QC_U26_..., Selo A14, Selo_02
-  const qcMatches = baseName.matchAll(/(?:^|[_\-\s/])qc[_\-\s]+([a-z0-9]{1,8})(?=[_\-\s.]|$)/gi);
-  for (const m of qcMatches) {
-    const codeNorm = normalizeSeal(m[1]);
-    if (codeNorm && !isIgnoredAlphaToken(codeNorm) && !isLikelyCpfOrCnpjOrYear(codeNorm)) {
-      addUnique(primarySealCodesNorm, codeNorm);
+  // 2. Padrões explícitos de selo no nome do arquivo:
+  //    2a) Q<Quadra>_U<Unidade> (ex.: QC_U26_LE_... -> Quadra C + Unidade 26 = C26; QB_U06_LE_... -> B6)
+  let quadraUnidadeTag: QuadraUnidadeTag | undefined;
+  const qUnitMatches = baseName.matchAll(
+    /(?:^|[_\-\s/])(q([a-z]{1,2})[_\-\s]+u0*(\d{1,4}[a-z]{0,2}))(?=[_\-\s.]|$)/gi,
+  );
+  for (const m of qUnitMatches) {
+    const quadra = m[2].toUpperCase();
+    const unidade = m[3].toUpperCase().replace(/^0+(?=\d)/, "");
+    const combinedNorm = normalizeSeal(`${quadra}${unidade}`);
+    const rawPair = m[1].trim();
+    if (combinedNorm) {
+      addUnique(primarySealCodesNorm, combinedNorm);
+      if (!quadraUnidadeTag) {
+        quadraUnidadeTag = { quadra, unidade, combinedNorm, rawPair };
+      }
+      const unitWithU = normalizeSeal(`U${unidade}`);
+      if (unitWithU && unitWithU !== combinedNorm) {
+        addUnique(secondarySealCodesNorm, unitWithU);
+      }
+      const digitsOnly = normalizeSeal(unidade);
+      if (digitsOnly) {
+        addUnique(secondarySealCodesNorm, digitsOnly);
+      }
+    }
+  }
+
+  //    2b) Outros prefixos explícitos QC_<codigo> quando NÃO seguem o padrão Q<Quadra>_U<Unidade>
+  if (!quadraUnidadeTag) {
+    const qcMatches = baseName.matchAll(/(?:^|[_\-\s/])qc[_\-\s]+([a-z0-9]{1,8})(?=[_\-\s.]|$)/gi);
+    for (const m of qcMatches) {
+      const codeNorm = normalizeSeal(m[1]);
+      if (codeNorm && !isIgnoredAlphaToken(codeNorm) && !isLikelyCpfOrCnpjOrYear(codeNorm)) {
+        addUnique(primarySealCodesNorm, codeNorm);
+      }
     }
   }
 
@@ -208,9 +279,19 @@ export function parsePdfFilenameClues(
 
   for (let i = 0; i < rawBaseTokens.length; i += 1) {
     const rawTok = rawBaseTokens[i];
-    const prevNorm = i > 0 ? normalizeArea(rawBaseTokens[i - 1]) : "";
+    const prevRaw = i > 0 ? rawBaseTokens[i - 1] : "";
+    const prevNorm = normalizeArea(prevRaw);
     const tokNorm = normalizeSeal(rawTok);
     if (!tokNorm || isIgnoredAlphaToken(tokNorm) || isLikelyCpfOrCnpjOrYear(rawTok)) {
+      continue;
+    }
+
+    // Se faz parte de Q<Quadra>_U<Unidade>, não promove U26/U06 para código primário
+    if (
+      quadraUnidadeTag &&
+      /^q[a-z]{1,2}$/i.test(prevRaw) &&
+      /^u\d{1,4}[a-z]{0,2}$/i.test(rawTok)
+    ) {
       continue;
     }
 
@@ -269,12 +350,27 @@ export function parsePdfFilenameClues(
     }
   }
 
+  const unitNumberTokens: string[] = [];
+  for (const code of [...primarySealCodesNorm, ...secondarySealCodesNorm]) {
+    const digits = extractTrailingDigits(code);
+    if (digits) {
+      addUnique(unitNumberTokens, digits);
+    }
+  }
+
+  const rawCodeLabel = quadraUnidadeTag
+    ? `${quadraUnidadeTag.rawPair} (Q.${quadraUnidadeTag.quadra} + Unid.${quadraUnidadeTag.unidade})`
+    : primarySealCodesNorm[0]?.toUpperCase() ||
+      secondarySealCodesNorm[0]?.toUpperCase() ||
+      "Sem código";
+
   // 4. Tokens de texto para cruzar localização e proprietário
   const textTokens: string[] = [];
   for (const tok of normFull.split(" ")) {
     if (!tok || tok.length < 2) continue;
     if (STOPWORDS.has(tok)) continue;
     if (/^\d+$/.test(tok)) continue;
+    if (quadraUnidadeTag && /^q[a-z]{1,2}$/i.test(tok)) continue;
     if (primarySealCodesNorm.includes(normalizeSeal(tok))) continue;
     addUnique(textTokens, tok);
   }
@@ -282,6 +378,9 @@ export function parsePdfFilenameClues(
   return {
     primarySealCodesNorm,
     secondarySealCodesNorm,
+    unitNumberTokens,
+    quadraUnidadeTag,
+    rawCodeLabel,
     polyCoreHint,
     textTokens,
     normalizedFullPath: normFull || normBase,
@@ -291,6 +390,7 @@ export function parsePdfFilenameClues(
 export interface SeloTitularIndex {
   bySeloId: Map<string, string>;
   byComposite: Map<string, string>;
+  byPolySealFuzzy: Map<string, Array<{ locNorm: string; owner: string }>>;
 }
 
 /**
@@ -302,6 +402,7 @@ export function buildSeloTitularIndex(
 ): SeloTitularIndex {
   const bySeloId = new Map<string, string>();
   const byComposite = new Map<string, string>();
+  const byPolySealFuzzy = new Map<string, Array<{ locNorm: string; owner: string }>>();
 
   for (const row of servicos) {
     const owner = String(row.proprietario || "").replace(/\s+/g, " ").trim();
@@ -311,29 +412,59 @@ export function buildSeloTitularIndex(
       bySeloId.set(row.selo_id, owner);
     }
 
-    const locNorm = normalizeArea(row.localizacao_normalizada || row.localizacaoTratada || "");
     const polyCore =
       extractPolyCore(row.poligonal_normalizada || row.poligonalTratada || "") || "";
     const sealCandidate =
       row.selo_normalizado ||
       row.seloConcatenado ||
-      (row.chaveConcatenada ? String(row.chaveConcatenada).split("::").pop() : "") ||
-      `${row.colunaI || ""}${row.colunaJ || ""}`;
+      `${row.colunaI || ""}${row.colunaJ || ""}` ||
+      (row.chaveConcatenada ? String(row.chaveConcatenada).split(/::|\|/).pop() : "");
     const sealNorm = normalizeSeal(sealCandidate || "");
+    if (!sealNorm) continue;
 
-    if (locNorm && sealNorm) {
-      const compKey = `${locNorm}::${polyCore}::${sealNorm}`;
+    const rawLocs = [
+      row.localizacao_normalizada || row.localizacaoTratada || "",
+      row.colunaG || "",
+    ];
+    const locVariants: string[] = [];
+    for (const rawLoc of rawLocs) {
+      const locNorm = normalizeArea(rawLoc);
+      if (locNorm) {
+        addUnique(locVariants, locNorm);
+        const withoutPrefix = stripLeadingNumberPrefix(locNorm);
+        if (withoutPrefix) {
+          addUnique(locVariants, withoutPrefix);
+        }
+      }
+    }
+
+    for (const locVariant of locVariants) {
+      const compKey = `${locVariant}::${polyCore}::${sealNorm}`;
       if (!byComposite.has(compKey)) {
         byComposite.set(compKey, owner);
       }
-      const noPolyKey = `${locNorm}::::${sealNorm}`;
+      const noPolyKey = `${locVariant}::::${sealNorm}`;
       if (!byComposite.has(noPolyKey)) {
         byComposite.set(noPolyKey, owner);
+      }
+
+      const polySealKey = `${polyCore}::${sealNorm}`;
+      const listPoly = byPolySealFuzzy.get(polySealKey) || [];
+      if (!listPoly.some((x) => x.locNorm === locVariant && x.owner === owner)) {
+        listPoly.push({ locNorm: locVariant, owner });
+        byPolySealFuzzy.set(polySealKey, listPoly);
+      }
+
+      const anyPolyKey = `::${sealNorm}`;
+      const listAny = byPolySealFuzzy.get(anyPolyKey) || [];
+      if (!listAny.some((x) => x.locNorm === locVariant && x.owner === owner)) {
+        listAny.push({ locNorm: locVariant, owner });
+        byPolySealFuzzy.set(anyPolyKey, listAny);
       }
     }
   }
 
-  return { bySeloId, byComposite };
+  return { bySeloId, byComposite, byPolySealFuzzy };
 }
 
 export function resolveSeloTitular(
@@ -344,13 +475,32 @@ export function resolveSeloTitular(
   if (direct) return direct;
 
   const locNorm = normalizeArea(selo.localizacao);
+  const locNoPrefix = stripLeadingNumberPrefix(locNorm);
   const polyCore = extractPolyCore(selo.poligonal) || "";
   const sealNorm = normalizeSeal(selo.numero_selo);
+  if (!sealNorm) return undefined;
 
-  return (
-    index.byComposite.get(`${locNorm}::${polyCore}::${sealNorm}`) ||
-    index.byComposite.get(`${locNorm}::::${sealNorm}`)
-  );
+  for (const locKey of locNoPrefix && locNoPrefix !== locNorm ? [locNorm, locNoPrefix] : [locNorm]) {
+    const exact =
+      index.byComposite.get(`${locKey}::${polyCore}::${sealNorm}`) ||
+      index.byComposite.get(`${locKey}::::${sealNorm}`);
+    if (exact) return exact;
+  }
+
+  const fuzzyList =
+    index.byPolySealFuzzy.get(`${polyCore}::${sealNorm}`) ||
+    index.byPolySealFuzzy.get(`::${sealNorm}`) ||
+    [];
+  for (const entry of fuzzyList) {
+    if (
+      (locNoPrefix && entry.locNorm && (locNoPrefix.includes(entry.locNorm) || entry.locNorm.includes(locNoPrefix))) ||
+      (locNorm && entry.locNorm && (locNorm.includes(entry.locNorm) || entry.locNorm.includes(locNorm)))
+    ) {
+      return entry.owner;
+    }
+  }
+
+  return undefined;
 }
 
 function extractNameTokens(name: string | undefined): string[] {
@@ -383,36 +533,93 @@ function scoreSeloForPdf(
     reasons.push(`Número ${selo.numero_selo}`);
   }
 
+  // Cruzamento de localização para separar tokens geográficos de tokens de nome de pessoa
+  const locNorm = normalizeArea(selo.localizacao);
+  const areaWordSet = new Set(
+    locNorm
+      .split(" ")
+      .filter((w) => w.length >= 2 && !STOPWORDS.has(w)),
+  );
+
   // Cruzamento de titular/proprietário
   const titularTokens = extractNameTokens(titular);
+  const clueSet = new Set(clues.textTokens);
   let titularMatchedCount = 0;
-  if (titularTokens.length > 0 && clues.textTokens.length > 0) {
-    const clueSet = new Set(clues.textTokens);
-    for (const tok of titularTokens) {
-      if (clueSet.has(tok)) {
-        titularMatchedCount += 1;
-      }
-    }
-    if (titularMatchedCount >= 2) {
-      score += 55;
-      reasons.push(`Titular (${titular})`);
-    } else if (titularMatchedCount === 1 && titularTokens[0] && clueSet.has(titularTokens[0])) {
-      score += 20;
-      reasons.push(`Nome parcial (${titular})`);
+  for (const tok of titularTokens) {
+    if (clueSet.has(tok)) {
+      titularMatchedCount += 1;
     }
   }
 
-  // Fallback somente quando não há código de selo no nome, mas titular é inequívoco
+  const ratio = titularTokens.length > 0 ? titularMatchedCount / titularTokens.length : 0;
+  const firstAndLastMatch =
+    titularTokens.length >= 2 &&
+    clueSet.has(titularTokens[0]) &&
+    clueSet.has(titularTokens[titularTokens.length - 1]);
+
+  const strongTitularMatch =
+    titularTokens.length >= 2 &&
+    (titularMatchedCount >= 3 || ratio >= 0.75);
+  const goodTitularMatch =
+    !strongTitularMatch &&
+    titularTokens.length >= 2 &&
+    titularMatchedCount >= 2 &&
+    (ratio >= 0.45 || firstAndLastMatch);
+  const exactFullTitularPhrase =
+    titularTokens.length >= 2 &&
+    titularMatchedCount === titularTokens.length;
+
+  if (strongTitularMatch) {
+    score += 110;
+    if (exactFullTitularPhrase) {
+      score += 15;
+    }
+    reasons.push(`Titular (${titular})`);
+  } else if (goodTitularMatch) {
+    score += 95;
+    reasons.push(`Titular (${titular})`);
+  } else if (
+    titularTokens.length === 1 &&
+    titularMatchedCount === 1 &&
+    titularTokens[0].length >= 4
+  ) {
+    score += 55;
+    reasons.push(`Titular (${titular})`);
+  } else if (titularMatchedCount === 1 && titularTokens[0] && clueSet.has(titularTokens[0])) {
+    score += 20;
+    reasons.push(`Nome parcial (${titular})`);
+  } else if (titularTokens.length >= 2 && titularMatchedCount === 0) {
+    // Se o arquivo traz palavras de outro nome (fora palavras da área), penaliza o conflito de titular
+    const nonAreaClueTokens = clues.textTokens.filter((t) => !areaWordSet.has(t));
+    if (nonAreaClueTokens.length >= 2) {
+      score -= 40;
+    }
+  }
+
+  // Pista complementar de unidade numérica quando o código do arquivo difere na letra da quadra (ex.: U26 <-> C26)
+  const seloTrailingDigits = extractTrailingDigits(seloNorm);
+  const hasTitularSupport = strongTitularMatch || goodTitularMatch;
+  if (
+    !isPrimarySealMatch &&
+    !isSecondarySealMatch &&
+    hasTitularSupport &&
+    seloTrailingDigits &&
+    clues.unitNumberTokens.includes(seloTrailingDigits)
+  ) {
+    score += 28;
+    reasons.push(`Unidade ${seloTrailingDigits} (${selo.numero_selo})`);
+  }
+
+  // Sem código exato de selo: exige apoio suficiente de titular (evita falso positivo só por nome de área)
   if (!isPrimarySealMatch && !isSecondarySealMatch) {
-    const ratio = titularTokens.length > 0 ? titularMatchedCount / titularTokens.length : 0;
-    if (titularMatchedCount < 2 || ratio < 0.6) {
+    const allowedSingleWordOwner =
+      titularTokens.length === 1 && titularMatchedCount === 1 && titularTokens[0].length >= 4;
+    if (!hasTitularSupport && !allowedSingleWordOwner) {
       return null;
     }
-    score += 35; // garante mínimo para competir caso localização/poligonal confirme
   }
 
   // Cruzamento por localização (nome completo ou palavras significativas no caminho/arquivo)
-  const locNorm = normalizeArea(selo.localizacao);
   if (locNorm) {
     if (clues.normalizedFullPath.includes(locNorm)) {
       score += 45;
@@ -422,7 +629,7 @@ function scoreSeloForPdf(
         .split(" ")
         .filter((w) => w.length >= 3 && !GENERIC_AREA_WORDS.has(w) && !STOPWORDS.has(w));
       if (areaWords.length > 0) {
-        const matchedAreaWords = areaWords.filter((w) => clues.textTokens.includes(w));
+        const matchedAreaWords = areaWords.filter((w) => clueSet.has(w));
         if (matchedAreaWords.length > 0) {
           const areaBonus = Math.min(35, matchedAreaWords.length * 18);
           score += areaBonus;
@@ -451,8 +658,8 @@ function scoreSeloForPdf(
 
 /**
  * Cruza um lote de arquivos PDF com os selos cadastrados no sistema.
- * Disambigua selos repetidos entre obras distintas usando área, poligonal,
- * subpasta (`webkitRelativePath`) e nome do proprietário (`servicos_selos`).
+ * Disambigua selos repetidos entre obras distintas usando nome do titular/proprietário
+ * (`servicos_selos`), unidade numérica (ex.: U26 -> C26), área, poligonal e subpasta.
  */
 export function matchPdfBatchToSelos(params: {
   files: PdfBatchInputFile[];
@@ -463,27 +670,39 @@ export function matchPdfBatchToSelos(params: {
   const activeSelos = params.selos.filter((s) => !s.deleted_at);
   const titularIndex = buildSeloTitularIndex(params.servicos || []);
 
-  // Pré-computa titular por selo uma única vez
+  // Pré-computa titular e índice invertido por token de titular uma única vez
   const titularBySeloId = new Map<string, string | undefined>();
-  for (const s of activeSelos) {
-    titularBySeloId.set(s.id, resolveSeloTitular(s, titularIndex));
-  }
-
-  // Índice rápido por selo normalizado para evitar varredura O(F*S) completa quando há código
+  const selosByTitularToken = new Map<string, SeloItem[]>();
   const selosByNorm = new Map<string, SeloItem[]>();
+
   for (const s of activeSelos) {
+    const owner = resolveSeloTitular(s, titularIndex);
+    titularBySeloId.set(s.id, owner);
+
     const key = normalizeSeal(s.numero_selo);
-    if (!key) continue;
-    const list = selosByNorm.get(key) || [];
-    list.push(s);
-    selosByNorm.set(key, list);
+    if (key) {
+      const list = selosByNorm.get(key) || [];
+      list.push(s);
+      selosByNorm.set(key, list);
+    }
+
+    if (owner) {
+      const seenTokens = new Set<string>();
+      for (const tok of extractNameTokens(owner)) {
+        if (seenTokens.has(tok)) continue;
+        seenTokens.add(tok);
+        const list = selosByTitularToken.get(tok) || [];
+        list.push(s);
+        selosByTitularToken.set(tok, list);
+      }
+    }
   }
 
   const initialResults: PdfBatchMatchResult[] = params.files.map((input) => {
     const relativePath = input.relativePath || input.fileName;
     const clues = parsePdfFilenameClues(input.fileName, relativePath);
 
-    // Pool candidato: se achou códigos no nome, testa esses selos primeiro; caso contrário, testa todos (fallback titular)
+    // Pool candidato: união de selos com código coincidente E selos com tokens do titular em comum
     const candidateSealIds = new Set<string>();
     const candidatePool: SeloItem[] = [];
 
@@ -497,10 +716,18 @@ export function matchPdfBatchToSelos(params: {
       }
     }
 
-    const poolToScore = candidatePool.length > 0 ? candidatePool : activeSelos;
-    const scored: PdfMatchCandidate[] = [];
+    for (const tok of clues.textTokens) {
+      const matchedByOwner = selosByTitularToken.get(tok) || [];
+      for (const s of matchedByOwner) {
+        if (!candidateSealIds.has(s.id)) {
+          candidateSealIds.add(s.id);
+          candidatePool.push(s);
+        }
+      }
+    }
 
-    for (const s of poolToScore) {
+    const scored: PdfMatchCandidate[] = [];
+    for (const s of candidatePool) {
       const cand = scoreSeloForPdf(s, clues, titularBySeloId.get(s.id));
       if (cand) scored.push(cand);
     }
@@ -515,7 +742,14 @@ export function matchPdfBatchToSelos(params: {
       });
     });
 
+    const inferFolderArea = (): string => {
+      if (!relativePath || !relativePath.includes("/")) return "Área não identificada";
+      const parts = relativePath.split(/[/\\]+/).filter(Boolean);
+      return parts.length > 1 ? parts[0] : "Área não identificada";
+    };
+
     if (scored.length === 0) {
+      const pdfCode = clues.rawCodeLabel || "Sem código";
       return {
         id: input.id,
         fileName: input.fileName,
@@ -530,6 +764,17 @@ export function matchPdfBatchToSelos(params: {
         matchReasons: [],
         alreadyHasPdf: false,
         duplicateTargetInBatch: false,
+        divergence: {
+          isDivergent: true,
+          category: "sem_vinculo",
+          pdfCode,
+          appCode: "Não encontrado",
+          area: inferFolderArea(),
+          reason:
+            clues.quadraUnidadeTag
+              ? `PDF usa ${clues.quadraUnidadeTag.rawPair} (selo esperado ${clues.quadraUnidadeTag.quadra}${clues.quadraUnidadeTag.unidade}), não encontrado nem por código nem por titular.`
+              : "PDF sem selo correspondente cadastrado (verificar área, código ou titular).",
+        },
       };
     }
 
@@ -538,6 +783,49 @@ export function matchPdfBatchToSelos(params: {
     const isDisambiguated = !second || top.score - second.score >= 15;
 
     if (isDisambiguated) {
+      const seloNorm = normalizeSeal(top.selo.numero_selo);
+      const isDirectSealMatch =
+        clues.primarySealCodesNorm.includes(seloNorm) ||
+        clues.secondarySealCodesNorm.includes(seloNorm);
+
+      let divergence: PdfCodeDivergenceInfo;
+      if (
+        clues.quadraUnidadeTag &&
+        clues.quadraUnidadeTag.combinedNorm === seloNorm
+      ) {
+        divergence = {
+          isDivergent: true,
+          category: "padrao_qu",
+          pdfCode: clues.quadraUnidadeTag.rawPair,
+          appCode: top.selo.numero_selo,
+          area: top.selo.localizacao,
+          reason: `Sistema emissor separou Quadra (${clues.quadraUnidadeTag.quadra}) e Unidade (${clues.quadraUnidadeTag.unidade}) como ${clues.quadraUnidadeTag.rawPair}; no app é ${top.selo.numero_selo}.`,
+        };
+      } else if (!isDirectSealMatch) {
+        const hadNoCode =
+          clues.primarySealCodesNorm.length === 0 &&
+          clues.secondarySealCodesNorm.length === 0;
+        divergence = {
+          isDivergent: true,
+          category: hadNoCode ? "somente_titular" : "codigo_diferente",
+          pdfCode: clues.rawCodeLabel,
+          appCode: top.selo.numero_selo,
+          area: top.selo.localizacao,
+          reason: hadNoCode
+            ? `Nome do PDF sem código de selo; vinculado pelo titular (${top.titular || "—"}).`
+            : `Código do arquivo (${clues.rawCodeLabel}) diverge do selo no app (${top.selo.numero_selo}); vinculado pelo titular (${top.titular || "—"}).`,
+        };
+      } else {
+        divergence = {
+          isDivergent: false,
+          category: "exato",
+          pdfCode: clues.rawCodeLabel,
+          appCode: top.selo.numero_selo,
+          area: top.selo.localizacao,
+          reason: "Código compatível com o app.",
+        };
+      }
+
       return {
         id: input.id,
         fileName: input.fileName,
@@ -553,9 +841,13 @@ export function matchPdfBatchToSelos(params: {
         matchReasons: top.reasons,
         alreadyHasPdf: Boolean(top.selo.laudo_pdf_url && top.selo.laudo_pdf_url.trim()),
         duplicateTargetInBatch: false,
+        divergence,
       };
     }
 
+    const candidateAreas = Array.from(
+      new Set(scored.slice(0, 4).map((c) => c.selo.localizacao).filter(Boolean)),
+    );
     return {
       id: input.id,
       fileName: input.fileName,
@@ -570,6 +862,14 @@ export function matchPdfBatchToSelos(params: {
       matchReasons: top.reasons,
       alreadyHasPdf: false,
       duplicateTargetInBatch: false,
+      divergence: {
+        isDivergent: true,
+        category: "ambiguo",
+        pdfCode: clues.rawCodeLabel,
+        appCode: scored.slice(0, 3).map((c) => c.selo.numero_selo).join(" / "),
+        area: candidateAreas.join(" · ") || inferFolderArea(),
+        reason: `Múltiplos selos possíveis (${scored.length}): falta área/poligonal/titular único para desambiguar.`,
+      },
     };
   });
 

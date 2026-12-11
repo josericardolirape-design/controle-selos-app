@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  FileSpreadsheet,
   GitMerge,
   RefreshCw,
   Sparkles,
@@ -14,6 +15,10 @@ import {
   unifyAndStandardizeSeals,
 } from "../../services/sealUnification";
 import type { SeloItem, ServicoSeloItem } from "../../types/checklist";
+import {
+  auditDatabaseCodeDivergences,
+  exportDatabaseDivergencesExcel,
+} from "../../utils/pdfDivergenceReport";
 import type { SealAuditSummary, SealCanonicalStyle } from "../../utils/sealCanonical";
 
 interface SealUnificationTabProps {
@@ -32,7 +37,9 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
   const [audit, setAudit] = useState<SealAuditSummary | null>(null);
   const [selosCount, setSelosCount] = useState(0);
   const [servicosCount, setServicosCount] = useState(0);
+  const [selosPool, setSelosPool] = useState<SeloItem[]>([]);
   const [servicosPool, setServicosPool] = useState<ServicoSeloItem[]>([]);
+  const [exportingDbReport, setExportingDbReport] = useState(false);
   const [selectedDupKeys, setSelectedDupKeys] = useState<Set<string>>(() => new Set());
   const [standardizeSingleSeals, setStandardizeSingleSeals] = useState(true);
   const [applying, setApplying] = useState(false);
@@ -47,11 +54,13 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
       try {
         const res = await loadAndAuditSeals({
           selosFallback: selosReferencia,
+          supabase: isOnline ? getSupabaseClient() : null,
           style: targetStyle,
         });
         setAudit(res.audit);
         setSelosCount(res.selosCount);
         setServicosCount(res.servicosCount);
+        setSelosPool(res.selosPool);
         setServicosPool(res.servicosPool);
         setSelectedDupKeys(new Set(res.audit.duplicateGroups.map((g) => g.key)));
       } catch (err) {
@@ -62,12 +71,31 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
         setLoading(false);
       }
     },
-    [selosReferencia],
+    [isOnline, selosReferencia],
   );
 
   useEffect(() => {
     void runAudit(style);
   }, [style, runAudit]);
+
+  const dbDivergenceReport = useMemo(
+    () =>
+      auditDatabaseCodeDivergences({
+        selos: selosPool.length > 0 ? selosPool : selosReferencia,
+        servicos: servicosPool,
+      }),
+    [selosPool, selosReferencia, servicosPool],
+  );
+
+  const handleExportDbDivergences = async () => {
+    if (exportingDbReport) return;
+    setExportingDbReport(true);
+    try {
+      await exportDatabaseDivergencesExcel(dbDivergenceReport);
+    } finally {
+      setExportingDbReport(false);
+    }
+  };
 
   const toggleGroup = (key: string) => {
     setSelectedDupKeys((prev) => {
@@ -401,6 +429,82 @@ export const SealUnificationTab: React.FC<SealUnificationTabProps> = ({
                   </span>
                 )}
               </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Relatório completo de Códigos Divergentes por Área (Banco Supabase + Planilha) */}
+      {!loading && (
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm sm:text-base font-bold text-slate-900">
+                Relatório de Códigos Divergentes e Áreas (Banco de Dados)
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Cruza todos os selos cadastrados com a tabela de serviços ({servicosCount} linhas) e identifica diferenças de código, poligonal, área ou serviços sem selo equivalente.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={exportingDbReport}
+              onClick={() => void handleExportDbDivergences()}
+              className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shrink-0 self-start"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>
+                {exportingDbReport
+                  ? "Gerando Excel..."
+                  : `Exportar Relatório (.xlsx · ${dbDivergenceReport.totalOcorrencias})`}
+              </span>
+            </button>
+          </div>
+
+          {dbDivergenceReport.byArea.length === 0 ? (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-xs font-semibold text-emerald-900">
+              Nenhuma divergência entre selos e serviços encontrada nas áreas auditadas.
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
+                  <tr>
+                    <th className="px-3 py-2.5">Área / Localização</th>
+                    <th className="px-3 py-2.5 text-right">Total Ocorr.</th>
+                    <th className="px-3 py-2.5 text-right">Dupl./Formato</th>
+                    <th className="px-3 py-2.5 text-right">Cód. Diverg.</th>
+                    <th className="px-3 py-2.5 text-right">Polig./Área</th>
+                    <th className="px-3 py-2.5 text-right">Serv. s/ Selo</th>
+                    <th className="px-3 py-2.5">Exemplos (Planilha / App)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {dbDivergenceReport.byArea.map((a) => (
+                    <tr key={a.area} className="hover:bg-slate-50">
+                      <td className="px-3 py-2 font-semibold text-slate-900">{a.area}</td>
+                      <td className="px-3 py-2 text-right font-mono-tabular font-bold">
+                        {a.totalOcorrencias}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono-tabular text-amber-800">
+                        {a.duplicadosOuFormato}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono-tabular text-rose-800">
+                        {a.codigoDivergente}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono-tabular text-sky-800">
+                        {a.poligonalOuAreaDivergente}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono-tabular text-slate-700">
+                        {a.servicosSemSeloApp}
+                      </td>
+                      <td className="px-3 py-2 font-mono-tabular text-[11px] text-slate-600">
+                        {a.exemplos.join(" · ") || "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
         </section>

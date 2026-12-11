@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   FolderUp,
   Link2,
@@ -32,6 +33,10 @@ import {
   matchPdfBatchToSelos,
   resolveSeloTitular,
 } from "../../utils/pdfBatchMatcher";
+import {
+  exportPdfBatchDivergencesExcel,
+  summarizePdfBatchDivergences,
+} from "../../utils/pdfDivergenceReport";
 import { buildOptimizedPdfOpenUrl } from "../../utils/pdfLinks";
 
 const PAGE_SIZE = 25;
@@ -142,6 +147,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [ignoredNonPdfCount, setIgnoredNonPdfCount] = useState(0);
 
   const [servicosSnapshot, setServicosSnapshot] = useState<ServicoTitularSource[]>([]);
+  const [titularesLoading, setTitularesLoading] = useState(false);
+  const [titularOrigin, setTitularOrigin] = useState<"local" | "supabase">("local");
   const [matches, setMatches] = useState<PdfBatchMatchResult[]>([]);
   const [manualOverrides, setManualOverrides] = useState<Record<string, SeloItem | null>>({});
   const [rowStates, setRowStates] = useState<Record<string, RowUploadState>>({});
@@ -163,6 +170,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   } | null>(null);
   const [uploadSummary, setUploadSummary] = useState<PdfBatchUploadSummary | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [showDivergencePanel, setShowDivergencePanel] = useState(false);
+  const [exportingDivergences, setExportingDivergences] = useState(false);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -171,20 +180,90 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     }
   }, []);
 
+  const loadTitularIndexRows = useCallback(
+    async (preferRemote: boolean): Promise<ServicoTitularSource[]> => {
+      setTitularesLoading(true);
+      try {
+        const localRows = await db.servicos_selos.toArray().catch(() => []);
+        const deduped = new Map<string, ServicoTitularSource>();
+
+        const addEntry = (entry: ServicoTitularSource) => {
+          const owner = String(entry.proprietario || "").trim();
+          if (!owner) return;
+          const dedupeKey = [
+            entry.selo_id || "",
+            entry.localizacao_normalizada || entry.localizacaoTratada || "",
+            entry.poligonal_normalizada || entry.poligonalTratada || "",
+            entry.selo_normalizado || entry.seloConcatenado || "",
+            owner.toLowerCase(),
+          ].join("::");
+          if (!deduped.has(dedupeKey)) {
+            deduped.set(dedupeKey, entry);
+          }
+        };
+
+        let fetchedFromSupabase = false;
+        if (preferRemote && isOnline) {
+          try {
+            const supabase = getSupabaseClient();
+            if (supabase) {
+              const PAGE_LIMIT = 1000;
+              for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+                const from = pageIdx * PAGE_LIMIT;
+                const to = from + PAGE_LIMIT - 1;
+                const { data, error } = await supabase
+                  .from("servicos_selos")
+                  .select(
+                    "selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j",
+                  )
+                  .neq("proprietario", "")
+                  .range(from, to);
+
+                if (error) break;
+                const rows = Array.isArray(data) ? data : [];
+                fetchedFromSupabase = true;
+                for (const row of rows) {
+                  addEntry({
+                    selo_id: row.selo_id ?? null,
+                    localizacaoTratada: String(row.localizacao_tratada || ""),
+                    localizacao_normalizada: String(row.localizacao_normalizada || ""),
+                    poligonalTratada: String(row.poligonal_tratada || ""),
+                    poligonal_normalizada: String(row.poligonal_normalizada || ""),
+                    colunaG: String(row.coluna_g || ""),
+                    seloConcatenado: String(row.selo_concatenado || ""),
+                    selo_normalizado: String(row.selo_normalizado || ""),
+                    chaveConcatenada: String(row.chave_concatenada || ""),
+                    proprietario: String(row.proprietario || ""),
+                    colunaI: String(row.coluna_i || ""),
+                    colunaJ: String(row.coluna_j || ""),
+                  });
+                }
+                if (rows.length < PAGE_LIMIT) break;
+              }
+            }
+          } catch {
+            // Mantém fallback local Dexie
+          }
+        }
+
+        for (const r of localRows) {
+          addEntry(r);
+        }
+
+        const merged = Array.from(deduped.values());
+        setServicosSnapshot(merged);
+        setTitularOrigin(fetchedFromSupabase ? "supabase" : "local");
+        return merged;
+      } finally {
+        setTitularesLoading(false);
+      }
+    },
+    [isOnline],
+  );
+
   useEffect(() => {
-    let active = true;
-    void db.servicos_selos
-      .toArray()
-      .then((rows) => {
-        if (active) setServicosSnapshot(rows);
-      })
-      .catch(() => {
-        if (active) setServicosSnapshot([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [selosReferencia.length]);
+    void loadTitularIndexRows(isOnline);
+  }, [isOnline, loadTitularIndexRows, selosReferencia.length]);
 
   const activeSelos = useMemo(
     () => selosReferencia.filter((s) => !s.deleted_at),
@@ -242,12 +321,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       setMatchingBusy(true);
       try {
         const currentServicos =
-          servicosSnapshot.length > 0
+          servicosSnapshot.length > 0 && (!isOnline || titularOrigin === "supabase")
             ? servicosSnapshot
-            : await db.servicos_selos.toArray().catch(() => []);
-        if (servicosSnapshot.length === 0 && currentServicos.length > 0) {
-          setServicosSnapshot(currentServicos);
-        }
+            : await loadTitularIndexRows(isOnline);
 
         const results = matchPdfBatchToSelos({
           files: pdfInputs,
@@ -265,7 +341,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         setMatchingBusy(false);
       }
     },
-    [activeSelos, areas, servicosSnapshot],
+    [activeSelos, areas, isOnline, loadTitularIndexRows, servicosSnapshot, titularOrigin],
   );
 
   const handleFileListSelected = async (fileList: FileList) => {
@@ -368,6 +444,21 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       uploadedCount,
     };
   }, [resolvedRows, skipExisting]);
+
+  const divergenceReport = useMemo(
+    () => summarizePdfBatchDivergences(matches),
+    [matches],
+  );
+
+  const handleExportDivergenceExcel = async () => {
+    if (matches.length === 0 || exportingDivergences) return;
+    setExportingDivergences(true);
+    try {
+      await exportPdfBatchDivergencesExcel(matches);
+    } finally {
+      setExportingDivergences(false);
+    }
+  };
 
   const filteredRows = useMemo(() => {
     const q = searchFilter.trim().toLowerCase();
@@ -542,16 +633,34 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <span>Upload em Lote de Laudos PDF (PC · Administrador)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Selecione uma pasta inteira ou dezenas de PDFs de uma vez. O sistema cruza cada
-              arquivo pelo <strong>código do selo</strong> (ex.:{" "}
-              <code className="bg-slate-100 px-1 rounded">QC_U26_LE_...pdf</code>),{" "}
-              <strong>nome da pasta / localização</strong>, <strong>poligonal</strong> e{" "}
-              <strong>titular/proprietário</strong>, envia 1 arquivo por vez para o Google Drive (
-              <code className="bg-slate-100 px-1 rounded">
-                Checklist de Obras - Laudos PDF/&lt;Localização&gt;
-              </code>
-              ) e salva apenas o link leve no Supabase para abertura instantânea no PC e no celular.
+              Selecione uma pasta inteira ou dezenas de PDFs de uma vez. O sistema prioriza o{" "}
+              <strong>nome do titular/proprietário</strong> no banco de serviços junto com{" "}
+              <strong>código do selo / unidade</strong> (inclusive quando o arquivo usa{" "}
+              <code className="bg-slate-100 px-1 rounded">U26</code> no lugar de{" "}
+              <code className="bg-slate-100 px-1 rounded">C26</code>),{" "}
+              <strong>área</strong> e <strong>poligonal</strong>, envia 1 arquivo por vez para o
+              Google Drive e salva apenas o link leve no Supabase.
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+              <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
+                {titularesLoading
+                  ? "Carregando titulares do Supabase..."
+                  : `${titularBySeloId.size} selo(s) com titular indexado (${
+                      titularOrigin === "supabase" ? "Supabase + local" : "cache local"
+                    })`}
+              </span>
+              {isOnline && (
+                <button
+                  type="button"
+                  disabled={titularesLoading || uploading}
+                  onClick={() => void loadTitularIndexRows(true)}
+                  className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 font-semibold text-slate-700 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${titularesLoading ? "animate-spin" : ""}`} />
+                  <span>Atualizar titulares</span>
+                </button>
+              )}
+            </div>
           </div>
           {matches.length > 0 && (
             <button
@@ -689,6 +798,110 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               </p>
             </div>
           </div>
+
+          {/* Relatório de Códigos Divergentes por Área */}
+          {divergenceReport.totalDivergent > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      Relatório de Códigos Divergentes e Áreas ({divergenceReport.totalDivergent} arquivo(s) em{" "}
+                      {divergenceReport.byArea.filter((a) => a.totalDivergentCount > 0).length} área(s))
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900">
+                    {divergenceReport.totalPadraoQu} padrão Q_U convertido(s) (ex.: QC_U26 → C26) ·{" "}
+                    {divergenceReport.totalCodigoDiferente} código diferente (cruzado p/ titular) ·{" "}
+                    {divergenceReport.totalSomenteTitular} sem código no nome ·{" "}
+                    {divergenceReport.totalAmbiguo + divergenceReport.totalSemVinculo} pendente(s).
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowDivergencePanel((prev) => !prev)}
+                    className="min-h-[34px] px-3 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/60 text-amber-950 text-xs font-bold"
+                  >
+                    {showDivergencePanel ? "Ocultar resumo por área" : "Ver resumo por área"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportingDivergences}
+                    onClick={() => void handleExportDivergenceExcel()}
+                    className="min-h-[34px] px-3 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>
+                      {exportingDivergences
+                        ? "Gerando Excel..."
+                        : "Exportar Divergências (.xlsx)"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {showDivergencePanel && (
+                <div className="space-y-2.5 pt-1 border-t border-amber-200/80">
+                  <div className="rounded-lg bg-white/90 border border-amber-200 p-2.5 text-[11px] text-slate-700 space-y-1">
+                    <p className="font-bold text-slate-900">Por que os códigos divergem?</p>
+                    <p>
+                      • <strong>Padrão Q_U (ex.: QC_U26, QB_U06):</strong> o sistema gerador do PDF grava{" "}
+                      <code>Q[Quadra]_U[Unidade]</code> separado, enquanto no app/planilha o selo fica junto (<code>C26</code>, <code>B6</code>). O app já converte automaticamente e confirma pelo titular.
+                    </p>
+                    <p>
+                      • <strong>Código diferente / Somente titular:</strong> quando a quadra ou zero à esquerda divergem do cadastro no app, ou o arquivo só traz o nome do morador; o cruzamento pelo titular garante o vínculo correto.
+                    </p>
+                  </div>
+                  <div className="overflow-x-auto rounded-lg border border-amber-200 bg-white">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="bg-amber-100/60 text-amber-950 font-bold">
+                        <tr>
+                          <th className="px-2.5 py-2">Área / Localização</th>
+                          <th className="px-2 py-2 text-right">PDFs</th>
+                          <th className="px-2 py-2 text-right">Q_U → Selo</th>
+                          <th className="px-2 py-2 text-right">Cód. Diverg.</th>
+                          <th className="px-2 py-2 text-right">Só Titular</th>
+                          <th className="px-2 py-2 text-right">Pend.</th>
+                          <th className="px-2.5 py-2">Exemplos (PDF → App)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {divergenceReport.byArea
+                          .filter((a) => a.totalDivergentCount > 0)
+                          .map((areaRow) => (
+                            <tr key={areaRow.area} className="hover:bg-slate-50">
+                              <td className="px-2.5 py-1.5 font-semibold text-slate-900">
+                                {areaRow.area}
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-mono-tabular">
+                                {areaRow.totalFiles}
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-mono-tabular text-sky-800">
+                                {areaRow.padraoQuCount}
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-mono-tabular text-amber-800">
+                                {areaRow.codigoDiferenteCount}
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-mono-tabular text-indigo-800">
+                                {areaRow.somenteTitularCount}
+                              </td>
+                              <td className="px-2 py-1.5 text-right font-mono-tabular text-rose-800">
+                                {areaRow.ambiguoCount + areaRow.semVinculoCount}
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono-tabular text-slate-600">
+                                {areaRow.exemplosCodigos.join(" · ") || "—"}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Opções e ações principais */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5 space-y-3">
@@ -913,6 +1126,20 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                               2+ PDFs no mesmo selo
                             </span>
                           )}
+                          {!item.hasOverride && row.divergence.category === "padrao_qu" && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-bold font-mono-tabular">
+                              {row.divergence.pdfCode} → {row.divergence.appCode}
+                            </span>
+                          )}
+                          {!item.hasOverride &&
+                            (row.divergence.category === "codigo_diferente" ||
+                              row.divergence.category === "somente_titular") && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                                {row.divergence.category === "somente_titular"
+                                  ? "Cruzado p/ titular"
+                                  : `Cód. PDF: ${row.divergence.pdfCode}`}
+                              </span>
+                            )}
                         </div>
                         {row.relativePath !== row.fileName && (
                           <p className="text-[11px] text-slate-500 truncate pl-6">
@@ -985,7 +1212,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                           onClick={() => {
                             setAssigningRowId(isAssigning ? null : row.id);
                             setAssignSearch(
-                              row.clues.primarySealCodesNorm[0]?.toUpperCase() || "",
+                              row.clues.textTokens[0] ||
+                                row.clues.primarySealCodesNorm[0]?.toUpperCase() ||
+                                "",
                             );
                           }}
                           className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1"

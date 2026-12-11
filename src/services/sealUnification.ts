@@ -320,11 +320,13 @@ export async function unifyAndStandardizeSeals(params: {
 export async function loadAndAuditSeals(params: {
   targetDb?: ChecklistDexieDB;
   selosFallback?: SeloItem[];
+  supabase?: SupabaseClient | null;
   style: SealCanonicalStyle;
 }): Promise<{
   audit: SealAuditSummary;
   selosCount: number;
   servicosCount: number;
+  selosPool: SeloItem[];
   servicosPool: ServicoSeloItem[];
 }> {
   const targetDb = params.targetDb ?? defaultDb;
@@ -333,15 +335,69 @@ export async function loadAndAuditSeals(params: {
     targetDb.servicos_selos.toArray(),
   ]);
   const selos = dbSelos.length > 0 ? dbSelos : params.selosFallback || [];
+
+  let servicosPool: ServicoSeloItem[] = dbServicos;
+  if (params.supabase) {
+    try {
+      const remoteRows: ServicoSeloItem[] = [];
+      const PAGE_LIMIT = 1000;
+      for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+        const from = pageIdx * PAGE_LIMIT;
+        const to = from + PAGE_LIMIT - 1;
+        const { data, error } = await params.supabase
+          .from("servicos_selos")
+          .select(
+            "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, coluna_g, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, chave_concatenada",
+          )
+          .range(from, to);
+        if (error) break;
+        const rows = Array.isArray(data) ? data : [];
+        for (const r of rows) {
+          remoteRows.push({
+            id: String(r.id || ""),
+            selo_id: r.selo_id ?? null,
+            rowNumber: Number(r.legacy_row_number || 0),
+            colunaG: String(r.coluna_g || ""),
+            poligonalTratada: String(r.poligonal_tratada || ""),
+            localizacaoTratada: String(r.localizacao_tratada || ""),
+            proprietario: String(r.proprietario || ""),
+            proprietarioColuna: String(r.proprietario_coluna || ""),
+            colunaI: String(r.coluna_i || ""),
+            colunaJ: String(r.coluna_j || ""),
+            seloConcatenado: String(r.selo_concatenado || ""),
+            chaveConcatenada: String(r.chave_concatenada || ""),
+            colM: { coluna: "M", titulo: "Tipo", valor: "", valorFormatado: "" },
+            colO: { coluna: "O", titulo: "Serviço", valor: "", valorFormatado: "" },
+            colP: { coluna: "P", titulo: "Qtd", valor: "", valorFormatado: "" },
+            colQ: { coluna: "Q", titulo: "Total", valor: "", valorFormatado: "" },
+            adicao: 0,
+            adicaoTitulo: "Adição",
+            supressao: 0,
+            supressaoTitulo: "Supressão",
+            dataRegistro: "",
+            logRegistro: "",
+          });
+        }
+        if (rows.length < PAGE_LIMIT) break;
+      }
+      if (remoteRows.length > 0) {
+        servicosPool = remoteRows;
+      }
+    } catch {
+      // fallback para cache local dbServicos
+    }
+  }
+
   const audit = auditSealDuplicatesAndFormatting({
     selos,
-    servicos: dbServicos,
+    servicos: servicosPool,
     style: params.style,
   });
   return {
     audit,
     selosCount: selos.filter((s) => !s.deleted_at).length,
-    servicosCount: dbServicos.length,
-    servicosPool: dbServicos,
+    servicosCount: servicosPool.length,
+    selosPool: selos,
+    servicosPool,
   };
 }

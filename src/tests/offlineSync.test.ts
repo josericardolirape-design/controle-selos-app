@@ -94,6 +94,10 @@ import {
 } from "../utils/sealListFilter";
 import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../utils/pdfLinks";
 import { matchPdfBatchToSelos, parsePdfFilenameClues } from "../utils/pdfBatchMatcher";
+import {
+  auditDatabaseCodeDivergences,
+  summarizePdfBatchDivergences,
+} from "../utils/pdfDivergenceReport";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -3532,15 +3536,23 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(buildOptimizedPdfOpenUrl("javascript:alert(1)")).toBeNull();
   });
 
-  it("cruza PDFs em lote pelo código QC/selo, subpasta, poligonal e titular ignorando CPF", () => {
+  it("cruza PDFs em lote pelo código Q_U/selo, subpasta, poligonal e titular ignorando CPF", () => {
     const clues = parsePdfFilenameClues(
       "QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
       "Passarinho/QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
     );
-    expect(clues.primarySealCodesNorm).toContain("u26");
+    expect(clues.primarySealCodesNorm).toContain("c26");
+    expect(clues.secondarySealCodesNorm).toContain("u26");
+    expect(clues.quadraUnidadeTag?.combinedNorm).toBe("c26");
     expect(clues.secondarySealCodesNorm).not.toContain("08957836497");
     expect(clues.textTokens).toContain("maria");
     expect(clues.textTokens).toContain("silva");
+
+    const cluesB06 = parsePdfFilenameClues(
+      "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf",
+    );
+    expect(cluesB06.primarySealCodesNorm).toContain("b6");
+    expect(cluesB06.quadraUnidadeTag?.rawPair).toBe("QB_U06");
 
     const selos: SeloItem[] = [
       {
@@ -3559,6 +3571,16 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
         localizacao: "Brejo da Guabiraba",
         poligonal: "1",
         data_inicio: "2026-09-05",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-b06-vasco",
+        numero_selo: "B06",
+        localizacao: "Rua alto do eucalipto - Vasco da Gama",
+        poligonal: "3",
+        data_inicio: "2026-09-06",
         data_fim: null,
         status: "em_andamento",
         pendencia: "",
@@ -3605,6 +3627,15 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
         colunaI: "U",
         colunaJ: "26",
       },
+      {
+        selo_id: "selo-b06-vasco",
+        localizacaoTratada: "Rua alto do eucalipto - Vasco da Gama",
+        poligonalTratada: "3",
+        chaveConcatenada: "vasco da gama::3::b06",
+        proprietario: "Rita de Cassia Silva de Arruda",
+        colunaI: "B",
+        colunaJ: "06",
+      },
     ];
 
     const matched = matchPdfBatchToSelos({
@@ -3629,6 +3660,10 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
         {
           id: "pdf-5",
           fileName: "documento_aleatorio.pdf",
+        },
+        {
+          id: "pdf-6",
+          fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf",
         },
       ],
       selos,
@@ -3656,6 +3691,170 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
 
     // pdf-5 sem vínculo fica como unmatched
     expect(matched[4].status).toBe("unmatched");
+
+    // pdf-6 (QB_U06) casa diretamente com B06 via Q<Quadra>_U<Unidade> + Titular
+    expect(matched[5].status).toBe("matched");
+    expect(matched[5].matchedSelo?.id).toBe("selo-b06-vasco");
+    expect(matched[5].divergence.category).toBe("padrao_qu");
+    expect(matched[5].divergence.pdfCode).toBe("QB_U06");
+    expect(matched[5].divergence.appCode).toBe("B06");
+  });
+
+  it("prioriza cruzamento pelo nome do titular e gera relatório de divergências por área (PDFs e Banco)", () => {
+    const selos: SeloItem[] = [
+      {
+        id: "selo-c26-varzea",
+        numero_selo: "C26",
+        localizacao: "Várzea - Ninho das Cobras",
+        poligonal: "Poligonal 4",
+        data_inicio: "2026-09-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-u26-outro",
+        numero_selo: "U26",
+        localizacao: "Brejo da Guabiraba",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-09-02",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-h11-passarinho",
+        numero_selo: "H11",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-09-03",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const servicosTitulares = [
+      {
+        selo_id: null,
+        localizacaoTratada: "4 - Várzea - Ninho das Cobras",
+        poligonalTratada: "4",
+        seloConcatenado: "C26",
+        chaveConcatenada: "Várzea - Ninho das Cobras|4|C26",
+        proprietario: "Maria dos Dores da Silva",
+        colunaI: "C",
+        colunaJ: "26",
+      },
+      {
+        selo_id: "selo-u26-outro",
+        localizacaoTratada: "Brejo da Guabiraba",
+        poligonalTratada: "1",
+        seloConcatenado: "U26",
+        chaveConcatenada: "Brejo da Guabiraba|1|U26",
+        proprietario: "Jose Carlos Pereira",
+        colunaI: "U",
+        colunaJ: "26",
+      },
+      {
+        selo_id: null,
+        localizacaoTratada: "Alto da Bica",
+        poligonalTratada: "2",
+        seloConcatenado: "H11",
+        chaveConcatenada: "Alto da Bica|2|H11",
+        proprietario: "Ana Paula Menezes",
+        colunaI: "H",
+        colunaJ: "11",
+      },
+    ];
+
+    const results = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-u26-maria",
+          fileName: "QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
+        },
+        {
+          id: "pdf-somente-nome",
+          fileName: "Ana Menezes.pdf",
+        },
+      ],
+      selos,
+      servicos: servicosTitulares,
+    });
+
+    // Mesmo existindo um selo U26 em outra área (Jose Carlos Pereira), QC_U26 -> C26 + titular casa exatamente com C26!
+    expect(results[0].status).toBe("matched");
+    expect(results[0].matchedSelo?.id).toBe("selo-c26-varzea");
+    expect(results[0].matchedTitular).toBe("Maria dos Dores da Silva");
+    expect(results[0].divergence.category).toBe("padrao_qu");
+
+    // Arquivo contendo apenas primeiro e último nome do titular cruza mesmo com localização resumida ("Alto da Bica" vs "Alto da bica - Passarinho")
+    expect(results[1].status).toBe("matched");
+    expect(results[1].matchedSelo?.id).toBe("selo-h11-passarinho");
+    expect(results[1].matchedTitular).toBe("Ana Paula Menezes");
+    expect(results[1].divergence.category).toBe("somente_titular");
+
+    // Relatório consolidado por área para os PDFs
+    const pdfReport = summarizePdfBatchDivergences(results);
+    expect(pdfReport.totalDivergent).toBe(2);
+    expect(pdfReport.totalPadraoQu).toBe(1);
+    expect(pdfReport.totalSomenteTitular).toBe(1);
+    expect(pdfReport.byArea.map((a) => a.area)).toContain("Várzea - Ninho das Cobras");
+    expect(pdfReport.byArea.map((a) => a.area)).toContain("Alto da bica - Passarinho");
+
+    // Auditoria de divergências no banco (ex.: serviço em "Alto da Bica" sem casa exata com "Alto da bica - Passarinho", e código divergente por selo_id)
+    const servicosDb: ServicoSeloItem[] = [
+      {
+        id: "srv-1",
+        selo_id: "selo-u26-outro",
+        rowNumber: 1,
+        colunaG: "Brejo da Guabiraba",
+        poligonalTratada: "1",
+        localizacaoTratada: "Brejo da Guabiraba",
+        proprietario: "Jose Carlos Pereira",
+        colunaI: "C",
+        colunaJ: "26",
+        seloConcatenado: "C26",
+        chaveConcatenada: "Brejo da Guabiraba|1|C26",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PISO", valorFormatado: "PISO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "100", valorFormatado: "100" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+      {
+        id: "srv-2",
+        selo_id: null,
+        rowNumber: 2,
+        colunaG: "Alto da Bica",
+        poligonalTratada: "2",
+        localizacaoTratada: "Alto da Bica",
+        proprietario: "Ana Paula Menezes",
+        colunaI: "H",
+        colunaJ: "11",
+        seloConcatenado: "H11",
+        chaveConcatenada: "Alto da Bica|2|H11",
+        colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+        colO: { coluna: "O", titulo: "Serviço", valor: "PISO", valorFormatado: "PISO" },
+        colP: { coluna: "P", titulo: "Qtd", valor: "1", valorFormatado: "1" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "100", valorFormatado: "100" },
+        adicao: 0,
+        adicaoTitulo: "Adição",
+        supressao: 0,
+        supressaoTitulo: "Supressão",
+        dataRegistro: "",
+        logRegistro: "",
+      },
+    ];
+    const dbReport = auditDatabaseCodeDivergences({ selos, servicos: servicosDb });
+    expect(dbReport.totalOcorrencias).toBe(2);
+    expect(dbReport.byArea.find((a) => a.area === "Brejo da Guabiraba")?.codigoDivergente).toBe(1);
+    expect(dbReport.byArea.find((a) => a.area === "Alto da Bica")?.servicosSemSeloApp).toBe(1);
   });
 });
 
