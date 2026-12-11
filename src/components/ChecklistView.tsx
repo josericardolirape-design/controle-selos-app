@@ -51,6 +51,7 @@ import {
   type FinalizedPeriodFilter,
   type FinalizedSortOrder,
 } from "../utils/sealListFilter";
+import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 
 interface ChecklistViewProps {
   areas: AreaItem[];
@@ -864,7 +865,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         },
         gasUrl,
       );
-      setSealPdfUrl(uploaded.fileUrl);
+      const optimizedUrl =
+        buildOptimizedPdfOpenUrl(uploaded.fileUrl) || uploaded.fileUrl;
+      setSealPdfUrl(optimizedUrl);
       setSealPdfStatus({
         type: "ok",
         text: `PDF "${uploaded.fileName}" salvo no Google Drive. Clique em Salvar para vincular ao selo.`,
@@ -875,9 +878,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setSealPdfStatus({
         type: "err",
         text: isDrivePermissionError
-          ? 'O Apps Script na planilha ainda não recebeu permissão para salvar no Google Drive. Abra a planilha > Extensões > Apps Script, clique em "Executar" (função setupChecklist) para aceitar a permissão do Drive e depois faça Implantar > Gerenciar implantações > Editar > Nova versão.'
+          ? 'O Apps Script na planilha ainda não recebeu permissão para salvar no Google Drive. Abra a planilha > Extensões > Apps Script, execute a função "autorizarDrive" para aceitar a permissão do Drive e depois faça Implantar > Gerenciar implantações > Editar > Nova versão.'
           : rawMessage ||
-            "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.10 está implantado.",
+            "Não foi possível enviar o PDF ao Drive. Verifique se o Apps Script v2.11 está implantado.",
       });
     } finally {
       setUploadingSealPdf(false);
@@ -896,11 +899,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       setSealModalError("Informe um link http:// ou https:// válido para o PDF do laudo.");
       return;
     }
+    const normalizedPdfUrl = cleanPdfUrl
+      ? buildOptimizedPdfOpenUrl(cleanPdfUrl) || cleanPdfUrl
+      : null;
     await onAtualizarSelo(activeSeal, {
       data_inicio: sealInicio,
       data_fim: sealFim.trim() ? sealFim.trim() : null,
       pendencia: sealPendencia.trim(),
-      laudo_pdf_url: cleanPdfUrl || null,
+      laudo_pdf_url: normalizedPdfUrl,
     });
     setActiveSeal(null);
   };
@@ -1857,6 +1863,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         {filteredSelos.slice(0, visibleSealCount).map((selo) => {
                           const elapsed = daysElapsedLabel(selo.data_inicio);
                           const orcAudit = getSeloOrcamentoAudit(selo);
+                          const pdfHref = buildOptimizedPdfOpenUrl(selo.laudo_pdf_url);
                           return (
                             <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
                               <div className="flex items-start justify-between gap-3">
@@ -1881,6 +1888,20 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                           · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
                                         </span>
                                       </span>
+                                    )}
+                                    {pdfHref && (
+                                      <a
+                                        href={pdfHref}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        referrerPolicy="no-referrer"
+                                        title="Abrir laudo PDF do selo"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 sm:py-0.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 active:bg-red-100 text-red-700 text-[11px] font-bold whitespace-nowrap shadow-2xs transition-colors"
+                                      >
+                                        <FileText className="w-3 h-3 shrink-0" />
+                                        <span>Laudo PDF</span>
+                                        <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                                      </a>
                                     )}
                                     {selo._conflict && (
                                       <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
@@ -1917,18 +1938,6 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 </div>
 
                                 <div className="flex items-center gap-1.5 shrink-0">
-                                  {sanitizeExternalUrl(selo.laudo_pdf_url) && (
-                                    <a
-                                      href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title="Abrir PDF do selo em 1 clique"
-                                      className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
-                                    >
-                                      <FileText className="w-3.5 h-3.5 shrink-0" />
-                                      <span>PDF</span>
-                                    </a>
-                                  )}
                                   <button
                                     type="button"
                                     onClick={() => openSealModal(selo, true)}
@@ -2110,6 +2119,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         {finalizadosSummary.items.slice(0, visibleFinalizedCount).map((selo) => {
                           const duration = computeDurationDays(selo.data_inicio, selo.data_fim);
                           const orcAudit = getSeloOrcamentoAudit(selo);
+                          const pdfHref = buildOptimizedPdfOpenUrl(selo.laudo_pdf_url);
                           return (
                             <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
                               <div className="flex items-start justify-between gap-3">
@@ -2138,6 +2148,20 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                           · {formatCurrencyBRL(orcAudit.valorFinalTotal)}
                                         </span>
                                       </span>
+                                    )}
+                                    {pdfHref && (
+                                      <a
+                                        href={pdfHref}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        referrerPolicy="no-referrer"
+                                        title="Abrir laudo PDF do selo"
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 sm:py-0.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 active:bg-red-100 text-red-700 text-[11px] font-bold whitespace-nowrap shadow-2xs transition-colors"
+                                      >
+                                        <FileText className="w-3 h-3 shrink-0" />
+                                        <span>Laudo PDF</span>
+                                        <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
+                                      </a>
                                     )}
                                     {selo._conflict && (
                                       <span className="text-xs font-semibold text-red-700 flex items-center gap-1">
@@ -2183,18 +2207,6 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 </div>
 
                                 <div className="flex items-center gap-1.5 shrink-0">
-                                  {sanitizeExternalUrl(selo.laudo_pdf_url) && (
-                                    <a
-                                      href={sanitizeExternalUrl(selo.laudo_pdf_url) || "#"}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      title="Abrir PDF do selo em 1 clique"
-                                      className="min-h-[44px] px-3 rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
-                                    >
-                                      <FileText className="w-3.5 h-3.5 shrink-0" />
-                                      <span>PDF</span>
-                                    </a>
-                                  )}
                                   <button
                                     type="button"
                                     aria-label={`Editar selo ${selo.numero_selo}`}
@@ -2577,11 +2589,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     <FileText className="w-3.5 h-3.5 text-red-600" />
                     <span>PDF do Laudo / Autorização</span>
                   </span>
-                  {sanitizeExternalUrl(sealPdfUrl) && (
+                  {buildOptimizedPdfOpenUrl(sealPdfUrl) && (
                     <a
-                      href={sanitizeExternalUrl(sealPdfUrl) || "#"}
+                      href={buildOptimizedPdfOpenUrl(sealPdfUrl) || "#"}
                       target="_blank"
                       rel="noopener noreferrer"
+                      referrerPolicy="no-referrer"
                       className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold inline-flex items-center gap-1"
                     >
                       <ExternalLink className="w-3 h-3" />

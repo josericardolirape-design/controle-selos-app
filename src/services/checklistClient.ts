@@ -417,6 +417,7 @@ export async function testGasConnection(
   version: string;
   supportsCreateServicoSelo?: boolean;
   supportsDrivePdfUpload?: boolean;
+  supportsReconcileSupabase?: boolean;
 }> {
   const res = await gasGet<{
     ok: true;
@@ -424,11 +425,13 @@ export async function testGasConnection(
     version?: string;
     supportsCreateServicoSelo?: boolean;
     supportsDrivePdfUpload?: boolean;
+    supportsReconcileSupabase?: boolean;
   }>("/api/health", {}, gasUrl);
   return {
     version: res.version || "1.0",
     supportsCreateServicoSelo: Boolean(res.supportsCreateServicoSelo),
     supportsDrivePdfUpload: Boolean(res.supportsDrivePdfUpload),
+    supportsReconcileSupabase: Boolean(res.supportsReconcileSupabase),
   };
 }
 
@@ -694,6 +697,10 @@ export async function updateSeloSheetRow(
     data_inicio: string;
     data_fim: string | null;
     pendencia: string;
+    numero_selo?: string;
+    localizacao?: string;
+    poligonal?: string;
+    construtora?: string;
   },
   gasUrl?: string,
 ): Promise<SeloItem> {
@@ -708,6 +715,87 @@ export async function updateSeloSheetRow(
 
 export async function deleteSeloSheetRow(sheetSeloId: string, gasUrl?: string): Promise<void> {
   await gasPost<{ ok: true }>(`/api/selos/${encodeURIComponent(sheetSeloId)}`, "DELETE", {}, gasUrl);
+}
+
+export interface ReconcileSupabasePayload {
+  areas: Array<{
+    id: string;
+    legacy_id?: string | null;
+    nome: string;
+    construtora: string;
+  }>;
+  poligonais: Array<{
+    id: string;
+    legacy_id?: string | null;
+    localizacao: string;
+    poligonal: string;
+    qtd_selos_previstos?: number | null;
+  }>;
+  selos: Array<{
+    id: string;
+    legacy_id?: string | null;
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+    data_fim: string | null;
+    status: "em_andamento" | "finalizado";
+    pendencia: string;
+  }>;
+  visitorias: Array<{
+    id: string;
+    legacy_id?: string | null;
+    localizacao: string;
+    poligonal: string;
+    efetivo: number;
+    data_visitoria: string;
+  }>;
+  deletedSeloIds: string[];
+  deletedSeloLegacyIds: string[];
+  deletedVistoriaIds: string[];
+  deletedVistoriaLegacyIds: string[];
+}
+
+export interface ReconcileLegacyMapping {
+  supabaseId: string;
+  legacyId: string;
+}
+
+export interface ReconcileSupabaseResponse {
+  ok: true;
+  versaoScript?: string;
+  stats: {
+    areasCreated: number;
+    areasUpdated: number;
+    poligonaisCreated: number;
+    poligonaisUpdated: number;
+    selosCreated: number;
+    selosUpdated: number;
+    selosDeleted: number;
+    visitoriasCreated: number;
+    visitoriasUpdated: number;
+    locationTabsSynced: number;
+    locationTabsCreated: number;
+    companyTabsSynced: number;
+  };
+  legacyMappings?: {
+    areas?: ReconcileLegacyMapping[];
+    poligonais?: ReconcileLegacyMapping[];
+    selos?: ReconcileLegacyMapping[];
+    visitorias?: ReconcileLegacyMapping[];
+  };
+}
+
+export async function reconcileSupabaseToGoogleSheets(
+  payload: ReconcileSupabasePayload,
+  gasUrl?: string,
+): Promise<ReconcileSupabaseResponse> {
+  return gasPost<ReconcileSupabaseResponse>(
+    "/api/reconcile-supabase",
+    "POST",
+    { ...payload },
+    gasUrl,
+  );
 }
 
 export async function createVistoriaSheetRow(
@@ -763,6 +851,7 @@ export async function uploadSeloPdfToDrive(
     localizacao: string;
     poligonal: string;
     numeroSelo: string;
+    replaceExisting?: boolean;
   },
   gasUrl?: string,
 ): Promise<{ fileId: string; fileUrl: string; fileName: string }> {
@@ -787,6 +876,7 @@ export async function uploadSeloPdfToDrive(
       localizacao: params.localizacao,
       poligonal: params.poligonal,
       numeroSelo: params.numeroSelo,
+      replaceExisting: params.replaceExisting !== false,
     },
     gasUrl,
   );

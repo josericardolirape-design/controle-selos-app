@@ -1,5 +1,6 @@
 import { normalizeArea, normalizeSeal, normalizeText, parseMoneyValue } from "../services/checklistClient";
 import type { ServicoSeloItem } from "../types/checklist";
+import { parseFlexibleExcelNumber } from "./excelServicosBatch";
 
 export function getItemValorFinal(item: ServicoSeloItem): number | null {
   if (typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)) {
@@ -21,16 +22,21 @@ function isColQQuantityLayout(item: ServicoSeloItem): {
 } {
   const pTitle = String(item.colP?.titulo || "").toLowerCase();
   const qTitle = String(item.colQ?.titulo || "").toLowerCase();
-  const pVal = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado);
-  const qVal = parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
+  const qLooksLikeQty = qTitle.includes("quant") || qTitle.includes("qtd");
+  const pLooksLikeUnit = pTitle.includes("unid");
+  const pVal = pLooksLikeUnit
+    ? null
+    : (parseFlexibleExcelNumber(item.colP?.valor ?? item.colP?.valorFormatado) ??
+      parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado));
+  const qVal = qLooksLikeQty
+    ? (parseFlexibleExcelNumber(item.colQ?.valor ?? item.colQ?.valorFormatado) ??
+      parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado))
+    : parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
   const qIsQuantity =
-    (pTitle.includes("unid") &&
-      (qTitle.includes("quant") || qTitle.includes("qtd"))) ||
+    (pLooksLikeUnit && qLooksLikeQty) ||
     (pVal === null &&
       qVal !== null &&
-      (qTitle.includes("quant") ||
-        qTitle.includes("qtd") ||
-        (!qTitle.includes("total") && !qTitle.includes("valor"))));
+      (qLooksLikeQty || (!qTitle.includes("total") && !qTitle.includes("valor"))));
   return { qIsQuantity, pVal, qVal };
 }
 

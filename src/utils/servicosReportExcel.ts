@@ -1,8 +1,13 @@
 import * as XLSX from "xlsx";
-import type { SeloOrcamentoDetalhado } from "./servicosFinancials";
+import { normalizeArea } from "../services/checklistClient";
+import {
+  auditSeloOrigemAndDuplicates,
+  getServicoOrigemInfo,
+  type SeloOrcamentoDetalhado,
+} from "./servicosFinancials";
 
 const BRL_NUM_FMT = '"R$" #,##0.00';
-const QTY_NUM_FMT = "#,##0.00";
+const QTY_NUM_FMT = "#,##0.00#";
 
 function setFormulaCell(
   ws: XLSX.WorkSheet,
@@ -237,10 +242,14 @@ export function buildServicosReportWorkbook({
 
       const firstItemRow = cursor;
       const itemsMeta: CompItemMeta[] = [];
+      const origemAudit = auditSeloOrigemAndDuplicates(selo);
 
       for (const { item, fin } of selo.itens) {
         const unitForSheet = fin.unitPrice ?? 0;
-        const statusTag =
+        const origem = getServicoOrigemInfo(item);
+        const descNorm = normalizeArea(item.colO?.valorFormatado || "");
+        const isDupDesc = Boolean(descNorm && origemAudit.duplicateDescKeys.has(descNorm));
+        const baseStatus =
           fin.adicao > 0 && fin.supressao > 0
             ? "Adição + Supressão"
             : fin.adicao > 0
@@ -250,6 +259,7 @@ export function buildServicosReportWorkbook({
               : fin.supressao > 0
                 ? "Supressão"
                 : "Original";
+        const statusTag = `${baseStatus} · ${origem.detail}${isDupDesc ? " · Possível duplicado" : ""}`;
 
         compAoa.push([
           item.colM?.valorFormatado || "Serviço",
@@ -349,14 +359,10 @@ export function buildServicosReportWorkbook({
 
   for (const block of seloBlocks) {
     for (const { row: r, fin } of block.itemsMeta) {
-      const hasUnit = (fin.unitPrice ?? 0) > 0;
       formatNumberCell(wsComp, `D${r}`, fin.qtdOriginal, QTY_NUM_FMT);
       formatNumberCell(wsComp, `E${r}`, fin.unitPrice ?? 0, BRL_NUM_FMT);
-      if (!fin.isAppAdded && hasUnit) {
-        setFormulaCell(wsComp, `F${r}`, `ROUND(D${r}*E${r},2)`, fin.valorOriginal, BRL_NUM_FMT);
-      } else {
-        formatNumberCell(wsComp, `F${r}`, fin.valorOriginal, BRL_NUM_FMT);
-      }
+      formatNumberCell(wsComp, `F${r}`, fin.valorOriginal, BRL_NUM_FMT);
+      const hasUnit = (fin.unitPrice ?? 0) > 0;
       formatNumberCell(wsComp, `G${r}`, fin.adicao, QTY_NUM_FMT);
       if (hasUnit) {
         setFormulaCell(wsComp, `H${r}`, `ROUND(G${r}*E${r},2)`, fin.valorAdicao, BRL_NUM_FMT);
@@ -499,8 +505,11 @@ export function buildServicosReportWorkbook({
 
   const resumoLastRow = 5 + seloBlocks.length;
   const resumoTotalRow = resumoLastRow + 1;
+  const alteredBlocksCount = seloBlocks.filter((b) => b.selo.qtdItensAlterados > 0).length;
   resumoAoa.push([
-    `VALOR FINAL DA OBRA (${seloBlocks.length} selo(s) alterado(s))`,
+    includeUnaltered
+      ? `VALOR FINAL DA OBRA (${seloBlocks.length} selo(s) · ${alteredBlocksCount} com aditivo)`
+      : `VALOR FINAL DA OBRA (${seloBlocks.length} selo(s) alterado(s))`,
     "",
     "",
     "",

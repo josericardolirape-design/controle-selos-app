@@ -1,5 +1,6 @@
-// Código otimizado do Google Apps Script (v2.10) — compatível 100% com a planilha atual
-// com laudos PDF no Drive, Coluna W, catálogo e quantidades previstas na aba Poligonais.
+// Código otimizado do Google Apps Script (v2.11) — compatível 100% com a planilha atual
+// com reconciliação Supabase -> Planilha Google, atualização/criação automática das abas "Local - ...",
+// laudos PDF no Drive, Coluna W, catálogo e quantidades previstas na aba Poligonais.
 
 export const OPTIMIZED_APPS_SCRIPT_CODE = `const SELOS_HEADERS = [
   "id",
@@ -171,6 +172,54 @@ function onOpen() {
     .addToUi();
 }
 
+function onEdit(e) {
+  try {
+    if (!e || !e.range) return;
+    const sheet = e.range.getSheet();
+    if (!sheet) return;
+    const name = sheet.getName();
+    if (name !== "Selos" && name !== "Áreas" && name !== "Poligonais") return;
+    if (e.range.getRow() < 2) return;
+
+    const spreadsheet = e.source || SpreadsheetApp.getActiveSpreadsheet();
+    if (!spreadsheet) return;
+    const tz = spreadsheet.getSpreadsheetTimeZone();
+    const data = loadAllData_(spreadsheet, tz);
+    ensureAreasFromRecords_(spreadsheet, data);
+
+    const existing = buildSheetMap_(spreadsheet);
+    const assigned = new Set();
+    const row = e.range.getRow();
+
+    if (name === "Selos") {
+      const locVal = String(sheet.getRange(row, 3).getValue() || "").replace(/\\s+/g, " ").trim();
+      const areaKey = normalizeArea_(locVal);
+      const dataFim = isoDate_(sheet.getRange(row, 6).getValue(), tz);
+      const statusCell = sheet.getRange(row, 7);
+      const expectedStatus = dataFim ? "finalizado" : "em_andamento";
+      if (String(statusCell.getValue() || "").trim() !== expectedStatus) {
+        statusCell.setValue(expectedStatus);
+      }
+      const targetKey = areaKey || normalizeArea_(locVal);
+      if (targetKey) {
+        const area = data.areas.find((a) => normalizeArea_(a.nome) === targetKey);
+        const areaName = (area && area.nome) || locVal;
+        const locSheet = locationViewSheet_(spreadsheet, areaName, existing, assigned);
+        writeLocationView_(locSheet, locationViewRows_(targetKey, data), true);
+      }
+    } else if (name === "Áreas") {
+      const nomeVal = String(sheet.getRange(row, 2).getValue() || "").replace(/\\s+/g, " ").trim();
+      const areaKey = normalizeArea_(nomeVal);
+      if (areaKey) {
+        const locSheet = locationViewSheet_(spreadsheet, nomeVal, existing, assigned);
+        writeLocationView_(locSheet, locationViewRows_(areaKey, data), true);
+      }
+    }
+  } catch (_err) {
+    // Trigger simples onEdit não pode bloquear edição manual caso falte permissão de proteção
+  }
+}
+
 function atualizarAbasLocalizacoes() {
   const result = setupChecklist();
   SpreadsheetApp.getUi().alert(result.message);
@@ -237,9 +286,19 @@ function handleRequest_(route, method, params, payload) {
     if (route === "/api/sync" && method === "POST") {
       sortVisitorias_(data.visitorias);
       configureSheetProtections_(spreadsheet, data);
-      syncLocationSheets_(spreadsheet, data);
-      syncCompanySheets_(spreadsheet, data);
-      return jsonResponse_({ ok: true, message: "Abas espelho sincronizadas." });
+      const locStats = syncLocationSheets_(spreadsheet, data);
+      const compStats = syncCompanySheets_(spreadsheet, data);
+      return jsonResponse_({
+        ok: true,
+        message: "Abas espelho sincronizadas.",
+        locationTabsSynced: locStats.syncedTabs,
+        locationTabsCreated: locStats.createdTabs,
+        companyTabsSynced: compStats.syncedTabs,
+      });
+    }
+
+    if (route === "/api/reconcile-supabase" && method === "POST") {
+      return jsonResponse_(reconcileSupabaseAuthority_(spreadsheet, data, payload, tz));
     }
 
     const result = executeRoute_(route, method, params, payload, spreadsheet, data, { deferMirrorSync: false });
@@ -327,10 +386,11 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.10-drive-pdf",
+      version: "2.11-supabase-local-sync",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
       supportsDrivePdfUpload: true,
+      supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
     };
   }
@@ -388,8 +448,9 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosEmAndamento: openSelos,
       selosTodos: allSelos,
       supportsServicosSelos: true,
+      supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.10-drive-pdf",
+      versaoScript: "2.11-supabase-local-sync",
     };
   }
 
@@ -721,20 +782,65 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
   const sealMatch = String(route || "").match(/^\\/api\\/selos\\/(.+)$/);
   if (sealMatch && method === "PATCH") {
     const id = decodeURIComponent(sealMatch[1]);
-    const selo = data.selos.find((row) => row.id === id);
-    if (!selo) throw apiError_("Selo não encontrado.", "not_found");
+    let selo = data.selos.find((row) => row.id === id);
+    if (!selo && payload.localizacao && payload.numero_selo) {
+      const fallbackAreaKey = normalizeArea_(payload.localizacao);
+      const fallbackSealKey = normalizeSeal_(payload.numero_selo);
+      const fallbackPoly = String(payload.poligonal || "");
+      selo = data.selos.find((row) =>
+        normalizeArea_(row.localizacao) === fallbackAreaKey
+        && normalizeSeal_(row.numero_selo) === fallbackSealKey
+        && (!fallbackPoly || matchPoligonal_(row.poligonal, fallbackPoly)));
+    }
     const inicio = cleanDate_(payload.data_inicio, "a data de início");
     const fim = payload.data_fim === null || payload.data_fim === ""
       ? null : cleanDate_(payload.data_fim, "a data de fim");
-    const pendencia = payload.pendencia === undefined
-      ? String(selo.pendencia || "").replace(/\\s+/g, " ").trim()
-      : cleanPendencia_(payload.pendencia);
     if (fim && fim < inicio) throw apiError_("A data de fim não pode ser anterior à data de início.", "invalid_date_range");
-    selo.data_inicio = inicio;
-    selo.data_fim = fim;
-    selo.status = fim ? "finalizado" : "em_andamento";
-    selo.pendencia = pendencia;
-    selo.atualizado_em = new Date().toISOString();
+    const now = new Date().toISOString();
+
+    if (!selo) {
+      if (payload.localizacao && payload.poligonal && payload.numero_selo) {
+        const localizacaoInf = cleanText_(payload.localizacao, "a localização", 120);
+        const poligonalInf = cleanText_(payload.poligonal, "a poligonal", 60);
+        const numeroInf = cleanText_(payload.numero_selo, "o número do selo", 40);
+        const areaInf = ensureAreaExists_(data, localizacaoInf, payload.construtora, now, dirty);
+        selo = {
+          id: id || Utilities.getUuid(),
+          numero_selo: numeroInf,
+          localizacao: areaInf.nome,
+          poligonal: poligonalInf,
+          data_inicio: inicio,
+          data_fim: fim,
+          status: fim ? "finalizado" : "em_andamento",
+          pendencia: payload.pendencia === undefined ? "" : cleanPendencia_(payload.pendencia),
+          criado_em: now,
+          atualizado_em: now,
+        };
+        data.selos.push(selo);
+        if (ensureSinglePolygon_(data, areaInf.nome, poligonalInf, now)) dirty.poligonais = true;
+      } else {
+        throw apiError_("Selo não encontrado.", "not_found");
+      }
+    } else {
+      if (payload.numero_selo) selo.numero_selo = cleanText_(payload.numero_selo, "o número do selo", 40);
+      if (payload.localizacao) {
+        const areaInf = ensureAreaExists_(data, cleanText_(payload.localizacao, "a localização", 120), payload.construtora, now, dirty);
+        if (normalizeArea_(selo.localizacao) !== normalizeArea_(areaInf.nome)) {
+          dirty.locations.add(normalizeArea_(selo.localizacao));
+        }
+        selo.localizacao = areaInf.nome;
+      }
+      if (payload.poligonal) selo.poligonal = cleanText_(payload.poligonal, "a poligonal", 60);
+      const pendencia = payload.pendencia === undefined
+        ? String(selo.pendencia || "").replace(/\\s+/g, " ").trim()
+        : cleanPendencia_(payload.pendencia);
+      selo.data_inicio = inicio;
+      selo.data_fim = fim;
+      selo.status = fim ? "finalizado" : "em_andamento";
+      selo.pendencia = pendencia;
+      selo.atualizado_em = now;
+    }
+
     dirty.selos = true;
     dirty.locations.add(normalizeArea_(selo.localizacao));
     dirty.companies.add(companyForLocation_(data.areas, selo.localizacao));
@@ -882,18 +988,23 @@ function flushChanges_(spreadsheet, data, dirty) {
   }
 
   if (dirty.locations.size > 0) {
-    const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+    const existing = buildSheetMap_(spreadsheet);
     const assigned = new Set();
     for (const areaKey of dirty.locations) {
+      if (!areaKey) continue;
       const area = data.areas.find((item) => normalizeArea_(item.nome) === areaKey);
-      if (!area) continue;
-      const sheet = locationViewSheet_(spreadsheet, area.nome, existing, assigned);
+      const fallbackSelo = !area
+        ? data.selos.find((s) => normalizeArea_(s.localizacao) === areaKey)
+        : null;
+      const areaName = (area && area.nome) || (fallbackSelo && fallbackSelo.localizacao) || "";
+      if (!areaName) continue;
+      const sheet = locationViewSheet_(spreadsheet, areaName, existing, assigned);
       writeLocationView_(sheet, locationViewRows_(areaKey, data));
     }
   }
 
   if (dirty.companies.size > 0) {
-    const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+    const existing = buildSheetMap_(spreadsheet);
     const assigned = new Set();
     for (const company of dirty.companies) {
       if (!company) continue;
@@ -906,11 +1017,14 @@ function flushChanges_(spreadsheet, data, dirty) {
 function updateControlledProtectionRange_(sheet, rowCount, editableColumns) {
   if (!sheet) return;
   const protection = ensureSheetProtection_(sheet);
-  protection.setWarningOnly(false);
-  const ranges = rowCount > 0
-    ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1))
-    : [];
-  protection.setUnprotectedRanges(ranges);
+  if (!protection) return;
+  try {
+    protection.setWarningOnly(false);
+    const ranges = rowCount > 0
+      ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1))
+      : [];
+    protection.setUnprotectedRanges(ranges);
+  } catch (_e) {}
 }
 
 function ensureSinglePolygon_(data, localizacao, poligonal, now) {
@@ -1288,9 +1402,13 @@ function configureSheetProtections_(spreadsheet, data) {
 function configureControlledSheet_(sheet, headerCount, rowCount, editableColumns, editableLabel) {
   if (!sheet) return;
   const protection = ensureSheetProtection_(sheet);
-  const ranges = rowCount > 0 ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1)) : [];
-  protection.setWarningOnly(false);
-  protection.setUnprotectedRanges(ranges);
+  if (protection) {
+    try {
+      const ranges = rowCount > 0 ? editableColumns.map((column) => sheet.getRange(2, column, rowCount, 1)) : [];
+      protection.setWarningOnly(false);
+      protection.setUnprotectedRanges(ranges);
+    } catch (_e) {}
+  }
 
   const editable = new Set(editableColumns);
   for (let column = 1; column <= headerCount; column += 1) {
@@ -1307,8 +1425,12 @@ function configureControlledSheet_(sheet, headerCount, rowCount, editableColumns
 
 function protectReadOnlySheet_(sheet) {
   const protection = ensureSheetProtection_(sheet);
-  protection.setWarningOnly(false);
-  protection.setUnprotectedRanges([]);
+  if (protection) {
+    try {
+      protection.setWarningOnly(false);
+      protection.setUnprotectedRanges([]);
+    } catch (_e) {}
+  }
   sheet.getRange(1, 1, 1, LOCATION_VIEW_HEADERS.length)
     .setBackground("#e5e7eb")
     .setFontColor("#374151")
@@ -1317,45 +1439,144 @@ function protectReadOnlySheet_(sheet) {
 
 function protectCompanySheet_(sheet) {
   const protection = ensureSheetProtection_(sheet);
-  protection.setWarningOnly(false);
-  protection.setUnprotectedRanges([]);
+  if (protection) {
+    try {
+      protection.setWarningOnly(false);
+      protection.setUnprotectedRanges([]);
+    } catch (_e) {}
+  }
 }
 
 function ensureSheetProtection_(sheet) {
+  if (!sheet) return null;
   const protections = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET);
   const existing = protections.find((p) => p.getDescription() === PROTECTION_DESCRIPTION);
   if (existing) {
-    existing.removeEditors(existing.getEditors());
-    if (existing.canDomainEdit()) existing.setDomainEdit(false);
+    try {
+      existing.removeEditors(existing.getEditors());
+      if (existing.canDomainEdit()) existing.setDomainEdit(false);
+    } catch (_e) {}
     return existing;
   }
-  if (protections.length) {
-    throw apiError_(\`A aba \${sheet.getName()} já possui uma proteção criada fora do Checklist de Obras.\`, "invalid_setup");
+  for (const p of protections) {
+    if (p.canEdit()) {
+      try {
+        p.setDescription(PROTECTION_DESCRIPTION);
+        p.removeEditors(p.getEditors());
+        if (p.canDomainEdit()) p.setDomainEdit(false);
+        return p;
+      } catch (_e) {}
+    }
   }
-  const created = sheet.protect().setDescription(PROTECTION_DESCRIPTION);
-  created.removeEditors(created.getEditors());
-  if (created.canDomainEdit()) created.setDomainEdit(false);
-  return created;
+  if (protections.length) {
+    return null;
+  }
+  try {
+    const created = sheet.protect().setDescription(PROTECTION_DESCRIPTION);
+    created.removeEditors(created.getEditors());
+    if (created.canDomainEdit()) created.setDomainEdit(false);
+    return created;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function buildSheetMap_(spreadsheet) {
+  return new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+}
+
+function ensureAreaExists_(data, nomeInformado, construtora, now, dirty) {
+  const areaKey = normalizeArea_(nomeInformado);
+  let area = data.areas.find((item) => normalizeArea_(item.nome) === areaKey);
+  if (!area) {
+    area = {
+      id: Utilities.getUuid(),
+      nome: nomeInformado,
+      construtora: String(construtora || "").trim() || DEFAULT_COMPANY,
+      nome_normalizado: areaKey,
+      criado_em: now,
+      atualizado_em: now,
+    };
+    data.areas.push(area);
+    if (dirty) dirty.areas = true;
+  }
+  return area;
 }
 
 function syncLocationSheets_(spreadsheet, data) {
-  const areas = data.areas.slice().sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR", { sensitivity: "base" }));
-  const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+  const areaNamesByKey = new Map();
+  for (const area of data.areas) {
+    const k = normalizeArea_(area.nome);
+    if (k && !areaNamesByKey.has(k)) areaNamesByKey.set(k, area.nome);
+  }
+  for (const selo of data.selos) {
+    const k = normalizeArea_(selo.localizacao);
+    if (k && !areaNamesByKey.has(k)) areaNamesByKey.set(k, selo.localizacao);
+  }
+
+  const orderedEntries = Array.from(areaNamesByKey.entries())
+    .sort((a, b) => a[1].localeCompare(b[1], "pt-BR", { sensitivity: "base" }));
+  const existing = buildSheetMap_(spreadsheet);
   const assigned = new Set();
-  for (const area of areas) {
-    const areaKey = normalizeArea_(area.nome);
-    if (!areaKey) continue;
-    const sheet = locationViewSheet_(spreadsheet, area.nome, existing, assigned);
+  let syncedTabs = 0;
+  let createdTabs = 0;
+  let deletedTabs = 0;
+
+  for (const [areaKey, areaName] of orderedEntries) {
+    const existedBefore = Boolean(findMatchingLocationSheet_(areaName, existing, assigned));
+    const sheet = locationViewSheet_(spreadsheet, areaName, existing, assigned);
+    if (!existedBefore) createdTabs += 1;
     writeLocationView_(sheet, locationViewRows_(areaKey, data));
+    syncedTabs += 1;
   }
   for (const sheet of spreadsheet.getSheets()) {
     if (!sheet.getName().startsWith(LOCATION_SHEET_PREFIX) || assigned.has(sheet.getName())) continue;
-    if (isLocationViewSheet_(sheet)) spreadsheet.deleteSheet(sheet);
+    if (isLocationViewSheet_(sheet)) {
+      try {
+        spreadsheet.deleteSheet(sheet);
+        deletedTabs += 1;
+      } catch (_e) {}
+    }
   }
+  return { syncedTabs, createdTabs, deletedTabs };
+}
+
+function findMatchingLocationSheet_(areaName, existing, assigned) {
+  const base = locationSheetBase_(areaName);
+  const direct = existing.get(base);
+  if (direct && !assigned.has(base) && isLocationViewSheet_(direct)) {
+    return direct;
+  }
+  const targetNorm = normalizeArea_(areaName);
+  if (!targetNorm) return null;
+  for (const [name, sheet] of existing.entries()) {
+    if (!name.startsWith(LOCATION_SHEET_PREFIX) || assigned.has(name)) continue;
+    if (!isLocationViewSheet_(sheet)) continue;
+    const suffixNorm = normalizeArea_(name.slice(LOCATION_SHEET_PREFIX.length));
+    if (!suffixNorm) continue;
+    if (suffixNorm === targetNorm) return sheet;
+    if (name.length >= 90 && targetNorm.startsWith(suffixNorm)) return sheet;
+  }
+  return null;
 }
 
 function locationViewSheet_(spreadsheet, areaName, existing, assigned) {
   const base = locationSheetBase_(areaName);
+  const matched = findMatchingLocationSheet_(areaName, existing, assigned);
+  if (matched) {
+    let finalName = matched.getName();
+    if (finalName !== base && !existing.has(base)) {
+      try {
+        matched.setName(base);
+        existing.delete(finalName);
+        existing.set(base, matched);
+        finalName = base;
+      } catch (_e) {}
+    }
+    assigned.add(finalName);
+    return matched;
+  }
+
   let name = base;
   let sheet = existing.get(name);
   if (sheet && (assigned.has(name) || !isLocationViewSheet_(sheet))) {
@@ -1382,10 +1603,18 @@ function locationSheetBase_(areaName) {
 
 function isLocationViewSheet_(sheet) {
   const width = Math.max(LOCATION_VIEW_HEADERS.length, LEGACY_LOCATION_VIEW_HEADERS.length);
-  const current = sheet.getRange(1, 1, 1, width).getValues()[0].map(String);
-  return current.every((v) => v === "")
-    || [LOCATION_VIEW_HEADERS, LEGACY_LOCATION_VIEW_HEADERS].some((headers) => headers.every((header, index) => current[index] === header)
-      && current.slice(headers.length).every((v) => !v));
+  const current = sheet.getRange(1, 1, 1, width).getDisplayValues()[0].map((v) => String(v || "").trim());
+  if (current.every((v) => v === "")) return true;
+  const note = String(sheet.getRange(1, 1).getNote() || "");
+  if (note.includes("Espelho automático")) return true;
+
+  const normCurrent = current.map((v) => normalizeArea_(v));
+  const normExpected = [LOCATION_VIEW_HEADERS, LEGACY_LOCATION_VIEW_HEADERS].map((headers) =>
+    headers.map((h) => normalizeArea_(h)),
+  );
+  return normExpected.some((headers) =>
+    headers.every((header, index) => normCurrent[index] === header)
+    && normCurrent.slice(headers.length).every((v) => !v));
 }
 
 function locationViewRows_(areaKey, data) {
@@ -1408,11 +1637,13 @@ function locationViewRows_(areaKey, data) {
     || String(a.seal).localeCompare(String(b.seal), "pt-BR", { numeric: true }));
 }
 
-function writeLocationView_(sheet, rows) {
+function writeLocationView_(sheet, rows, skipProtection) {
   const filter = sheet.getFilter();
   if (filter) filter.remove();
   sheet.clear();
-  protectReadOnlySheet_(sheet);
+  if (!skipProtection) {
+    protectReadOnlySheet_(sheet);
+  }
   const values = rows.map((row) => [
     locationMonth_(row.month),
     locationDate_(row.date),
@@ -1423,6 +1654,12 @@ function writeLocationView_(sheet, rows) {
     locationDate_(row.end),
   ]);
   sheet.getRange(1, 1, 1, LOCATION_VIEW_HEADERS.length).setValues([LOCATION_VIEW_HEADERS]);
+  if (skipProtection) {
+    sheet.getRange(1, 1, 1, LOCATION_VIEW_HEADERS.length)
+      .setBackground("#e5e7eb")
+      .setFontColor("#374151")
+      .setFontWeight("bold");
+  }
   if (values.length) {
     sheet.getRange(2, 1, values.length, LOCATION_VIEW_HEADERS.length).setValues(values);
     sheet.getRange(2, 1, values.length, 1).setNumberFormat("mmm/yyyy");
@@ -1438,16 +1675,21 @@ function writeLocationView_(sheet, rows) {
 function syncCompanySheets_(spreadsheet, data) {
   const companies = Array.from(new Set(data.areas.map(companyForArea_)))
     .sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
-  const existing = new Map(spreadsheet.getSheets().map((sheet) => [sheet.getName(), sheet]));
+  const existing = buildSheetMap_(spreadsheet);
   const assigned = new Set();
+  let syncedTabs = 0;
   for (const company of companies) {
     const sheet = companyViewSheet_(spreadsheet, company, existing, assigned);
     writeCompanyView_(sheet, companyViewRows_(company, data));
+    syncedTabs += 1;
   }
   for (const sheet of spreadsheet.getSheets()) {
     if (!sheet.getName().startsWith(COMPANY_SHEET_PREFIX) || assigned.has(sheet.getName())) continue;
-    if (isCompanyViewSheet_(sheet)) spreadsheet.deleteSheet(sheet);
+    if (isCompanyViewSheet_(sheet)) {
+      try { spreadsheet.deleteSheet(sheet); } catch (_e) {}
+    }
   }
+  return { syncedTabs };
 }
 
 function companyViewSheet_(spreadsheet, company, existing, assigned) {
@@ -2240,7 +2482,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.10-drive-pdf",
+      versaoScript: "2.11-supabase-local-sync",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2294,7 +2536,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 5,
-    versaoScript: "2.10-drive-pdf",
+    versaoScript: "2.11-supabase-local-sync",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2726,6 +2968,17 @@ function uploadSeloPdfToDrive_(payload) {
     .filter(Boolean)
     .join(" - ")
     .slice(0, 140);
+  const replaceExisting = !payload || payload.replaceExisting !== false;
+  if (replaceExisting) {
+    const existingFiles = targetFolder.getFilesByName(finalName);
+    while (existingFiles.hasNext()) {
+      try {
+        existingFiles.next().setTrashed(true);
+      } catch (trashErr) {
+        console.warn("Não foi possível substituir PDF anterior na pasta:", trashErr);
+      }
+    }
+  }
   const blob = Utilities.newBlob(bytes, "application/pdf", finalName);
   const file = targetFolder.createFile(blob);
   try {
@@ -2739,6 +2992,297 @@ function uploadSeloPdfToDrive_(payload) {
     fileId: file.getId(),
     fileUrl: file.getUrl(),
     fileName: file.getName(),
+  };
+}
+
+function reconcileSupabaseAuthority_(spreadsheet, data, payload, _tz) {
+  const now = new Date().toISOString();
+  const supAreas = Array.isArray(payload && payload.areas) ? payload.areas : [];
+  const supPolys = Array.isArray(payload && payload.poligonais) ? payload.poligonais : [];
+  const supSelos = Array.isArray(payload && payload.selos) ? payload.selos : [];
+  const supVists = Array.isArray(payload && payload.visitorias) ? payload.visitorias : [];
+  const deletedSeloSet = new Set(
+    [
+      ...(Array.isArray(payload && payload.deletedSeloLegacyIds) ? payload.deletedSeloLegacyIds : []),
+      ...(Array.isArray(payload && payload.deletedSeloIds) ? payload.deletedSeloIds : []),
+    ].map((v) => String(v || "").trim()).filter(Boolean),
+  );
+  const deletedVistSet = new Set(
+    [
+      ...(Array.isArray(payload && payload.deletedVistoriaLegacyIds) ? payload.deletedVistoriaLegacyIds : []),
+      ...(Array.isArray(payload && payload.deletedVistoriaIds) ? payload.deletedVistoriaIds : []),
+    ].map((v) => String(v || "").trim()).filter(Boolean),
+  );
+
+  let areasCreated = 0;
+  let areasUpdated = 0;
+  let poligonaisCreated = 0;
+  let poligonaisUpdated = 0;
+  let selosCreated = 0;
+  let selosUpdated = 0;
+  let selosDeleted = 0;
+  let visitoriasCreated = 0;
+  let visitoriasUpdated = 0;
+  const legacyMappings = { areas: [], poligonais: [], selos: [], visitorias: [] };
+
+  // 1. Áreas (Supabase prevalece)
+  for (const sa of supAreas) {
+    const nome = String((sa && sa.nome) || "").replace(/\\s+/g, " ").trim();
+    const areaKey = normalizeArea_(nome);
+    if (!nome || !areaKey) continue;
+    const construtora = String((sa && sa.construtora) || "").replace(/\\s+/g, " ").trim() || DEFAULT_COMPANY;
+    const legId = String((sa && sa.legacy_id) || "").trim();
+    const supId = String((sa && sa.id) || "").trim();
+
+    let existing = (legId && data.areas.find((a) => String(a.id) === legId))
+      || (supId && data.areas.find((a) => String(a.id) === supId))
+      || data.areas.find((a) => normalizeArea_(a.nome) === areaKey);
+
+    if (existing) {
+      if (existing.nome !== nome || companyForArea_(existing) !== construtora) {
+        existing.nome = nome;
+        existing.construtora = construtora;
+        existing.nome_normalizado = areaKey;
+        existing.atualizado_em = now;
+        areasUpdated += 1;
+      }
+    } else {
+      existing = {
+        id: legId || supId || Utilities.getUuid(),
+        nome,
+        construtora,
+        nome_normalizado: areaKey,
+        criado_em: now,
+        atualizado_em: now,
+      };
+      data.areas.push(existing);
+      areasCreated += 1;
+    }
+    if (supId && String(existing.id) !== legId) {
+      legacyMappings.areas.push({ supabaseId: supId, legacyId: String(existing.id) });
+    }
+  }
+
+  // 2. Poligonais (Supabase prevalece)
+  for (const sp of supPolys) {
+    const loc = String((sp && sp.localizacao) || "").replace(/\\s+/g, " ").trim();
+    const poly = String((sp && sp.poligonal) || "").replace(/\\s+/g, " ").trim();
+    const areaKey = normalizeArea_(loc);
+    const polyCore = extractPolyCore_(poly) || normalizeText_(poly);
+    if (!areaKey || !polyCore) continue;
+    const legId = String((sp && sp.legacy_id) || "").trim();
+    const supId = String((sp && sp.id) || "").trim();
+    const prevRaw = sp && sp.qtd_selos_previstos;
+    const prevVal = (prevRaw !== null && prevRaw !== undefined && prevRaw !== "" && Number.isFinite(Number(prevRaw)))
+      ? Math.max(0, Math.round(Number(prevRaw)))
+      : "";
+
+    let existing = (legId && data.poligonais.find((p) => String(p.id) === legId))
+      || (supId && data.poligonais.find((p) => String(p.id) === supId))
+      || data.poligonais.find((p) =>
+        normalizeArea_(p.localizacao) === areaKey
+        && (extractPolyCore_(p.poligonal) || normalizeText_(p.poligonal)) === polyCore);
+
+    if (existing) {
+      const curPrev = existing.qtd_selos_previstos === null || existing.qtd_selos_previstos === undefined ? "" : existing.qtd_selos_previstos;
+      const nextPrev = prevVal !== "" ? prevVal : curPrev;
+      if (existing.localizacao !== loc || existing.poligonal !== poly || curPrev !== nextPrev) {
+        existing.localizacao = loc;
+        existing.poligonal = poly;
+        existing.qtd_selos_previstos = nextPrev;
+        existing.atualizado_em = now;
+        poligonaisUpdated += 1;
+      }
+    } else {
+      existing = {
+        id: legId || supId || Utilities.getUuid(),
+        localizacao: loc,
+        poligonal: poly,
+        qtd_selos_previstos: prevVal,
+        criado_em: now,
+        atualizado_em: now,
+      };
+      data.poligonais.push(existing);
+      poligonaisCreated += 1;
+    }
+    if (supId && String(existing.id) !== legId) {
+      legacyMappings.poligonais.push({ supabaseId: supId, legacyId: String(existing.id) });
+    }
+  }
+
+  // 3. Selos (remove excluídos do Supabase e aplica autoridade Supabase)
+  if (deletedSeloSet.size > 0) {
+    const beforeLen = data.selos.length;
+    data.selos = data.selos.filter((row) => !deletedSeloSet.has(String(row.id || "").trim()));
+    selosDeleted = beforeLen - data.selos.length;
+  }
+
+  const sheetById = new Map();
+  const sheetByComp = new Map();
+  for (const row of data.selos) {
+    const rid = String(row.id || "").trim();
+    if (rid) sheetById.set(rid, row);
+    const polyCore = extractPolyCore_(row.poligonal) || normalizeText_(row.poligonal);
+    const compKey = \`\${normalizeArea_(row.localizacao)}::\${polyCore}::\${normalizeSeal_(row.numero_selo)}\`;
+    if (!sheetByComp.has(compKey)) sheetByComp.set(compKey, []);
+    sheetByComp.get(compKey).push(row);
+  }
+  const consumedIds = new Set();
+
+  for (const ss of supSelos) {
+    const loc = String((ss && ss.localizacao) || "").replace(/\\s+/g, " ").trim();
+    const poly = String((ss && ss.poligonal) || "").replace(/\\s+/g, " ").trim();
+    const num = String((ss && ss.numero_selo) || "").replace(/\\s+/g, " ").trim();
+    const inicio = String((ss && ss.data_inicio) || "").trim();
+    if (!loc || !num || !inicio) continue;
+    const fim = ss && ss.data_fim ? String(ss.data_fim).trim() : null;
+    const status = fim || (ss && ss.status === "finalizado") ? "finalizado" : "em_andamento";
+    const pend = String((ss && ss.pendencia) || "").replace(/\\s+/g, " ").trim();
+    const legId = String((ss && ss.legacy_id) || "").trim();
+    const supId = String((ss && ss.id) || "").trim();
+
+    let matched = (legId && sheetById.get(legId)) || (supId && sheetById.get(supId)) || null;
+    if (matched && consumedIds.has(String(matched.id))) {
+      matched = null;
+    }
+    if (!matched) {
+      const polyCore = extractPolyCore_(poly) || normalizeText_(poly);
+      const compKey = \`\${normalizeArea_(loc)}::\${polyCore}::\${normalizeSeal_(num)}\`;
+      const candidates = (sheetByComp.get(compKey) || []).filter((c) => !consumedIds.has(String(c.id)));
+      if (candidates.length === 1) {
+        matched = candidates[0];
+      } else if (candidates.length > 1) {
+        matched = candidates.find((c) => c.status === status)
+          || candidates.find((c) => c.data_inicio === inicio)
+          || candidates[0];
+      }
+    }
+
+    if (matched) {
+      consumedIds.add(String(matched.id));
+      const changed = matched.numero_selo !== num
+        || normalizeArea_(matched.localizacao) !== normalizeArea_(loc)
+        || matched.localizacao !== loc
+        || matched.poligonal !== poly
+        || matched.data_inicio !== inicio
+        || (matched.data_fim || null) !== fim
+        || matched.status !== status
+        || String(matched.pendencia || "") !== pend;
+      if (changed) {
+        matched.numero_selo = num;
+        matched.localizacao = loc;
+        matched.poligonal = poly;
+        matched.data_inicio = inicio;
+        matched.data_fim = fim;
+        matched.status = status;
+        matched.pendencia = pend;
+        matched.atualizado_em = now;
+        selosUpdated += 1;
+      }
+      if (supId && String(matched.id) !== legId) {
+        legacyMappings.selos.push({ supabaseId: supId, legacyId: String(matched.id) });
+      }
+    } else {
+      const newSelo = {
+        id: legId || supId || Utilities.getUuid(),
+        numero_selo: num,
+        localizacao: loc,
+        poligonal: poly,
+        data_inicio: inicio,
+        data_fim: fim,
+        status,
+        pendencia: pend,
+        criado_em: now,
+        atualizado_em: now,
+      };
+      data.selos.push(newSelo);
+      consumedIds.add(String(newSelo.id));
+      selosCreated += 1;
+      if (supId && String(newSelo.id) !== legId) {
+        legacyMappings.selos.push({ supabaseId: supId, legacyId: String(newSelo.id) });
+      }
+    }
+  }
+
+  // 4. Visitorias (Supabase prevalece)
+  if (deletedVistSet.size > 0) {
+    data.visitorias = data.visitorias.filter((row) => !deletedVistSet.has(String(row.id || "").trim()));
+  }
+  for (const sv of supVists) {
+    const loc = String((sv && sv.localizacao) || "").replace(/\\s+/g, " ").trim();
+    const poly = String((sv && sv.poligonal) || "").replace(/\\s+/g, " ").trim();
+    const dt = String((sv && sv.data_visitoria) || "").trim();
+    const efetivo = Number((sv && sv.efetivo) || 0);
+    if (!loc || !dt || !Number.isFinite(efetivo) || efetivo < 1) continue;
+    const legId = String((sv && sv.legacy_id) || "").trim();
+    const supId = String((sv && sv.id) || "").trim();
+
+    let existing = (legId && data.visitorias.find((v) => String(v.id) === legId))
+      || (supId && data.visitorias.find((v) => String(v.id) === supId))
+      || data.visitorias.find((v) =>
+        v.data_visitoria === dt
+        && normalizeArea_(v.localizacao) === normalizeArea_(loc)
+        && matchPoligonal_(v.poligonal, poly));
+
+    if (existing) {
+      if (existing.localizacao !== loc || existing.poligonal !== poly || Number(existing.efetivo) !== Math.round(efetivo)) {
+        existing.localizacao = loc;
+        existing.poligonal = poly;
+        existing.efetivo = Math.round(efetivo);
+        existing.atualizado_em = now;
+        visitoriasUpdated += 1;
+      }
+    } else {
+      existing = {
+        id: legId || supId || Utilities.getUuid(),
+        localizacao: loc,
+        poligonal: poly,
+        efetivo: Math.round(efetivo),
+        data_visitoria: dt,
+        criado_em: now,
+        atualizado_em: now,
+      };
+      data.visitorias.push(existing);
+      visitoriasCreated += 1;
+    }
+    if (supId && String(existing.id) !== legId) {
+      legacyMappings.visitorias.push({ supabaseId: supId, legacyId: String(existing.id) });
+    }
+  }
+
+  ensureAreasFromRecords_(spreadsheet, data);
+  ensurePolygonsFromRecords_(spreadsheet, data);
+  sortVisitorias_(data.visitorias);
+
+  writeRows_(spreadsheet.getSheetByName("Áreas"), AREAS_HEADERS, data.areas);
+  writeRows_(spreadsheet.getSheetByName("Poligonais"), POLIGONAIS_HEADERS, data.poligonais);
+  writeRows_(spreadsheet.getSheetByName("Selos"), SELOS_HEADERS, data.selos);
+  const vistSheet = spreadsheet.getSheetByName("Visitorias");
+  writeRows_(vistSheet, VISITORIAS_HEADERS, data.visitorias);
+  formatVisitoriasSheet_(vistSheet, data.visitorias.length);
+  configureSheetProtections_(spreadsheet, data);
+
+  const locStats = syncLocationSheets_(spreadsheet, data);
+  const compStats = syncCompanySheets_(spreadsheet, data);
+
+  return {
+    ok: true,
+    versaoScript: "2.11-supabase-local-sync",
+    stats: {
+      areasCreated,
+      areasUpdated,
+      poligonaisCreated,
+      poligonaisUpdated,
+      selosCreated,
+      selosUpdated,
+      selosDeleted,
+      visitoriasCreated,
+      visitoriasUpdated,
+      locationTabsSynced: locStats.syncedTabs,
+      locationTabsCreated: locStats.createdTabs,
+      companyTabsSynced: compStats.syncedTabs,
+    },
+    legacyMappings,
   };
 }
 
@@ -2761,4 +3305,8 @@ function jsonResponse_(payload) {
 
 function myFunction() {
   setupChecklist();
+}
+
+function autorizarDrive() {
+  DriveApp.getFoldersByName("Checklist de Obras - Laudos PDF").hasNext();
 }`;

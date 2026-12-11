@@ -19,6 +19,7 @@ import {
   Search,
   ShieldCheck,
   Tag,
+  Trash2,
   TrendingUp,
   User,
   UserCheck,
@@ -55,10 +56,14 @@ import {
   hasColWData,
 } from "../utils/servicosGroup";
 import {
+  auditSeloOrigemAndDuplicates,
   buildCatalogoUnitPriceMap,
   buildSelosFinancialSummaries,
   computeRowFinancialBreakdown,
+  getServicoOrigemInfo,
 } from "../utils/servicosFinancials";
+import { getSupabaseClient } from "../lib/supabaseClient";
+import { deleteOrphanServicos } from "../services/orphanServicosFix";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 import type {
   AreaItem,
@@ -133,7 +138,7 @@ function formatNumInputDisplay(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "0";
   return new Intl.NumberFormat("pt-BR", {
     minimumFractionDigits: Number.isInteger(value) ? 0 : 2,
-    maximumFractionDigits: 2,
+    maximumFractionDigits: 3,
   }).format(value);
 }
 
@@ -209,6 +214,8 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [exportingSearchPdf, setExportingSearchPdf] = useState(false);
   const [exportingSearchExcel, setExportingSearchExcel] = useState(false);
+  const [confirmDeleteItemId, setConfirmDeleteItemId] = useState<string | null>(null);
+  const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
 
   // Bottom-sheet modal for editing Adição / Supressão
   const [activeItem, setActiveItem] = useState<ServicoSeloItem | null>(null);
@@ -629,6 +636,49 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       setExportingSearchExcel(false);
     }
   };
+
+  const handleDeleteServiceItem = async (item: ServicoSeloItem) => {
+    if (!item.id) return;
+    setDeletingItemId(item.id);
+    setSearchError(null);
+    try {
+      const supabase = isOnline ? getSupabaseClient() : null;
+      const res = await deleteOrphanServicos({ supabase, items: [item] }, db);
+      if (res.failedCount > 0) {
+        setSearchError(
+          res.errors[0] || "Não foi possível excluir este serviço do Supabase (verifique se você é administrador).",
+        );
+        return;
+      }
+      setResults((prev) => prev.filter((r) => r.id !== item.id));
+      setTotalEncontrados((prev) => Math.max(0, prev - 1));
+      setAllReportServicos((prev) => prev.filter((r) => r.id !== item.id));
+      setConfirmDeleteItemId(null);
+      setSuccessNotice(
+        `Serviço "${item.colO?.valorFormatado || "item"}" excluído. Os totais do selo foram recalculados.`,
+      );
+      window.setTimeout(() => setSuccessNotice(null), 5000);
+    } catch (err) {
+      setSearchError(
+        err instanceof Error ? err.message : "Erro ao excluir serviço.",
+      );
+    } finally {
+      setDeletingItemId(null);
+    }
+  };
+
+  const duplicateDescKeysInResults = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of results) {
+      const key = normalizeArea(r.colO?.valorFormatado || "");
+      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [k, c] of counts.entries()) {
+      if (c > 1) dups.add(k);
+    }
+    return dups;
+  }, [results]);
 
   const groupedResults = useMemo(() => {
     const groups = new Map<
@@ -2011,6 +2061,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             const barPct = Math.min(100, Math.max(0, orc.percentualCalculado));
             const colWDiffers =
               orc.hasValorFinal && Math.abs(orc.valorColWTotal - orc.valorFinalCalculadoTotal) >= 0.05;
+            const origemAudit = auditSeloOrigemAndDuplicates(orc);
+            const hasMixedOrigins =
+              origemAudit.planilhaCount > 0 && origemAudit.excelCount > 0;
+            const hasDuplicatesOrMixed =
+              hasMixedOrigins || origemAudit.duplicateExtraCount > 0;
             return (
               <div
                 className={`rounded-2xl border-2 p-4 shadow-sm space-y-3.5 ${
@@ -2168,6 +2223,54 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     )}
                   </div>
                 </div>
+
+                {hasDuplicatesOrMixed && (
+                  <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                    <div className="space-y-0.5 min-w-0">
+                      <p className="font-bold">
+                        Auditoria de origem ({orc.itens.length} itens somados neste selo):
+                      </p>
+                      <p className="text-[11px] text-amber-900 font-mono-tabular">
+                        {origemAudit.planilhaCount > 0 && (
+                          <span>
+                            Planilha Google: {origemAudit.planilhaCount}{" "}
+                            {origemAudit.planilhaCount === 1 ? "item" : "itens"} (
+                            {formatCurrencyBRL(origemAudit.planilhaValorOriginal)})
+                          </span>
+                        )}
+                        {origemAudit.planilhaCount > 0 && origemAudit.excelCount > 0 && " · "}
+                        {origemAudit.excelCount > 0 && (
+                          <span>
+                            Importado Excel: {origemAudit.excelCount}{" "}
+                            {origemAudit.excelCount === 1 ? "item" : "itens"} (
+                            {formatCurrencyBRL(origemAudit.excelValorOriginal)})
+                          </span>
+                        )}
+                        {origemAudit.duplicateExtraCount > 0 && (
+                          <span>
+                            {" "}
+                            · {origemAudit.duplicateExtraCount}{" "}
+                            {origemAudit.duplicateExtraCount === 1
+                              ? "serviço repetido"
+                              : "serviços repetidos"}
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-[11px] text-amber-800">
+                        Se o valor estiver maior que sua planilha Excel atual, expanda os grupos abaixo ou exporte o Excel para identificar e excluir itens antigos/duplicados.
+                      </p>
+                    </div>
+                    {!allGroupsExpanded && groupedResults.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={toggleAllGroups}
+                        className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-900/10 hover:bg-amber-900/20 text-amber-950 border border-amber-400/70 text-[11px] font-bold shrink-0 transition-colors"
+                      >
+                        Expandir e auditar itens
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Resumo simples dos serviços aditivados / suprimidos neste selo */}
                 {orc.itensAlterados.length > 0 && (
@@ -2583,26 +2686,52 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                             isDesktop && fin.unitPrice !== null && fin.unitPrice > 0
                               ? formatCurrencyBRL(fin.unitPrice)
                               : "—";
+                          const origemInfo = getServicoOrigemInfo(item);
+                          const descNorm = normalizeArea(item.colO?.valorFormatado || "");
+                          const isDuplicateDesc = Boolean(
+                            descNorm && duplicateDescKeysInResults.has(descNorm),
+                          );
+                          const isConfirmingDelete = Boolean(item.id && confirmDeleteItemId === item.id);
+                          const isDeletingThis = Boolean(item.id && deletingItemId === item.id);
 
                           return (
                             <div key={item.id || item.rowNumber} className="p-4 space-y-3 bg-white">
-                              {/* Status do cruzamento com a aba Selos */}
+                              {/* Status do cruzamento com a aba Selos e origem */}
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                {item.cruzadoComSelos ? (
-                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
-                                    <span>
-                                      Cruzado com aba Selos
-                                      {item.seloAbaSelos?.status === "finalizado"
-                                        ? " · Finalizado"
-                                        : " · Em andamento"}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {item.cruzadoComSelos ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800">
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                                      <span>
+                                        Cruzado com aba Selos
+                                        {item.seloAbaSelos?.status === "finalizado"
+                                          ? " · Finalizado"
+                                          : " · Em andamento"}
+                                      </span>
                                     </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+                                      Não cadastrado na aba Selos
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${
+                                      origemInfo.kind === "planilha"
+                                        ? "bg-sky-50 border-sky-200 text-sky-800"
+                                        : origemInfo.kind === "excel"
+                                          ? "bg-violet-50 border-violet-200 text-violet-800"
+                                          : "bg-slate-100 border-slate-200 text-slate-700"
+                                    }`}
+                                  >
+                                    {origemInfo.label}
                                   </span>
-                                ) : (
-                                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
-                                    Não cadastrado na aba Selos
-                                  </span>
-                                )}
+                                  {isDuplicateDesc && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800">
+                                      <AlertTriangle className="w-3 h-3" />
+                                      <span>Possível duplicado</span>
+                                    </span>
+                                  )}
+                                </div>
 
                                 {item._conflict ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700">
@@ -2760,15 +2889,49 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                                 </div>
                               </div>
 
-                              {/* Botão de lançamento */}
-                              <button
-                                type="button"
-                                onClick={() => openEditModal(item)}
-                                className="w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-violet-50 hover:bg-violet-100 active:bg-violet-200/70 text-[#5b21b6] border border-violet-200 text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-                              >
-                                <PlusCircle className="w-4 h-4" />
-                                <span>Lançar adição / supressão</span>
-                              </button>
+                              {/* Botões de lançamento e exclusão segura (PC) */}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => openEditModal(item)}
+                                  className="flex-1 min-h-[46px] px-4 py-2.5 rounded-xl bg-violet-50 hover:bg-violet-100 active:bg-violet-200/70 text-[#5b21b6] border border-violet-200 text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                                >
+                                  <PlusCircle className="w-4 h-4" />
+                                  <span>Lançar adição / supressão</span>
+                                </button>
+                                {isDesktop && item.id && !item._pending && (
+                                  isConfirmingDelete ? (
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={isDeletingThis}
+                                        onClick={() => void handleDeleteServiceItem(item)}
+                                        className="min-h-[46px] px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                                      >
+                                        {isDeletingThis ? "Excluindo..." : "Confirmar exclusão"}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isDeletingThis}
+                                        onClick={() => setConfirmDeleteItemId(null)}
+                                        className="min-h-[46px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors"
+                                      >
+                                        Cancelar
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteItemId(item.id!)}
+                                      title="Excluir este item duplicado ou antigo do selo"
+                                      className="min-h-[46px] px-3 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                      <span>Excluir</span>
+                                    </button>
+                                  )
+                                )}
+                              </div>
                             </div>
                           );
                         })}

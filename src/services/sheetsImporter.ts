@@ -2,12 +2,16 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { db, toAreaRecord, toPoligonalRecord, toSeloRecord, toServicoSeloRecord, toVistoriaRecord } from "../db/dexieDb";
 import {
   DEFAULT_GAS_URL,
+  GasApiError,
   gasGet,
   normalizeArea,
   normalizeSeal,
   normalizeText,
   parseMoneyValue,
+  reconcileSupabaseToGoogleSheets,
   searchServicosSelos,
+  type ReconcileSupabasePayload,
+  type ReconcileSupabaseResponse,
 } from "./checklistClient";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import type { AreaItem, ParRecente, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
@@ -39,6 +43,25 @@ export interface ExistingServerSeloShape {
   pendencia: string;
   version?: number;
   updated_at?: string;
+}
+
+function normalizeSeloCompositeKey(localizacao: string, poligonal: string, numeroSelo: string): string {
+  const polyCore = extractPolyCore(poligonal) || normalizeText(poligonal);
+  return `${normalizeArea(localizacao)}::${polyCore}::${normalizeSeal(numeroSelo)}`;
+}
+
+function isExcelPriorityDbRow(row: {
+  legacy_row_number?: number | null;
+  proprietario_coluna?: string | null;
+  log_registro?: string | null;
+  import_hash?: string | null;
+}): boolean {
+  const legacyRow = Number(row.legacy_row_number ?? 0);
+  if (legacyRow > 0) return false;
+  const propCol = String(row.proprietario_coluna || "").trim().toUpperCase();
+  const log = String(row.log_registro || "");
+  if (propCol === "APP" && /servi[cç]o inclu[ií]do no app/i.test(log)) return false;
+  return Boolean(row.import_hash) || /importado via excel/i.test(log) || legacyRow === 0;
 }
 
 export function mergeOfficialSheetSeloWithServer(
@@ -81,23 +104,17 @@ export function mergeOfficialSheetSeloWithServer(
     };
   }
 
-  // Regra de autoridade: Aplicativo + Supabase prevalecem sobre a planilha Google.
-  // Nunca reverte um selo finalizado em campo para "em_andamento", nunca apaga pendência de campo
-  // e nunca sobrescreve data_inicio já registrada no app.
-  const existingFinalized =
-    matchedExisting.status === "finalizado" || Boolean(matchedExisting.data_fim);
-  const resolvedStatus: "em_andamento" | "finalizado" = existingFinalized
-    ? "finalizado"
-    : sheetStatus === "finalizado" && sheetDataFim
+  // Regra estrita de autoridade: se o selo já existe no Supabase, o Supabase prevalece integralmente
+  // (status, datas, pendência, localização, poligonal, número). Apenas vinculamos legacy_id/area_id se ainda estiverem vazios.
+  const resolvedStatus: "em_andamento" | "finalizado" =
+    matchedExisting.status === "finalizado" || Boolean(matchedExisting.data_fim)
       ? "finalizado"
       : "em_andamento";
-  const resolvedDataFim = existingFinalized
-    ? matchedExisting.data_fim || sheetDataFim
-    : resolvedStatus === "finalizado"
-      ? sheetDataFim
+  const resolvedDataFim =
+    resolvedStatus === "finalizado"
+      ? matchedExisting.data_fim || sheetDataFim
       : null;
-  const existingPendencia = String(matchedExisting.pendencia || "");
-  const resolvedPendencia = existingPendencia.trim() ? existingPendencia : sheetPendencia;
+  const resolvedPendencia = String(matchedExisting.pendencia || "");
   const resolvedDataInicio = matchedExisting.data_inicio || selo.data_inicio;
   const resolvedLegacyId = matchedExisting.legacy_id || selo.id || null;
   const resolvedAreaId = matchedExisting.area_id || areaId;
@@ -127,7 +144,8 @@ export function mergeOfficialSheetSeloWithServer(
 
 /**
  * Lê SOMENTE por GET o Google Apps Script (mantendo a planilha original intacta como backup)
- * e importa áreas, poligonais, selos, visitorias (quando disponíveis) e serviços selos para o Supabase PostgreSQL e Dexie.js.
+ * e importa apenas registros ausentes no Supabase. Quando houver divergência entre Supabase e Google Sheets,
+ * o Supabase e os envios do Excel prevalecem integralmente.
  */
 export async function importFromGoogleSheetsBackup(params: {
   supabase: SupabaseClient;
@@ -166,27 +184,69 @@ export async function importFromGoogleSheetsBackup(params: {
     allSelosMap.set(key, s);
   }
 
-  // 1. Upsert Áreas preservando legacy_id
+  // 1. Áreas: Supabase prevalece. Carrega áreas existentes (ativas e excluídas) para não sobrescrever construtora/nome nem ressuscitar excluídas.
   params.onProgress?.({
-    stage: "Importando Localizações",
-    detail: `${areas.length} localizações encontradas`,
+    stage: "Verificando Localizações (Supabase prevalece)",
+    detail: `${areas.length} localizações encontradas no Google Planilhas`,
   });
+
+  const existingAreasRes = await params.supabase
+    .from("areas")
+    .select("id, legacy_id, nome, nome_normalizado, construtora, link_localizacao, version, updated_at");
+  const existingAreasByNorm = new Map<string, Record<string, unknown>>();
+  for (const row of existingAreasRes.data || []) {
+    const norm = String(row.nome_normalizado || normalizeArea(String(row.nome || "")));
+    if (!norm) continue;
+    existingAreasByNorm.set(norm, row as Record<string, unknown>);
+  }
 
   const areaIdByNorm = new Map<string, string>();
   const importedAreas: AreaItem[] = [];
 
+  for (const [norm, ex] of existingAreasByNorm.entries()) {
+    areaIdByNorm.set(norm, String(ex.id));
+  }
+
   for (const area of areas) {
+    const norm = normalizeArea(area.nome);
+    if (!norm) continue;
+    const existingArea = existingAreasByNorm.get(norm);
+    const sheetConstrutora = area.construtora?.trim() || "Sem construtora";
+
+    if (existingArea) {
+      const needsLegacyLink = !existingArea.legacy_id && Boolean(area.id);
+      const shouldFillMissingCompany =
+        String(existingArea.construtora || "Sem construtora") === "Sem construtora" &&
+        sheetConstrutora !== "Sem construtora";
+
+      if (needsLegacyLink || shouldFillMissingCompany) {
+        const patch: Record<string, unknown> = {};
+        if (needsLegacyLink) patch.legacy_id = area.id;
+        if (shouldFillMissingCompany) patch.construtora = sheetConstrutora;
+        await params.supabase.from("areas").update(patch).eq("id", String(existingArea.id));
+      }
+
+      areaIdByNorm.set(norm, String(existingArea.id));
+      importedAreas.push({
+        id: String(existingArea.id),
+        legacy_id: (existingArea.legacy_id ? String(existingArea.legacy_id) : area.id || null),
+        nome: String(existingArea.nome),
+        construtora: shouldFillMissingCompany ? sheetConstrutora : String(existingArea.construtora || "Sem construtora"),
+        link_localizacao: String(existingArea.link_localizacao || ""),
+        version: Number(existingArea.version ?? 1),
+        updated_at: String(existingArea.updated_at || ""),
+      });
+      continue;
+    }
+
     const { data, error } = await params.supabase
       .from("areas")
-      .upsert(
-        {
-          legacy_id: area.id || null,
-          nome: area.nome.trim(),
-          construtora: area.construtora?.trim() || "Sem construtora",
-        },
-        { onConflict: "nome_normalizado" },
-      )
-      .select("id, legacy_id, nome, construtora, version, updated_at")
+      .insert({
+        legacy_id: area.id || null,
+        nome: area.nome.trim(),
+        construtora: sheetConstrutora,
+      })
+      .select("id, legacy_id, nome, construtora, link_localizacao, version, updated_at")
       .single();
 
     if (error) {
@@ -200,13 +260,27 @@ export async function importFromGoogleSheetsBackup(params: {
         legacy_id: data.legacy_id ? String(data.legacy_id) : null,
         nome: String(data.nome),
         construtora: String(data.construtora),
+        link_localizacao: String(data.link_localizacao || ""),
         version: Number(data.version ?? 1),
         updated_at: String(data.updated_at || ""),
       });
     }
   }
 
-  // 2. Upsert Poligonais vinculadas ao area_id
+  // 2. Poligonais vinculadas ao area_id (Supabase prevalece quando já existe)
+  const existingPolysRes = await params.supabase
+    .from("poligonais")
+    .select("id, legacy_id, area_id, localizacao, poligonal, poligonal_normalizada, qtd_selos_previstos, version, updated_at");
+  const existingPolyByKey = new Map<string, Record<string, unknown>>();
+  for (const row of existingPolysRes.data || []) {
+    const aId = String(row.area_id || "");
+    const pCore = extractPolyCore(String(row.poligonal || "")) || normalizeText(String(row.poligonal || ""));
+    const pNorm = normalizeText(String(row.poligonal_normalizada || row.poligonal || ""));
+    if (!aId) continue;
+    if (pNorm) existingPolyByKey.set(`${aId}::${pNorm}`, row as Record<string, unknown>);
+    if (pCore) existingPolyByKey.set(`${aId}::core::${pCore}`, row as Record<string, unknown>);
+  }
+
   const previstosLookup = new Map<string, number | null>();
   for (const item of boot.poligonaisDetalhadas || []) {
     const aKey = normalizeArea(item.localizacao || "");
@@ -231,7 +305,41 @@ export async function importFromGoogleSheetsBackup(params: {
     for (const polyName of polyList) {
       const cleanPoly = String(polyName || "").trim();
       if (!cleanPoly) continue;
-      const previstos = previstosLookup.get(`${areaKey}::${normalizeText(cleanPoly)}`) ?? null;
+      const pNorm = normalizeText(cleanPoly);
+      const pCore = extractPolyCore(cleanPoly) || pNorm;
+
+      const existingPoly =
+        existingPolyByKey.get(`${areaId}::${pNorm}`) ||
+        existingPolyByKey.get(`${areaId}::core::${pCore}`);
+      const previstos = previstosLookup.get(`${areaKey}::${pNorm}`) ?? null;
+
+      if (existingPoly) {
+        const shouldFillPrevistos =
+          (existingPoly.qtd_selos_previstos === null || existingPoly.qtd_selos_previstos === undefined) &&
+          previstos !== null;
+        if (shouldFillPrevistos) {
+          await params.supabase
+            .from("poligonais")
+            .update({ qtd_selos_previstos: previstos })
+            .eq("id", String(existingPoly.id));
+        }
+        poligonaisImported += 1;
+        polyRowsToCache.push({
+          id: String(existingPoly.id),
+          area_id: String(existingPoly.area_id),
+          localizacao: String(existingPoly.localizacao),
+          poligonal: String(existingPoly.poligonal),
+          qtd_selos_previstos: shouldFillPrevistos
+            ? previstos
+            : existingPoly.qtd_selos_previstos !== null && existingPoly.qtd_selos_previstos !== undefined
+              ? Number(existingPoly.qtd_selos_previstos)
+              : null,
+          version: Number(existingPoly.version ?? 1),
+          updated_at: String(existingPoly.updated_at || ""),
+        });
+        continue;
+      }
+
       const upsertRow: Record<string, unknown> = {
         area_id: areaId,
         localizacao: matchedArea.nome,
@@ -284,30 +392,37 @@ export async function importFromGoogleSheetsBackup(params: {
     }
   }
 
-  // 3. Reconcilia Selos (App + Supabase têm autoridade sobre finalizações, datas e pendências; planilha só insere novos ou complementa conclusões faltantes)
+  // 3. Reconcilia Selos (Supabase prevalece; nunca ressuscita selos excluídos no Supabase)
   const allSelos = Array.from(allSelosMap.values());
   params.onProgress?.({
     stage: "Reconciliando Selos com a Planilha Oficial",
-    detail: `${allSelos.length} selos encontrados (preservando dados de campo do App/Supabase)`,
+    detail: `${allSelos.length} selos encontrados (Supabase prevalece em divergências)`,
   });
 
-  // Carrega todos os selos ativos atuais do Supabase de uma só vez para evitar duplicidades e preservar dados de campo
   const existingSupabaseSelos: ExistingServerSeloShape[] = [];
+  const deletedSeloLegacyIds = new Set<string>();
+  const deletedSeloCompKeys = new Set<string>();
   {
     const pageSize = 1000;
     let from = 0;
     while (true) {
       const { data: sPage, error: sErr } = await params.supabase
         .from("selos")
-        .select("id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, version, updated_at")
-        .is("deleted_at", null)
+        .select("id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, version, updated_at, deleted_at")
         .range(from, from + pageSize - 1);
       if (sErr) {
         warnings.push(`Leitura de selos existentes: ${sErr.message}`);
         break;
       }
       if (!sPage || sPage.length === 0) break;
-      existingSupabaseSelos.push(...(sPage as ExistingServerSeloShape[]));
+      for (const row of sPage as Array<ExistingServerSeloShape & { deleted_at?: string | null }>) {
+        if (row.deleted_at) {
+          if (row.legacy_id) deletedSeloLegacyIds.add(String(row.legacy_id));
+          deletedSeloCompKeys.add(normalizeSeloCompositeKey(row.localizacao, row.poligonal, row.numero_selo));
+        } else {
+          existingSupabaseSelos.push(row);
+        }
+      }
       if (sPage.length < pageSize) break;
       from += pageSize;
     }
@@ -317,8 +432,7 @@ export async function importFromGoogleSheetsBackup(params: {
   const existingByComposite = new Map<string, ExistingServerSeloShape[]>();
   for (const ex of existingSupabaseSelos) {
     if (ex.legacy_id) existingByLegacyId.set(String(ex.legacy_id), ex);
-    const polyCore = extractPolyCore(ex.poligonal) || normalizeText(ex.poligonal);
-    const compKey = `${normalizeArea(ex.localizacao)}::${polyCore}::${normalizeSeal(ex.numero_selo)}`;
+    const compKey = normalizeSeloCompositeKey(ex.localizacao, ex.poligonal, ex.numero_selo);
     const list = existingByComposite.get(compKey) || [];
     list.push(ex);
     existingByComposite.set(compKey, list);
@@ -332,8 +446,10 @@ export async function importFromGoogleSheetsBackup(params: {
     const areaId = areaIdByNorm.get(normalizeArea(selo.localizacao)) ?? null;
     if (!selo.data_inicio) continue;
 
-    const polyCore = extractPolyCore(selo.poligonal) || normalizeText(selo.poligonal);
-    const compKey = `${normalizeArea(selo.localizacao)}::${polyCore}::${normalizeSeal(selo.numero_selo)}`;
+    const compKey = normalizeSeloCompositeKey(selo.localizacao, selo.poligonal, selo.numero_selo);
+    if ((selo.id && deletedSeloLegacyIds.has(String(selo.id))) || deletedSeloCompKeys.has(compKey)) {
+      continue;
+    }
 
     let matchedExisting = selo.id ? existingByLegacyId.get(selo.id) : undefined;
     if (!matchedExisting) {
@@ -357,7 +473,6 @@ export async function importFromGoogleSheetsBackup(params: {
 
     const { rowPayload, unchanged } = mergeOfficialSheetSeloWithServer(selo, matchedExisting, areaId);
 
-    // Se já existe e está preservado/idêntico no servidor, evita UPDATE desnecessário e bump de versão
     if (matchedExisting && unchanged) {
       selosImported += 1;
       importedSelos.push({
@@ -410,7 +525,7 @@ export async function importFromGoogleSheetsBackup(params: {
     }
   }
 
-  // 4. Importa Visitorias (se o Apps Script estiver com GET /api/visitorias)
+  // 4. Importa Visitorias ausentes no Supabase (Supabase prevalece se já existir ou foi excluída)
   let visitoriasImported = 0;
   const importedVisitorias: VistoriaItem[] = [];
   params.onProgress?.({
@@ -418,6 +533,17 @@ export async function importFromGoogleSheetsBackup(params: {
     detail: "Consultando aba Visitorias no Google Apps Script...",
   });
   try {
+    const existingVistRes = await params.supabase
+      .from("visitorias")
+      .select("id, legacy_id, area_id, localizacao, poligonal, efetivo, data_visitoria, version, updated_at, deleted_at");
+    const existingVistByLegacy = new Set<string>();
+    const existingVistByComp = new Set<string>();
+    for (const ev of existingVistRes.data || []) {
+      if (ev.legacy_id) existingVistByLegacy.add(String(ev.legacy_id));
+      const pCore = extractPolyCore(String(ev.poligonal || "")) || normalizeText(String(ev.poligonal || ""));
+      existingVistByComp.add(`${normalizeArea(String(ev.localizacao || ""))}::${pCore}::${String(ev.data_visitoria || "")}`);
+    }
+
     const vistRes = await gasGet<{ ok: true; visitorias: VistoriaItem[] }>(
       "/api/visitorias",
       {},
@@ -425,23 +551,28 @@ export async function importFromGoogleSheetsBackup(params: {
     );
     const vistList = Array.isArray(vistRes.visitorias) ? vistRes.visitorias : [];
     for (const v of vistList) {
+      const pCore = extractPolyCore(v.poligonal) || normalizeText(v.poligonal);
+      const compKey = `${normalizeArea(v.localizacao)}::${pCore}::${v.data_visitoria}`;
+      if ((v.id && existingVistByLegacy.has(String(v.id))) || existingVistByComp.has(compKey)) {
+        continue;
+      }
+
       const areaId = areaIdByNorm.get(normalizeArea(v.localizacao)) ?? null;
       const { data, error } = await params.supabase
         .from("visitorias")
-        .upsert(
-          {
-            legacy_id: v.id || null,
-            area_id: areaId,
-            localizacao: v.localizacao,
-            poligonal: v.poligonal,
-            efetivo: Number(v.efetivo),
-            data_visitoria: v.data_visitoria,
-          },
-          { onConflict: "legacy_id" },
-        )
+        .insert({
+          legacy_id: v.id || null,
+          area_id: areaId,
+          localizacao: v.localizacao,
+          poligonal: v.poligonal,
+          efetivo: Number(v.efetivo),
+          data_visitoria: v.data_visitoria,
+        })
         .select("*")
         .single();
       if (!error && data) {
+        existingVistByComp.add(compKey);
+        if (data.legacy_id) existingVistByLegacy.add(String(data.legacy_id));
         visitoriasImported += 1;
         importedVisitorias.push({
           id: String(data.id),
@@ -462,10 +593,56 @@ export async function importFromGoogleSheetsBackup(params: {
     );
   }
 
-  // 5. Importa registros da aba serviços selos por localização (quando não estiver em modo rápido)
+  // 5. Importa serviços selos apenas para selos que NÃO utilizam Excel prioritário
+  // e nunca sobrescreve linhas já editadas no App (adição/supressão > 0).
   let servicosSelosImported = 0;
   const importedServicos: ServicoSeloItem[] = [];
   if (!params.skipServicosSelos) {
+    const excelManagedSealKeys = new Set<string>();
+    const excelManagedSeloIds = new Set<string>();
+    const existingByLegacyRow = new Map<number, { adicao: number; supressao: number; id: string }>();
+
+    {
+      const pageSize = 1000;
+      let from = 0;
+      while (true) {
+        const { data: ssPage, error: ssErr } = await params.supabase
+          .from("servicos_selos")
+          .select("id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, log_registro, import_hash, adicao, supressao")
+          .range(from, from + pageSize - 1);
+        if (ssErr || !ssPage || ssPage.length === 0) break;
+
+        for (const r of ssPage as Array<Record<string, unknown>>) {
+          const rowNum = Number(r.legacy_row_number ?? 0);
+          if (rowNum > 0) {
+            existingByLegacyRow.set(rowNum, {
+              id: String(r.id),
+              adicao: Number(r.adicao ?? 0),
+              supressao: Number(r.supressao ?? 0),
+            });
+          }
+          if (
+            isExcelPriorityDbRow({
+              legacy_row_number: rowNum,
+              proprietario_coluna: String(r.proprietario_coluna || ""),
+              log_registro: String(r.log_registro || ""),
+              import_hash: r.import_hash ? String(r.import_hash) : null,
+            })
+          ) {
+            if (r.selo_id) excelManagedSeloIds.add(String(r.selo_id));
+            const sNum = String(r.selo_concatenado || `${r.coluna_i || ""}${r.coluna_j || ""}`);
+            const loc = String(r.localizacao_tratada || "");
+            const poly = String(r.poligonal_tratada || "");
+            if (loc && sNum) {
+              excelManagedSealKeys.add(normalizeSeloCompositeKey(loc, poly, sNum));
+            }
+          }
+        }
+        if (ssPage.length < pageSize) break;
+        from += pageSize;
+      }
+    }
+
     const distinctLocs = Array.from(
       new Set(importedAreas.map((a) => a.nome).filter(Boolean)),
     );
@@ -487,13 +664,30 @@ export async function importFromGoogleSheetsBackup(params: {
           if (seenRowNumbers.has(item.rowNumber)) continue;
           seenRowNumbers.add(item.rowNumber);
 
-          const matchedSelo = importedSelos.find(
-            (s) =>
-              normalizeArea(s.localizacao) === normalizeArea(item.localizacaoTratada || "") &&
-              normalizeText(s.poligonal) === normalizeText(item.poligonalTratada || "") &&
-              normalizeSeal(s.numero_selo) ===
-                normalizeSeal(item.seloConcatenado || `${item.colunaI}${item.colunaJ}`),
+          const sealNum = item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`;
+          const itemCompKey = normalizeSeloCompositeKey(
+            item.localizacaoTratada || loc,
+            item.poligonalTratada || "",
+            sealNum,
           );
+
+          const matchedSelo = importedSelos.find(
+            (s) => normalizeSeloCompositeKey(s.localizacao, s.poligonal, s.numero_selo) === itemCompKey,
+          );
+
+          // Excel enviado pelo administrador tem prioridade absoluta sobre a Planilha Google
+          if (
+            (matchedSelo?.id && excelManagedSeloIds.has(matchedSelo.id)) ||
+            excelManagedSealKeys.has(itemCompKey)
+          ) {
+            continue;
+          }
+
+          // Se o item já existe no Supabase com medição de campo (adição/supressão), preserva o Supabase
+          const existingLegacy = item.rowNumber > 0 ? existingByLegacyRow.get(item.rowNumber) : undefined;
+          if (existingLegacy && (existingLegacy.adicao !== 0 || existingLegacy.supressao !== 0)) {
+            continue;
+          }
 
           const parsedValorFinal =
             typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
@@ -618,6 +812,28 @@ export async function syncColunaWFromGoogleSheets(params: {
     db.servicos_selos.toArray(),
   ]);
 
+  // Selos que já possuem itens importados via Excel (rowNumber === 0 e não é item extra manual do app)
+  // mantêm prioridade total do Excel: não consultamos nem misturamos linhas antigas da Planilha Google.
+  const excelPrioritySeloIds = new Set<string>();
+  const excelPriorityCompKeys = new Set<string>();
+  for (const row of allServicos) {
+    if (
+      isExcelPriorityDbRow({
+        legacy_row_number: row.rowNumber,
+        proprietario_coluna: row.proprietarioColuna,
+        log_registro: row.logRegistro,
+      })
+    ) {
+      if (row.selo_id) excelPrioritySeloIds.add(row.selo_id);
+      const seloNum = row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`;
+      if (row.localizacaoTratada && seloNum) {
+        excelPriorityCompKeys.add(
+          normalizeSeloCompositeKey(row.localizacaoTratada, row.poligonalTratada || "", seloNum),
+        );
+      }
+    }
+  }
+
   const selosById = new Map<string, (typeof allSelos)[number]>();
   const targetMap = new Map<
     string,
@@ -626,6 +842,8 @@ export async function syncColunaWFromGoogleSheets(params: {
   for (const s of allSelos) {
     if (s.id) selosById.set(s.id, s);
     if (!s.localizacao.trim() || !s.numero_selo.trim()) continue;
+    const compKey = normalizeSeloCompositeKey(s.localizacao, s.poligonal, s.numero_selo);
+    if (excelPrioritySeloIds.has(s.id) || excelPriorityCompKeys.has(compKey)) continue;
     const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
@@ -643,6 +861,13 @@ export async function syncColunaWFromGoogleSheets(params: {
     const loc = (row.localizacaoTratada || linkedSelo?.localizacao || "").trim();
     if (!loc) continue;
     const poly = (row.poligonalTratada || linkedSelo?.poligonal || "").trim();
+    const compKey = normalizeSeloCompositeKey(loc, poly, seloNum);
+    if (
+      (row.selo_id && excelPrioritySeloIds.has(row.selo_id)) ||
+      excelPriorityCompKeys.has(compKey)
+    ) {
+      continue;
+    }
     const key = `${row.localizacao_normalizada || normalizeArea(loc)}::${row.poligonal_normalizada || normalizeText(poly)}::${row.selo_normalizado || normalizeSeal(seloNum)}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
@@ -803,7 +1028,6 @@ export async function syncColunaWFromGoogleSheets(params: {
   if (putList.length > 0) {
     await db.servicos_selos.bulkPut(putList);
 
-    // Espelha também no Supabase caso as colunas col_w_* já existam no banco
     if (params.supabase) {
       let supabaseSupportsColW = true;
       for (const rec of putList) {
@@ -833,4 +1057,225 @@ export async function syncColunaWFromGoogleSheets(params: {
     scriptVersion,
   };
 }
+
+export function buildSupabaseReconcilePayload(input: {
+  areas: Array<Record<string, unknown>>;
+  poligonais: Array<Record<string, unknown>>;
+  selos: Array<Record<string, unknown>>;
+  visitorias: Array<Record<string, unknown>>;
+}): ReconcileSupabasePayload {
+  const areas: ReconcileSupabasePayload["areas"] = [];
+  for (const row of input.areas) {
+    if (row.deleted_at) continue;
+    const nome = String(row.nome || "").trim();
+    if (!nome) continue;
+    areas.push({
+      id: String(row.id || ""),
+      legacy_id: row.legacy_id ? String(row.legacy_id) : null,
+      nome,
+      construtora: String(row.construtora || "Sem construtora").trim() || "Sem construtora",
+    });
+  }
+
+  const poligonais: ReconcileSupabasePayload["poligonais"] = [];
+  for (const row of input.poligonais) {
+    if (row.deleted_at) continue;
+    const localizacao = String(row.localizacao || "").trim();
+    const poligonal = String(row.poligonal || "").trim();
+    if (!localizacao || !poligonal) continue;
+    const prevRaw = row.qtd_selos_previstos;
+    poligonais.push({
+      id: String(row.id || ""),
+      legacy_id: row.legacy_id ? String(row.legacy_id) : null,
+      localizacao,
+      poligonal,
+      qtd_selos_previstos:
+        prevRaw !== null && prevRaw !== undefined && Number.isFinite(Number(prevRaw))
+          ? Math.max(0, Math.round(Number(prevRaw)))
+          : null,
+    });
+  }
+
+  const selos: ReconcileSupabasePayload["selos"] = [];
+  const deletedSeloIds: string[] = [];
+  const deletedSeloLegacyIds: string[] = [];
+  for (const row of input.selos) {
+    if (row.deleted_at) {
+      if (row.id) deletedSeloIds.push(String(row.id));
+      if (row.legacy_id) deletedSeloLegacyIds.push(String(row.legacy_id));
+      continue;
+    }
+    const numero_selo = String(row.numero_selo || "").trim();
+    const localizacao = String(row.localizacao || "").trim();
+    const poligonal = String(row.poligonal || "").trim();
+    const data_inicio = String(row.data_inicio || "").trim();
+    if (!numero_selo || !localizacao || !data_inicio) continue;
+    const data_fim = row.data_fim ? String(row.data_fim).trim() : null;
+    const status: "em_andamento" | "finalizado" =
+      data_fim || row.status === "finalizado" ? "finalizado" : "em_andamento";
+    selos.push({
+      id: String(row.id || ""),
+      legacy_id: row.legacy_id ? String(row.legacy_id) : null,
+      numero_selo,
+      localizacao,
+      poligonal,
+      data_inicio,
+      data_fim,
+      status,
+      pendencia: String(row.pendencia || "").trim(),
+    });
+  }
+
+  const visitorias: ReconcileSupabasePayload["visitorias"] = [];
+  const deletedVistoriaIds: string[] = [];
+  const deletedVistoriaLegacyIds: string[] = [];
+  for (const row of input.visitorias) {
+    if (row.deleted_at) {
+      if (row.id) deletedVistoriaIds.push(String(row.id));
+      if (row.legacy_id) deletedVistoriaLegacyIds.push(String(row.legacy_id));
+      continue;
+    }
+    const localizacao = String(row.localizacao || "").trim();
+    const poligonal = String(row.poligonal || "").trim();
+    const data_visitoria = String(row.data_visitoria || "").trim();
+    const efetivo = Number(row.efetivo ?? 0);
+    if (!localizacao || !data_visitoria || !Number.isFinite(efetivo) || efetivo < 1) continue;
+    visitorias.push({
+      id: String(row.id || ""),
+      legacy_id: row.legacy_id ? String(row.legacy_id) : null,
+      localizacao,
+      poligonal,
+      efetivo: Math.round(efetivo),
+      data_visitoria,
+    });
+  }
+
+  return {
+    areas,
+    poligonais,
+    selos,
+    visitorias,
+    deletedSeloIds,
+    deletedSeloLegacyIds,
+    deletedVistoriaIds,
+    deletedVistoriaLegacyIds,
+  };
+}
+
+async function fetchAllTableRows(
+  supabase: SupabaseClient,
+  table: "areas" | "poligonais" | "selos" | "visitorias",
+  columns: string,
+): Promise<Array<Record<string, unknown>>> {
+  const rows: Array<Record<string, unknown>> = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    const { data, error } = await supabase
+      .from(table)
+      .select(columns)
+      .range(from, from + pageSize - 1);
+    if (error) {
+      throw new Error(`Erro ao ler ${table} no Supabase: ${error.message}`);
+    }
+    if (!data || data.length === 0) break;
+    rows.push(...(data as unknown as Array<Record<string, unknown>>));
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return rows;
+}
+
+/**
+ * Envia o estado autoritativo do Supabase para a Planilha Google (/api/reconcile-supabase),
+ * corrigindo divergências na aba Selos/Áreas/Poligonais/Visitorias e recriando/atualizando
+ * todas as abas "Local - <Localização>" automaticamente.
+ */
+export async function pushSupabaseAuthorityToGoogleSheets(params: {
+  supabase: SupabaseClient;
+  gasUrl?: string;
+  onProgress?: (detail: string) => void;
+  reconcileFn?: (
+    payload: ReconcileSupabasePayload,
+    gasUrl?: string,
+  ) => Promise<ReconcileSupabaseResponse>;
+}): Promise<ReconcileSupabaseResponse> {
+  const effectiveUrl = (params.gasUrl || DEFAULT_GAS_URL).trim();
+  params.onProgress?.("Lendo registros oficiais do Supabase...");
+
+  const [areas, poligonais, selos, visitorias] = await Promise.all([
+    fetchAllTableRows(params.supabase, "areas", "id, legacy_id, nome, construtora"),
+    fetchAllTableRows(
+      params.supabase,
+      "poligonais",
+      "id, legacy_id, localizacao, poligonal, qtd_selos_previstos",
+    ),
+    fetchAllTableRows(
+      params.supabase,
+      "selos",
+      "id, legacy_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at",
+    ),
+    fetchAllTableRows(
+      params.supabase,
+      "visitorias",
+      "id, legacy_id, localizacao, poligonal, efetivo, data_visitoria, deleted_at",
+    ),
+  ]);
+
+  const payload = buildSupabaseReconcilePayload({ areas, poligonais, selos, visitorias });
+
+  params.onProgress?.(
+    `Corrigindo Planilha Google com ${payload.selos.length} selos e ${payload.areas.length} localizações (atualizando abas "Local - ...")...`,
+  );
+
+  const sendFn = params.reconcileFn || reconcileSupabaseToGoogleSheets;
+  let response: ReconcileSupabaseResponse;
+  try {
+    response = await sendFn(payload, effectiveUrl);
+  } catch (err) {
+    if (err instanceof GasApiError && err.code === "not_found") {
+      throw new Error(
+        'O Google Apps Script publicado ainda está em uma versão antiga. Copie o Script Otimizado (v2.11), cole no Apps Script da planilha e publique em Implantar > Gerenciar implantações > Editar > Nova versão.',
+      );
+    }
+    throw err;
+  }
+
+  // Vincula os legacy_id retornados pela planilha de volta no Supabase e no cache Dexie
+  const mappings = response.legacyMappings;
+  if (mappings) {
+    params.onProgress?.("Atualizando vínculos legacy_id entre Planilha Google e Supabase...");
+    const applyTableMappings = async (
+      table: "areas" | "poligonais" | "selos" | "visitorias",
+      items: Array<{ supabaseId: string; legacyId: string }> | undefined,
+    ) => {
+      if (!items || items.length === 0) return;
+      for (const m of items) {
+        if (!m.supabaseId || !m.legacyId) continue;
+        await params.supabase
+          .from(table)
+          .update({ legacy_id: m.legacyId })
+          .eq("id", m.supabaseId)
+          .is("legacy_id", null);
+        if (table === "selos") {
+          await db.selos.update(m.supabaseId, { legacy_id: m.legacyId }).catch(() => undefined);
+        } else if (table === "areas") {
+          await db.areas.update(m.supabaseId, { legacy_id: m.legacyId }).catch(() => undefined);
+        } else if (table === "poligonais") {
+          await db.poligonais.update(m.supabaseId, { legacy_id: m.legacyId }).catch(() => undefined);
+        } else if (table === "visitorias") {
+          await db.visitorias.update(m.supabaseId, { legacy_id: m.legacyId }).catch(() => undefined);
+        }
+      }
+    };
+
+    await applyTableMappings("areas", mappings.areas);
+    await applyTableMappings("poligonais", mappings.poligonais);
+    await applyTableMappings("selos", mappings.selos);
+    await applyTableMappings("visitorias", mappings.visitorias);
+  }
+
+  return response;
+}
+
 

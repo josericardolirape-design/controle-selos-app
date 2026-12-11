@@ -10,7 +10,12 @@ import {
 import {
   type ExcelParsedServicoRow,
   type ExistingServicoFingerprintSource,
+  buildExcelSealMatchKey,
   formatNumberBR,
+  isAppAddedSource,
+  isLegacySheetSource,
+  round2,
+  round3,
 } from "../utils/excelServicosBatch";
 
 export interface ExistingFingerprintsResult {
@@ -22,6 +27,8 @@ export interface ExistingFingerprintsResult {
 
 export interface BatchSyncExecutionResult {
   insertedCount: number;
+  replacedLegacyCount: number;
+  preservedMeasurementsCount: number;
   skippedByConstraintCount: number;
   failedChunks: number;
   errorMessage?: string;
@@ -99,8 +106,8 @@ export async function loadExistingActiveFingerprints(
 
       while (true) {
         const selectCols = includeImportHash
-          ? "id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, import_hash"
-          : "id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor";
+          ? "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, import_hash"
+          : "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro";
 
         const { data, error } = await supabase
           .from("servicos_selos")
@@ -156,18 +163,26 @@ export async function loadExistingActiveFingerprints(
 
     if (!byUniqueRecordKey.has(recKey)) {
       byUniqueRecordKey.set(recKey, {
+        id: local.id || undefined,
+        selo_id: local.selo_id ?? null,
+        legacy_row_number: local.rowNumber > 0 ? local.rowNumber : null,
         localizacao_tratada: local.localizacaoTratada || "",
         poligonal_tratada: local.poligonalTratada || "",
         selo_concatenado:
           local.seloConcatenado || `${local.colunaI || ""}${local.colunaJ || ""}`,
         coluna_i: local.colunaI || "",
         coluna_j: local.colunaJ || "",
+        proprietario_coluna: local.proprietarioColuna || "",
         col_m_valor: local.colM?.valorFormatado || "",
         col_o_valor: local.colO?.valorFormatado || "",
         col_p_titulo: local.colP?.titulo || "",
         col_p_valor: local.colP?.valorFormatado || "",
         col_q_titulo: local.colQ?.titulo || "",
         col_q_valor: local.colQ?.valorFormatado || "",
+        adicao: local.adicao ?? 0,
+        supressao: local.supressao ?? 0,
+        data_registro: local.dataRegistro || "",
+        log_registro: local.logRegistro || "",
       });
     }
   }
@@ -186,17 +201,146 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   rows: ExcelParsedServicoRow[];
   responsavel: string;
   selosReferencia?: SeloItem[];
+  replaceLegacySheetRowsForUploadedSeals?: boolean;
+  replaceExistingExcelRowsForUploadedSeals?: boolean;
+  existingSourcesSnapshot?: ExistingServicoFingerprintSource[];
   onProgress?: (progress: { sent: number; total: number }) => void;
 }): Promise<BatchSyncExecutionResult> {
   const { supabase, rows, responsavel, onProgress } = params;
   if (rows.length === 0) {
-    return { insertedCount: 0, skippedByConstraintCount: 0, failedChunks: 0 };
+    return {
+      insertedCount: 0,
+      replacedLegacyCount: 0,
+      preservedMeasurementsCount: 0,
+      skippedByConstraintCount: 0,
+      failedChunks: 0,
+    };
   }
 
   const localSelos =
     params.selosReferencia && params.selosReferencia.length > 0
       ? params.selosReferencia
       : await db.selos.filter((s) => !s.deleted_at).toArray();
+
+  const replaceLegacy = params.replaceLegacySheetRowsForUploadedSeals !== false;
+  const replacePrevExcel = Boolean(params.replaceExistingExcelRowsForUploadedSeals);
+
+  const uploadedSealKeys = new Set<string>();
+  const uploadedSeloIds = new Set<string>();
+  const rowMatchedSeloIds = new Map<ExcelParsedServicoRow, string | null>();
+  for (const row of rows) {
+    const sId = findMatchingSeloId(row, localSelos);
+    rowMatchedSeloIds.set(row, sId);
+    if (sId) uploadedSeloIds.add(sId);
+    if (row.localizacaoTratada && row.seloConcatenado) {
+      uploadedSealKeys.add(
+        buildExcelSealMatchKey(row.localizacaoTratada, row.poligonalTratada, row.seloConcatenado),
+      );
+    }
+  }
+
+  // Mapa de medições de campo (Adição/Supressão) para reaproveitar antes de substituir itens antigos
+  const workingRows: ExcelParsedServicoRow[] = rows.map((r) => ({ ...r }));
+  let replacedLegacyCount = 0;
+  let preservedMeasurementsCount = 0;
+
+  if (replaceLegacy || replacePrevExcel) {
+    const candidateSources =
+      params.existingSourcesSnapshot ||
+      (await loadExistingActiveFingerprints(supabase)).sources;
+
+    const existingForUploadedSeals = candidateSources.filter((src) => {
+      if (isAppAddedSource(src)) return false;
+      const isLegacy = isLegacySheetSource(src);
+      if (isLegacy && !replaceLegacy) return false;
+      if (!isLegacy && !replacePrevExcel) return false;
+
+      if (src.selo_id && uploadedSeloIds.has(String(src.selo_id))) return true;
+      const seloNum =
+        String(src.selo_concatenado || "").trim() ||
+        `${String(src.coluna_i || "").trim()}${String(src.coluna_j || "").trim()}`;
+      if (!src.localizacao_tratada || !seloNum) return false;
+      const sKey = buildExcelSealMatchKey(
+        String(src.localizacao_tratada || ""),
+        String(src.poligonal_tratada || ""),
+        seloNum,
+      );
+      return uploadedSealKeys.has(sKey);
+    });
+
+    const idsToDelete: string[] = [];
+    const availableNewRowsBySealAndDesc = new Map<string, ExcelParsedServicoRow[]>();
+    for (const r of workingRows) {
+      const sKey = buildExcelSealMatchKey(r.localizacaoTratada, r.poligonalTratada, r.seloConcatenado);
+      const descNorm = normalizeArea(r.servico);
+      const fullKey = `${sKey}::${descNorm}`;
+      const list = availableNewRowsBySealAndDesc.get(fullKey) || [];
+      list.push(r);
+      availableNewRowsBySealAndDesc.set(fullKey, list);
+    }
+
+    for (const oldRow of existingForUploadedSeals) {
+      const oldAdicao = round2(Number(oldRow.adicao ?? 0));
+      const oldSupressao = round2(Number(oldRow.supressao ?? 0));
+      const hasMeasurement = oldAdicao !== 0 || oldSupressao !== 0;
+
+      if (hasMeasurement) {
+        const oldSeloNum =
+          String(oldRow.selo_concatenado || "").trim() ||
+          `${String(oldRow.coluna_i || "").trim()}${String(oldRow.coluna_j || "").trim()}`;
+        const sKey = buildExcelSealMatchKey(
+          String(oldRow.localizacao_tratada || ""),
+          String(oldRow.poligonal_tratada || ""),
+          oldSeloNum,
+        );
+        const descNorm = normalizeArea(String(oldRow.col_o_valor || ""));
+        const matchList = availableNewRowsBySealAndDesc.get(`${sKey}::${descNorm}`) || [];
+        const targetNew = matchList.find((candidate) => candidate.adicao === 0 && candidate.supressao === 0);
+
+        if (!targetNew) {
+          // Serviço antigo teve medição em campo e não aparece no novo Excel: mantemos para não perder histórico de campo
+          continue;
+        }
+
+        targetNew.adicao = oldAdicao;
+        targetNew.supressao = oldSupressao;
+        targetNew.saldo = round3(targetNew.quantidade + oldAdicao - oldSupressao);
+        targetNew.valorFinal =
+          targetNew.precoUnitario > 0
+            ? round2(targetNew.saldo * targetNew.precoUnitario)
+            : targetNew.valorFinal;
+        const oldLog = String(oldRow.log_registro || "").trim();
+        if (oldLog) {
+          targetNew.logAlteracao = targetNew.logAlteracao
+            ? `${oldLog}\n${targetNew.logAlteracao}`
+            : oldLog;
+        }
+        preservedMeasurementsCount += 1;
+      }
+
+      if (oldRow.id) {
+        idsToDelete.push(String(oldRow.id));
+      }
+    }
+
+    if (idsToDelete.length > 0) {
+      const delChunkSize = 150;
+      for (let i = 0; i < idsToDelete.length; i += delChunkSize) {
+        const delChunk = idsToDelete.slice(i, i + delChunkSize);
+        const { error: delErr } = await supabase
+          .from("servicos_selos")
+          .delete()
+          .in("id", delChunk);
+        if (delErr) {
+          throw new Error(
+            `Não foi possível substituir os itens antigos da Planilha Google no Supabase (${delErr.message}). Confirme que seu perfil tem papel de administrador.`,
+          );
+        }
+        await db.servicos_selos.bulkDelete(delChunk);
+        replacedLegacyCount += delChunk.length;
+      }
+    }
+  }
 
   const chunkSize = 200;
   const nowStr = nowTimestampBR();
@@ -211,12 +355,13 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let supportsExtendedCols = true;
   let supportsColW = true;
 
-  for (let start = 0; start < rows.length; start += chunkSize) {
-    const chunk = rows.slice(start, start + chunkSize);
+  for (let start = 0; start < workingRows.length; start += chunkSize) {
+    const chunk = workingRows.slice(start, start + chunkSize);
 
-    const prepared = chunk.map((row) => {
+    const prepared = chunk.map((row, idx) => {
       const id = generateUuid();
-      const matchedSeloId = findMatchingSeloId(row, localSelos);
+      const matchedSeloId =
+        rowMatchedSeloIds.get(rows[start + idx]) ?? findMatchingSeloId(row, localSelos);
       const dataReg = row.dataVisita || todayStr;
       const logReg =
         row.logAlteracao || `[${nowStr}] ${respClean}: Importado via Excel (${row.sourceFile})`;
@@ -400,15 +545,18 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     }
 
     onProgress?.({
-      sent: Math.min(start + chunk.length, rows.length),
-      total: rows.length,
+      sent: Math.min(start + chunk.length, workingRows.length),
+      total: workingRows.length,
     });
   }
 
   return {
     insertedCount,
+    replacedLegacyCount,
+    preservedMeasurementsCount,
     skippedByConstraintCount,
     failedChunks,
     errorMessage: lastErrorMessage,
   };
 }
+

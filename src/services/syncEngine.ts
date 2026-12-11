@@ -1305,6 +1305,24 @@ export class OfflineFirstSyncEngine {
         }
       };
 
+      const areaMatch = localizacao
+        ? await this.targetDb.areas
+            .where("nome_normalizado")
+            .equals(normalizeArea(localizacao))
+            .first()
+        : undefined;
+      const construtora = areaMatch?.construtora ? String(areaMatch.construtora).trim() : "";
+
+      const buildPatchPayload = () => ({
+        data_inicio: dataInicio,
+        data_fim: dataFim,
+        pendencia,
+        ...(numeroSelo ? { numero_selo: numeroSelo } : {}),
+        ...(localizacao ? { localizacao } : {}),
+        ...(poligonal ? { poligonal } : {}),
+        ...(construtora ? { construtora } : {}),
+      });
+
       try {
         let createdFresh = false;
         if (!sheetSeloId) {
@@ -1317,29 +1335,13 @@ export class OfflineFirstSyncEngine {
           op.op_type === "atualizar_selo" || !createdFresh || Boolean(dataFim) || Boolean(pendencia);
         if (sheetSeloId && shouldPatch) {
           try {
-            await this.mirrorUpdateSeloFn(
-              sheetSeloId,
-              {
-                data_inicio: dataInicio,
-                data_fim: dataFim,
-                pendencia,
-              },
-              gasUrl,
-            );
+            await this.mirrorUpdateSeloFn(sheetSeloId, buildPatchPayload(), gasUrl);
           } catch (patchErr) {
             if (patchErr instanceof GasApiError && patchErr.code === "not_found") {
               const resolved = await resolveOrCreateSheetSelo();
               sheetSeloId = resolved.id;
               if (sheetSeloId && (!resolved.createdFresh || Boolean(dataFim) || Boolean(pendencia))) {
-                await this.mirrorUpdateSeloFn(
-                  sheetSeloId,
-                  {
-                    data_inicio: dataInicio,
-                    data_fim: dataFim,
-                    pendencia,
-                  },
-                  gasUrl,
-                );
+                await this.mirrorUpdateSeloFn(sheetSeloId, buildPatchPayload(), gasUrl);
               }
             } else {
               throw patchErr;

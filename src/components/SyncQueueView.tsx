@@ -9,6 +9,7 @@ import {
   Database,
   FileDown,
   FileSpreadsheet,
+  FileText,
   GitMerge,
   History,
   Layers,
@@ -37,9 +38,11 @@ import {
 } from "../services/fieldRecovery";
 import {
   importFromGoogleSheetsBackup,
+  pushSupabaseAuthorityToGoogleSheets,
   type SheetsMigrationProgress,
   type SheetsMigrationSummary,
 } from "../services/sheetsImporter";
+import type { ReconcileSupabaseResponse } from "../services/checklistClient";
 import type {
   AreaItem,
   PoligonalItem,
@@ -65,6 +68,12 @@ const BulkPrevistosManagerTab = lazy(() =>
 const SealUnificationTab = lazy(() =>
   import("./sync/SealUnificationTab").then((m) => ({
     default: m.SealUnificationTab,
+  })),
+);
+
+const PdfBatchUploadTab = lazy(() =>
+  import("./sync/PdfBatchUploadTab").then((m) => ({
+    default: m.PdfBatchUploadTab,
   })),
 );
 
@@ -110,7 +119,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 }) => {
   const isDesktop = useIsDesktop();
   const [syncSubTab, setSyncSubTab] = useState<
-    "fila" | "previstos" | "importar_excel" | "padronizar_selos"
+    "fila" | "previstos" | "importar_excel" | "upload_pdfs" | "padronizar_selos"
   >("fila");
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
@@ -127,6 +136,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
   const [migrationSummary, setMigrationSummary] = useState<SheetsMigrationSummary | null>(null);
   const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [pushingToSheets, setPushingToSheets] = useState(false);
+  const [pushSheetsProgress, setPushSheetsProgress] = useState<string | null>(null);
+  const [pushSheetsSummary, setPushSheetsSummary] = useState<ReconcileSupabaseResponse | null>(null);
+  const [pushSheetsError, setPushSheetsError] = useState<string | null>(null);
   const [scanningRecovery, setScanningRecovery] = useState(false);
   const [restoringRecovery, setRestoringRecovery] = useState(false);
   const [recoveryResult, setRecoveryResult] = useState<FieldRecoveryScanResult | null>(null);
@@ -150,6 +163,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       (!isDesktop || !isAdmin) &&
       (syncSubTab === "importar_excel" ||
         syncSubTab === "previstos" ||
+        syncSubTab === "upload_pdfs" ||
         syncSubTab === "padronizar_selos")
     ) {
       setSyncSubTab("fila");
@@ -200,7 +214,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.10.gs";
+    a.download = "checklist-obras-apps-script-v2.11.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -242,7 +256,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       const res = await testGasConnection(targetUrl);
       setGasCheckResult({
         type: "ok",
-        text: `Planilha Google conectada (Apps Script ${res.version}). Espelhamento automático ativo para cadastros, selos, vistorias e serviços.`,
+        text: res.supportsReconcileSupabase
+          ? `Planilha Google conectada (Apps Script ${res.version}). Autoridade do Supabase e atualização/criação automática das abas "Local - ..." ativas.`
+          : `Planilha conectada (Apps Script ${res.version}), mas em versão anterior: copie o Script v2.11 e publique em Gerenciar implantações > Editar > Nova versão para ativar a correção pela autoridade do Supabase e atualização das abas "Local - ...".`,
       });
     } catch (err) {
       setGasCheckResult({
@@ -254,6 +270,48 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       });
     } finally {
       setTestingGas(false);
+    }
+  };
+
+  const handlePushSupabaseToGoogleSheets = async () => {
+    setPushSheetsError(null);
+    setPushSheetsSummary(null);
+
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      setPushSheetsError("Configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY para conciliar com o Supabase.");
+      return;
+    }
+
+    const url = (backupUrlInput || gasBackupUrl || DEFAULT_GAS_URL).trim();
+    if (!isValidGasUrl(url)) {
+      setPushSheetsError("Informe uma URL válida do Google Apps Script terminando em /exec.");
+      return;
+    }
+
+    if (!syncStatus.online) {
+      setPushSheetsError("Conecte-se à internet para corrigir a Planilha Google pelo Supabase.");
+      return;
+    }
+
+    onUpdateGasBackupUrl(url);
+    setPushingToSheets(true);
+    setPushSheetsProgress("Iniciando conciliação Supabase -> Planilha Google...");
+    try {
+      const result = await pushSupabaseAuthorityToGoogleSheets({
+        supabase,
+        gasUrl: url,
+        onProgress: setPushSheetsProgress,
+      });
+      setPushSheetsSummary(result);
+      await onMigrationComplete();
+    } catch (err) {
+      setPushSheetsError(
+        err instanceof Error ? err.message : "Erro ao atualizar a Planilha Google pelo Supabase.",
+      );
+    } finally {
+      setPushingToSheets(false);
+      setPushSheetsProgress(null);
     }
   };
 
@@ -412,20 +470,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       </div>
 
-      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões | Qtd. Prevista | Importar Excel | Padronizar Selos */}
+      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões | Qtd. Prevista | Importar Excel | Laudos PDF em Lote | Padronizar Selos */}
       {isAdmin && isDesktop && (
-        <div className="grid grid-cols-4 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+        <div className="grid grid-cols-5 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
           <button
             type="button"
             onClick={() => setSyncSubTab("fila")}
-            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
               syncSubTab === "fila"
                 ? "bg-white text-slate-900 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <RefreshCw className="w-4 h-4 text-[#176b4d]" />
-            <span>Fila &amp; Conexões</span>
+            <RefreshCw className="w-4 h-4 text-[#176b4d] shrink-0" />
+            <span className="truncate">Fila &amp; Conexões</span>
             {pendingOrErrorItems.length > 0 && (
               <span className="font-mono-tabular text-[11px] px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800">
                 {pendingOrErrorItems.length}
@@ -436,40 +494,53 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           <button
             type="button"
             onClick={() => setSyncSubTab("previstos")}
-            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
               syncSubTab === "previstos"
                 ? "bg-white text-blue-800 shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <Layers className="w-4 h-4 text-blue-700" />
-            <span>Qtd. Prevista por Área</span>
+            <Layers className="w-4 h-4 text-blue-700 shrink-0" />
+            <span className="truncate">Qtd. Prevista por Área</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSyncSubTab("importar_excel")}
-            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
               syncSubTab === "importar_excel"
                 ? "bg-white text-[#5b21b6] shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <FileSpreadsheet className="w-4 h-4 text-[#5b21b6]" />
-            <span>Importar Excel</span>
+            <FileSpreadsheet className="w-4 h-4 text-[#5b21b6] shrink-0" />
+            <span className="truncate">Importar Excel</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSyncSubTab("upload_pdfs")}
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+              syncSubTab === "upload_pdfs"
+                ? "bg-white text-red-700 shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <FileText className="w-4 h-4 text-red-600 shrink-0" />
+            <span className="truncate">Laudos PDF em Lote</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSyncSubTab("padronizar_selos")}
-            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors ${
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
               syncSubTab === "padronizar_selos"
                 ? "bg-white text-[#176b4d] shadow-sm"
                 : "text-slate-600 hover:text-slate-900"
             }`}
           >
-            <GitMerge className="w-4 h-4 text-[#176b4d]" />
-            <span>Padronizar Selos (A2/A02)</span>
+            <GitMerge className="w-4 h-4 text-[#176b4d] shrink-0" />
+            <span className="truncate">Padronizar Selos (A2/A02)</span>
           </button>
         </div>
       )}
@@ -512,6 +583,22 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             areas={areas}
             poligonaisPorArea={poligonaisPorArea}
             onBatchSyncComplete={onMigrationComplete}
+          />
+        </Suspense>
+      ) : isAdmin && isDesktop && syncSubTab === "upload_pdfs" ? (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando importador em lote de laudos PDF...
+            </div>
+          }
+        >
+          <PdfBatchUploadTab
+            gasUrl={gasBackupUrl || DEFAULT_GAS_URL}
+            areas={areas}
+            selosReferencia={selosReferencia}
+            isOnline={syncStatus.online}
+            onRefreshData={onMigrationComplete}
           />
         </Suspense>
       ) : isAdmin && isDesktop && syncSubTab === "padronizar_selos" ? (
@@ -744,7 +831,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
-                disabled={testingGas || migrating || !syncStatus.online}
+                disabled={testingGas || migrating || pushingToSheets || !syncStatus.online}
                 onClick={() => void handleTestGasConnection()}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5"
               >
@@ -753,7 +840,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={migrating || !supabaseReady || !syncStatus.online}
+                disabled={pushingToSheets || migrating || !supabaseReady || !syncStatus.online}
+                onClick={() => void handlePushSupabaseToGoogleSheets()}
+                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
+              >
+                <UploadCloud className={`w-3.5 h-3.5 shrink-0 ${pushingToSheets ? "animate-pulse" : ""}`} />
+                <span>
+                  {pushingToSheets
+                    ? "Corrigindo Planilha..."
+                    : "Corrigir Planilha Google (Supabase prevalece)"}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
                 onClick={() => void runGoogleSheetsImport(true)}
                 className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
               >
@@ -770,7 +870,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5"
               >
                 {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.10"}</span>
+                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.11"}</span>
               </button>
               <button
                 type="button"
@@ -778,7 +878,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
               >
                 <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-                <span>Baixar .gs (v2.10)</span>
+                <span>Baixar .gs (v2.11)</span>
               </button>
               <button
                 type="button"
@@ -808,8 +908,37 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           )}
 
           <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
-            <strong>Regra de autoridade:</strong> O Aplicativo e o Supabase têm autoridade sobre finalizações, datas e pendências feitas em campo. Clicar em <strong>Atualizar App pela Planilha Google (Oficial)</strong> apenas adiciona novos selos ou preenche conclusões que ainda estavam em aberto, sem apagar dados salvos em campo.
+            <strong>Regra de autoridade:</strong> O Supabase e os uploads em Excel têm prioridade total sobre a Planilha Google. Em divergências, o <strong>Supabase prevalece</strong>; clique em <strong>Corrigir Planilha Google (Supabase prevalece)</strong> para alinhar a aba Selos/Áreas e atualizar/criar automaticamente todas as abas <strong>&quot;Local - ...&quot;</strong>.
           </p>
+
+          {pushSheetsProgress && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-slate-900 shrink-0" />
+              <span>{pushSheetsProgress}</span>
+            </div>
+          )}
+
+          {pushSheetsError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              {pushSheetsError}
+            </div>
+          )}
+
+          {pushSheetsSummary && (
+            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+              <div className="font-bold">
+                Planilha Google corrigida pelo Supabase ({pushSheetsSummary.versaoScript || "v2.11"}):
+              </div>
+              <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                <div>Selos corrigidos: {pushSheetsSummary.stats.selosUpdated}</div>
+                <div>Selos criados: {pushSheetsSummary.stats.selosCreated}</div>
+                <div>Selos removidos: {pushSheetsSummary.stats.selosDeleted}</div>
+                <div>Áreas atualizadas: {pushSheetsSummary.stats.areasUpdated + pushSheetsSummary.stats.areasCreated}</div>
+                <div>Abas Local atualizadas: {pushSheetsSummary.stats.locationTabsSynced}</div>
+                <div>Novas abas Local criadas: {pushSheetsSummary.stats.locationTabsCreated}</div>
+              </div>
+            </div>
+          )}
 
           {!showSheetsConfig && migrationProgress && (
             <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
@@ -933,7 +1062,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   onClick={() => setShowRawScript((prev) => !prev)}
                   className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
                 >
-                  {showRawScript ? "Ocultar código v2.10" : "Ver e selecionar código v2.10"}
+                  {showRawScript ? "Ocultar código v2.11" : "Ver e selecionar código v2.11"}
                 </button>
               </div>
 
@@ -944,7 +1073,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   </p>
                   <textarea
                     readOnly
-                    value={rawScriptCode || "Carregando código v2.10..."}
+                    value={rawScriptCode || "Carregando código v2.11..."}
                     onFocus={(e) => e.currentTarget.select()}
                     onClick={(e) => e.currentTarget.select()}
                     rows={8}

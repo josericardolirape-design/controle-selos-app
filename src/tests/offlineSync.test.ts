@@ -61,9 +61,11 @@ import {
   sanitizeExternalUrl,
 } from "../services/checklistClient";
 import {
+  auditSeloOrigemAndDuplicates,
   buildCatalogoUnitPriceMap,
   buildSelosFinancialSummaries,
   computeRowFinancialBreakdown,
+  getServicoOrigemInfo,
   isRowAppAdded,
 } from "../utils/servicosFinancials";
 import { buildServicosReportWorkbook } from "../utils/servicosReportExcel";
@@ -77,7 +79,12 @@ import {
   deleteEntireAreaDirect,
   deletePoligonalOrAreaDirect,
 } from "../services/bulkPrevistosSync";
-import { mergeOfficialSheetSeloWithServer } from "../services/sheetsImporter";
+import {
+  buildSupabaseReconcilePayload,
+  mergeOfficialSheetSeloWithServer,
+  pushSupabaseAuthorityToGoogleSheets,
+} from "../services/sheetsImporter";
+import { syncVerifiedExcelRowsToSupabase } from "../services/excelBatchSync";
 import { buildRecoverableSealDiffs } from "../services/fieldRecovery";
 import { deleteOrphanServicos, reassignOrphanServicos } from "../services/orphanServicosFix";
 import {
@@ -85,6 +92,8 @@ import {
   filterAndSortFinalizedSelos,
   subtractDaysIso,
 } from "../utils/sealListFilter";
+import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../utils/pdfLinks";
+import { matchPdfBatchToSelos, parsePdfFilenameClues } from "../utils/pdfBatchMatcher";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
@@ -3215,7 +3224,441 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(editedSummaries[0].valorFinalCalculadoTotal).toBe(2100);
     expect(editedSummaries[0].itensAlterados).toHaveLength(2);
   });
+
+  it("audita origem mista (Planilha Google + Excel), preserva 3 casas decimais e evita desvio de centavos no Excel", () => {
+    const resolvedArea = parseColunaGWithNucleo("2 — Alto da Bica", "Passarinho", [
+      "Alto da bica - Passarinho",
+    ]);
+    expect(resolvedArea.poligonalTratada).toBe("2");
+    expect(resolvedArea.localizacaoTratada).toBe("Alto da bica - Passarinho");
+
+    const sheetRow: ServicoSeloItem = {
+      id: "sheet-h11-1",
+      rowNumber: 14,
+      colunaG: "2 - Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      proprietario: "Maria das Dores Ramos",
+      colunaI: "H",
+      colunaJ: "11",
+      seloConcatenado: "H11",
+      chaveConcatenada: "2|Alto da bica - Passarinho|H11",
+      colM: { coluna: "M", titulo: "Tipo", valor: "FACHADA", valorFormatado: "FACHADA" },
+      colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+      colP: { coluna: "P", titulo: "Unidade medida", valor: "M2", valorFormatado: "M2" },
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: "1.625", valorFormatado: "1.625" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 15.34, valorFormatado: "R$ 15,34" },
+      valorFinal: 15.34,
+      adicao: 0,
+      adicaoTitulo: "Adição",
+      supressao: 0,
+      supressaoTitulo: "Supressão",
+      dataRegistro: "",
+      logRegistro: "",
+    };
+
+    const excelDupRow: ServicoSeloItem = {
+      ...sheetRow,
+      id: "excel-h11-dup",
+      rowNumber: 0,
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: "7,930", valorFormatado: "7,93" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 74.86, valorFormatado: "R$ 74,86" },
+      valorFinal: 74.86,
+      logRegistro: "[10/12/2026] Admin: Importado via Excel (Laudo_7314.xlsx)",
+    };
+
+    expect(getServicoOrigemInfo(sheetRow).kind).toBe("planilha");
+    expect(getServicoOrigemInfo(excelDupRow).kind).toBe("excel");
+
+    const bdSheet = computeRowFinancialBreakdown(sheetRow);
+    expect(bdSheet.qtdOriginal).toBe(1.625);
+    expect(bdSheet.valorOriginal).toBe(15.34);
+
+    const summaries = buildSelosFinancialSummaries({
+      servicos: [sheetRow, excelDupRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].valorOriginalTotal).toBe(90.2);
+
+    const audit = auditSeloOrigemAndDuplicates(summaries[0]);
+    expect(audit.planilhaCount).toBe(1);
+    expect(audit.planilhaValorOriginal).toBe(15.34);
+    expect(audit.excelCount).toBe(1);
+    expect(audit.excelValorOriginal).toBe(74.86);
+    expect(audit.duplicateExtraCount).toBe(1);
+
+    const wb = buildServicosReportWorkbook({
+      selosSummaries: summaries,
+      somenteQuantidades: false,
+      includeUnaltered: true,
+    });
+    const wsComp = wb.Sheets["Composição por Selo"];
+    // F6 é valor exato sem fórmula ROUND(D*E,2) para evitar desvio de centavos
+    expect(wsComp["F6"]?.v).toBe(15.34);
+    expect(wsComp["F6"]?.f).toBeUndefined();
+    expect(String(wsComp["M6"]?.v)).toContain("Planilha Google (L.14)");
+    expect(String(wsComp["M6"]?.v)).toContain("Possível duplicado");
+    expect(String(wb.Sheets["Resumo da Obra"]["A7"]?.v)).toContain("0 com aditivo");
+  });
+
+  it("faz Supabase prevalecer sobre Planilha Google em divergências e gera payload de correção + abas Local", async () => {
+    // Caso 1: Supabase tem selo em andamento (ou reaberto), enquanto Google diz finalizado -> Supabase prevalece
+    const sheetClosed = {
+      id: "leg-c26",
+      numero_selo: "C26",
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "4",
+      data_inicio: "2026-11-27",
+      data_fim: "2026-12-01",
+      status: "finalizado" as const,
+      pendencia: "Texto antigo da planilha",
+    };
+    const supabaseOpen = {
+      id: "sup-c26",
+      legacy_id: "leg-c26",
+      area_id: "area-ab",
+      numero_selo: "C26",
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "4",
+      data_inicio: "2026-11-27",
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "Pendência atualizada no app",
+    };
+    const mergedOpenWins = mergeOfficialSheetSeloWithServer(sheetClosed, supabaseOpen, "area-ab");
+    expect(mergedOpenWins.unchanged).toBe(true);
+    expect(mergedOpenWins.rowPayload.status).toBe("em_andamento");
+    expect(mergedOpenWins.rowPayload.data_fim).toBeNull();
+    expect(mergedOpenWins.rowPayload.pendencia).toBe("Pendência atualizada no app");
+
+    // Payload de reconciliação separa ativos e excluídos corretamente
+    const reconcilePayload = buildSupabaseReconcilePayload({
+      areas: [{ id: "area-1", legacy_id: null, nome: "Nova Vila", construtora: "Elite" }],
+      poligonais: [
+        { id: "poly-1", legacy_id: null, localizacao: "Nova Vila", poligonal: "2", qtd_selos_previstos: 40 },
+      ],
+      selos: [
+        supabaseOpen,
+        {
+          id: "sup-del",
+          legacy_id: "leg-del",
+          numero_selo: "Z9",
+          localizacao: "Nova Vila",
+          poligonal: "2",
+          data_inicio: "2026-10-01",
+          data_fim: null,
+          status: "em_andamento",
+          pendencia: "",
+          deleted_at: "2026-12-10T10:00:00Z",
+        },
+      ],
+      visitorias: [
+        { id: "v-1", legacy_id: null, localizacao: "Nova Vila", poligonal: "2", efetivo: 5, data_visitoria: "2026-12-10", deleted_at: null },
+        { id: "v-del", legacy_id: "leg-vdel", localizacao: "Nova Vila", poligonal: "2", efetivo: 2, data_visitoria: "2026-12-09", deleted_at: "2026-12-10T10:00:00Z" },
+      ],
+    });
+    expect(reconcilePayload.areas).toHaveLength(1);
+    expect(reconcilePayload.selos).toHaveLength(1);
+    expect(reconcilePayload.deletedSeloLegacyIds).toEqual(["leg-del"]);
+    expect(reconcilePayload.visitorias).toHaveLength(1);
+    expect(reconcilePayload.deletedVistoriaLegacyIds).toEqual(["leg-vdel"]);
+
+    // pushSupabaseAuthorityToGoogleSheets envia para GAS e recebe métricas das abas Local
+    const fakeSupabase = {
+      from: (table: string) => ({
+        select: () => ({
+          range: async (from: number) => {
+            if (from > 0) return { data: [], error: null };
+            if (table === "areas") {
+              return { data: [{ id: "area-1", legacy_id: null, nome: "Nova Vila", construtora: "Elite" }], error: null };
+            }
+            if (table === "poligonais") {
+              return { data: [{ id: "poly-1", legacy_id: null, localizacao: "Nova Vila", poligonal: "2", qtd_selos_previstos: 40 }], error: null };
+            }
+            if (table === "selos") {
+              return { data: [supabaseOpen], error: null };
+            }
+            return { data: [], error: null };
+          },
+        }),
+        update: () => ({
+          eq: () => ({
+            is: async () => ({ error: null }),
+          }),
+        }),
+      }),
+    };
+
+    const res = await pushSupabaseAuthorityToGoogleSheets({
+      supabase: fakeSupabase as never,
+      reconcileFn: async (payload) => {
+        expect(payload.selos[0].numero_selo).toBe("C26");
+        expect(payload.areas[0].nome).toBe("Nova Vila");
+        return {
+          ok: true,
+          versaoScript: "2.11-supabase-local-sync",
+          stats: {
+            areasCreated: 1,
+            areasUpdated: 0,
+            poligonaisCreated: 1,
+            poligonaisUpdated: 0,
+            selosCreated: 0,
+            selosUpdated: 1,
+            selosDeleted: 0,
+            visitoriasCreated: 0,
+            visitoriasUpdated: 0,
+            locationTabsSynced: 5,
+            locationTabsCreated: 1,
+            companyTabsSynced: 1,
+          },
+          legacyMappings: {
+            areas: [{ supabaseId: "area-1", legacyId: "gas-area-1" }],
+            selos: [],
+          },
+        };
+      },
+    });
+    expect(res.stats.locationTabsCreated).toBe(1);
+    expect(res.stats.selosUpdated).toBe(1);
+  });
+
+  it("prioriza Excel enviado pelo admin: ignora duplicidade da Planilha Google e substitui itens antigos mantendo medições de campo", async () => {
+    const matrix: unknown[][] = [
+      ["Laudo", "Data visita", "Titular", "CPF", "Município", "Núcleo", "Poligonal", "Setor", "Quadra", "Unidade", "Lote", "Item", "Tipo de serviço", "Código SINAPI", "Serviço", "Unidade medida", "Quantidade", "Preço unitário", "Valor total"],
+      ["7314", "09/09/2026", "Maria das Dores", "649.555.244-00", "RECIFE", "Passarinho", "2 — Alto da Bica", "2", "H", "11", "13978", "1", "FACHADA", "87905", "CHAPISCO APLICADO EM ALVENARIA", "M²", 7.93, 9.44, 74.86],
+    ];
+    const parsedRows = parseServicosRowsFromMatrix(matrix, "Laudo_7314.xlsx", ["Alto da bica - Passarinho"]);
+    expect(parsedRows).toHaveLength(1);
+
+    const legacySheetRow = {
+      id: "old-sheet-row-id",
+      selo_id: "selo-h11",
+      legacy_row_number: 55,
+      localizacao_tratada: "Alto da bica - Passarinho",
+      poligonal_tratada: "2",
+      selo_concatenado: "H11",
+      coluna_i: "H",
+      coluna_j: "11",
+      proprietario_coluna: "C",
+      col_m_valor: "FACHADA",
+      col_o_valor: "CHAPISCO APLICADO EM ALVENARIA",
+      col_p_titulo: "Unidade medida",
+      col_p_valor: "M²",
+      col_q_titulo: "Quantidade",
+      col_q_valor: "7.93",
+      adicao: 2,
+      supressao: 0,
+      log_registro: "10/12/2026 09:00 | Joao | Adição: 2 | Supressão: 0",
+    };
+
+    // Sem prioridade Excel: bloquearia como duplicado_banco; com ignoreLegacySheetRows: true: entra como novo
+    const withoutPriority = classifyBatchDuplicates(parsedRows, [legacySheetRow], {
+      ignoreLegacySheetRows: false,
+    });
+    expect(withoutPriority.novos).toHaveLength(0);
+    expect(withoutPriority.duplicadosBanco).toHaveLength(1);
+
+    const withPriority = classifyBatchDuplicates(parsedRows, [legacySheetRow], {
+      ignoreLegacySheetRows: true,
+    });
+    expect(withPriority.novos).toHaveLength(1);
+
+    // Ao sincronizar, exclui o registro legado da Planilha Google e preserva Adição = 2 no novo registro Excel
+    const deletedIds: string[] = [];
+    const upsertedPayloads: Array<Record<string, unknown>> = [];
+    const fakeSupabase = {
+      from: () => ({
+        delete: () => ({
+          in: async (_col: string, ids: string[]) => {
+            deletedIds.push(...ids);
+            return { error: null };
+          },
+        }),
+        upsert: (rows: Array<Record<string, unknown>>) => {
+          upsertedPayloads.push(...rows);
+          return {
+            select: async () => ({
+              data: rows.map((r) => ({ id: r.id })),
+              error: null,
+            }),
+          };
+        },
+      }),
+    };
+
+    const syncRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: fakeSupabase as never,
+      rows: withPriority.novos,
+      responsavel: "Admin",
+      selosReferencia: [
+        {
+          id: "selo-h11",
+          numero_selo: "H11",
+          localizacao: "Alto da bica - Passarinho",
+          poligonal: "2",
+          data_inicio: "2026-10-01",
+          data_fim: null,
+          status: "em_andamento",
+          pendencia: "",
+        },
+      ],
+      replaceLegacySheetRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [legacySheetRow],
+    });
+
+    expect(syncRes.replacedLegacyCount).toBe(1);
+    expect(syncRes.preservedMeasurementsCount).toBe(1);
+    expect(syncRes.insertedCount).toBe(1);
+    expect(deletedIds).toEqual(["old-sheet-row-id"]);
+    expect(upsertedPayloads[0].adicao).toBe(2);
+    // Saldo = 7.93 + 2 = 9.93 * 9.44 = 93.74
+    expect(upsertedPayloads[0].valor_final).toBe(93.74);
+  });
+
+  it("normaliza links do Google Drive para abertura leve no celular e bloqueia URLs inseguras", () => {
+    expect(
+      extractGoogleDriveFileId("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view?usp=drivesdk"),
+    ).toBe("1AbCdEfGhIjKlMnOpQrStUv");
+    expect(
+      buildOptimizedPdfOpenUrl("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUv"),
+    ).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view");
+    expect(
+      buildOptimizedPdfOpenUrl("https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUv"),
+    ).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view");
+    expect(buildOptimizedPdfOpenUrl("https://exemplo.com/laudos/a14.pdf")).toBe(
+      "https://exemplo.com/laudos/a14.pdf",
+    );
+    expect(buildOptimizedPdfOpenUrl("javascript:alert(1)")).toBeNull();
+  });
+
+  it("cruza PDFs em lote pelo código QC/selo, subpasta, poligonal e titular ignorando CPF", () => {
+    const clues = parsePdfFilenameClues(
+      "QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
+      "Passarinho/QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
+    );
+    expect(clues.primarySealCodesNorm).toContain("u26");
+    expect(clues.secondarySealCodesNorm).not.toContain("08957836497");
+    expect(clues.textTokens).toContain("maria");
+    expect(clues.textTokens).toContain("silva");
+
+    const selos: SeloItem[] = [
+      {
+        id: "selo-u26-passarinho",
+        numero_selo: "U26",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-09-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-u26-brejo",
+        numero_selo: "U26",
+        localizacao: "Brejo da Guabiraba",
+        poligonal: "1",
+        data_inicio: "2026-09-05",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-a14",
+        numero_selo: "A14",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-08-12",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "Forro PVC",
+        laudo_pdf_url: "https://drive.google.com/file/d/1ExistingPdfId12345/view",
+      },
+      {
+        id: "selo-104",
+        numero_selo: "104",
+        localizacao: "Singapura",
+        poligonal: "3",
+        data_inicio: "2026-09-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const servicosTitulares = [
+      {
+        selo_id: "selo-u26-passarinho",
+        localizacaoTratada: "Alto da bica - Passarinho",
+        poligonalTratada: "2",
+        chaveConcatenada: "alto da bica passarinho::2::u26",
+        proprietario: "Maria dos Dores da Silva",
+        colunaI: "U",
+        colunaJ: "26",
+      },
+      {
+        selo_id: "selo-u26-brejo",
+        localizacaoTratada: "Brejo da Guabiraba",
+        poligonalTratada: "1",
+        chaveConcatenada: "brejo da guabiraba::1::u26",
+        proprietario: "Jose Carlos Pereira",
+        colunaI: "U",
+        colunaJ: "26",
+      },
+    ];
+
+    const matched = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-1",
+          fileName: "QC_U26_LE_08957836497_Maria_dos_Dores_da_Silva.pdf",
+        },
+        {
+          id: "pdf-2",
+          fileName: "U26.pdf",
+        },
+        {
+          id: "pdf-3",
+          fileName: "Selo A14.pdf",
+        },
+        {
+          id: "pdf-4",
+          fileName: "Poligonal 3 - 104 - Joao.pdf",
+          relativePath: "Singapura/Poligonal 3 - 104 - Joao.pdf",
+        },
+        {
+          id: "pdf-5",
+          fileName: "documento_aleatorio.pdf",
+        },
+      ],
+      selos,
+      servicos: servicosTitulares,
+    });
+
+    // pdf-1 desambiguado pelo titular Maria dos Dores da Silva -> Alto da bica - Passarinho
+    expect(matched[0].status).toBe("matched");
+    expect(matched[0].matchedSelo?.id).toBe("selo-u26-passarinho");
+    expect(matched[0].matchedTitular).toBe("Maria dos Dores da Silva");
+
+    // pdf-2 ("U26.pdf" sem pista de área ou titular) fica ambíguo entre as 2 áreas
+    expect(matched[1].status).toBe("ambiguous");
+    expect(matched[1].matchedSelo).toBeNull();
+    expect(matched[1].candidates).toHaveLength(2);
+
+    // pdf-3 detecta que Selo A14 já possui PDF salvo
+    expect(matched[2].status).toBe("matched");
+    expect(matched[2].matchedSelo?.id).toBe("selo-a14");
+    expect(matched[2].alreadyHasPdf).toBe(true);
+
+    // pdf-4 cruza selo numérico 104 pela pasta Singapura + Poligonal 3
+    expect(matched[3].status).toBe("matched");
+    expect(matched[3].matchedSelo?.id).toBe("selo-104");
+
+    // pdf-5 sem vínculo fica como unmatched
+    expect(matched[4].status).toBe("unmatched");
+  });
 });
+
 
 
 

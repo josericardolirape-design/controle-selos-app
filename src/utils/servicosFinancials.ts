@@ -6,6 +6,7 @@ import {
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
 import { resolveAreaByLocationName } from "./executiveAnalytics";
+import { parseFlexibleExcelNumber } from "./excelServicosBatch";
 import { deriveUnitPriceFromRow, getItemQtdPrevista, getItemValorFinal } from "./servicosGroup";
 
 export const SELO_TETO_ORCAMENTO = 16200;
@@ -72,6 +73,10 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function round3(n: number): number {
+  return Math.round(n * 1000) / 1000;
+}
+
 function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
 }
@@ -85,15 +90,21 @@ function detectColLayout(item: ServicoSeloItem): {
   const pRaw = String(item.colP?.valorFormatado || item.colP?.valor || "").trim();
   const pTitle = String(item.colP?.titulo || "").toLowerCase();
   const qTitle = String(item.colQ?.titulo || "").toLowerCase();
-  const pVal = parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado);
-  const qVal = parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
+  const qLooksLikeQty = qTitle.includes("quant") || qTitle.includes("qtd");
+  const pLooksLikeUnit = pTitle.includes("unid");
+  const pVal = pLooksLikeUnit
+    ? null
+    : (parseFlexibleExcelNumber(item.colP?.valor ?? item.colP?.valorFormatado) ??
+      parseMoneyValue(item.colP?.valor ?? item.colP?.valorFormatado));
+  const qVal = qLooksLikeQty
+    ? (parseFlexibleExcelNumber(item.colQ?.valor ?? item.colQ?.valorFormatado) ??
+      parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado))
+    : parseMoneyValue(item.colQ?.valor ?? item.colQ?.valorFormatado);
   const qIsQuantity =
-    (pTitle.includes("unid") && (qTitle.includes("quant") || qTitle.includes("qtd"))) ||
+    (pLooksLikeUnit && qLooksLikeQty) ||
     (pVal === null &&
       qVal !== null &&
-      (qTitle.includes("quant") ||
-        qTitle.includes("qtd") ||
-        (!qTitle.includes("total") && !qTitle.includes("valor"))));
+      (qLooksLikeQty || (!qTitle.includes("total") && !qTitle.includes("valor"))));
 
   const unidadeLabel = qIsQuantity && pRaw && pRaw !== "—" && pRaw !== "-" ? pRaw : "";
   return { qIsQuantity, pVal, qVal, unidadeLabel };
@@ -108,7 +119,7 @@ export function isRowAppAdded(row: ServicoSeloItem): boolean {
   }
   if ((row.rowNumber ?? 0) <= 0) {
     const pTitle = String(row.colP?.titulo || "").toLowerCase();
-    const qTitle = String(row.colQ?.titulo || "").toLowerCase();
+    const qTitle = String(itemColQTitle(row)).toLowerCase();
     const hasImportLog = /importado via excel/i.test(log);
     if (
       !hasImportLog &&
@@ -123,8 +134,100 @@ export function isRowAppAdded(row: ServicoSeloItem): boolean {
   return false;
 }
 
+function itemColQTitle(row: ServicoSeloItem): string {
+  return String(row.colQ?.titulo || "");
+}
+
 function hasAppEditLog(row: ServicoSeloItem): boolean {
   return /\|\s*Adi[çc][ãa]o:/i.test(String(row.logRegistro || ""));
+}
+
+export interface ServicoOrigemInfo {
+  kind: "planilha" | "excel" | "app";
+  label: string;
+  detail: string;
+}
+
+export function getServicoOrigemInfo(item: ServicoSeloItem): ServicoOrigemInfo {
+  if (isRowAppAdded(item)) {
+    return {
+      kind: "app",
+      label: "Incluído no app",
+      detail: "Incluído no app",
+    };
+  }
+  if ((item.rowNumber ?? 0) > 0) {
+    return {
+      kind: "planilha",
+      label: `Planilha Google · L.${item.rowNumber}`,
+      detail: `Planilha Google (L.${item.rowNumber})`,
+    };
+  }
+  const log = String(item.logRegistro || "");
+  const importMatch = log.match(/Importado via Excel(?:\s*\(([^)]+)\))?/i);
+  const fileTag = importMatch?.[1]?.trim();
+  return {
+    kind: "excel",
+    label: fileTag ? `Excel · ${fileTag}` : "Importado via Excel",
+    detail: fileTag ? `Excel (${fileTag})` : "Importado via Excel",
+  };
+}
+
+export interface SeloOrigemAudit {
+  planilhaCount: number;
+  planilhaValorOriginal: number;
+  excelCount: number;
+  excelValorOriginal: number;
+  appCount: number;
+  duplicateDescKeys: Set<string>;
+  duplicateExtraCount: number;
+}
+
+export function auditSeloOrigemAndDuplicates(
+  orc: Pick<SeloOrcamentoDetalhado, "itens">,
+): SeloOrigemAudit {
+  let planilhaCount = 0;
+  let planilhaValorOriginal = 0;
+  let excelCount = 0;
+  let excelValorOriginal = 0;
+  let appCount = 0;
+  const descCounts = new Map<string, number>();
+
+  for (const { item, fin } of orc.itens) {
+    const origem = getServicoOrigemInfo(item);
+    if (origem.kind === "planilha") {
+      planilhaCount += 1;
+      planilhaValorOriginal = round2(planilhaValorOriginal + fin.valorOriginal);
+    } else if (origem.kind === "excel") {
+      excelCount += 1;
+      excelValorOriginal = round2(excelValorOriginal + fin.valorOriginal);
+    } else {
+      appCount += 1;
+    }
+    const descNorm = normalizeArea(item.colO?.valorFormatado || "");
+    if (descNorm) {
+      descCounts.set(descNorm, (descCounts.get(descNorm) ?? 0) + 1);
+    }
+  }
+
+  const duplicateDescKeys = new Set<string>();
+  let duplicateExtraCount = 0;
+  for (const [desc, count] of descCounts.entries()) {
+    if (count > 1) {
+      duplicateDescKeys.add(desc);
+      duplicateExtraCount += count - 1;
+    }
+  }
+
+  return {
+    planilhaCount,
+    planilhaValorOriginal,
+    excelCount,
+    excelValorOriginal,
+    appCount,
+    duplicateDescKeys,
+    duplicateExtraCount,
+  };
 }
 
 export function buildCatalogoUnitPriceMap(
@@ -202,7 +305,7 @@ export function resolveSafeUnitPrice(
   const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
   const supressao = Math.max(0, round2(Number(row.supressao ?? 0)));
   const vf = getItemValorFinal(row);
-  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round2(getItemQtdPrevista(row)));
+  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round3(getItemQtdPrevista(row)));
 
   // 1. Para linhas originais no layout [Col P = Qtd, Col Q = Total Inicial], Q / P é exato da composição original
   if (!isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
@@ -280,10 +383,10 @@ export function computeRowFinancialBreakdown(
 ): RowFinancialBreakdown {
   const isAppAdded = isRowAppAdded(row);
   const { qIsQuantity, qVal, unidadeLabel } = detectColLayout(row);
-  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round2(getItemQtdPrevista(row)));
-  const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
-  const supressao = Math.max(0, round2(Number(row.supressao ?? 0)));
-  const qtdFinal = Math.max(0, round2(qtdOriginal + adicao - supressao));
+  const qtdOriginal = isAppAdded ? 0 : Math.max(0, round3(getItemQtdPrevista(row)));
+  const adicao = Math.max(0, round3(Number(row.adicao ?? 0)));
+  const supressao = Math.max(0, round3(Number(row.supressao ?? 0)));
+  const qtdFinal = Math.max(0, round3(qtdOriginal + adicao - supressao));
 
   const unitPrice = resolveSafeUnitPrice(row, catalogoUnitPriceMap);
   const vf = getItemValorFinal(row);

@@ -4,6 +4,7 @@ import {
   normalizeText,
   parseMoneyValue,
 } from "../services/checklistClient";
+import { extractPolyCore } from "./acompanhamentoSelosBatch";
 
 export type DuplicateStatus = "novo" | "duplicado_banco" | "duplicado_lote";
 
@@ -57,18 +58,55 @@ export interface ExcelBatchParseResult {
 }
 
 export interface ExistingServicoFingerprintSource {
+  id?: string;
+  selo_id?: string | null;
+  legacy_row_number?: number | null;
   localizacao_tratada?: string | null;
   poligonal_tratada?: string | null;
   selo_concatenado?: string | null;
   coluna_i?: string | null;
   coluna_j?: string | null;
+  proprietario_coluna?: string | null;
   col_m_valor?: string | null;
   col_o_valor?: string | null;
   col_p_titulo?: string | null;
   col_p_valor?: string | null;
   col_q_titulo?: string | null;
   col_q_valor?: string | null;
+  adicao?: number | null;
+  supressao?: number | null;
+  data_registro?: string | null;
+  log_registro?: string | null;
   import_hash?: string | null;
+}
+
+export interface ClassifyBatchOptions {
+  /** Quando true (padrão de prioridade Excel), ignora linhas vindas da Planilha Google (legacy_row_number > 0). */
+  ignoreLegacySheetRows?: boolean;
+  /** Quando true, permite substituir também envios anteriores do Excel para os mesmos selos deste upload. */
+  replaceExistingExcelOnUploadedSeals?: boolean;
+}
+
+export function buildExcelSealMatchKey(
+  localizacao: string,
+  poligonal: string,
+  selo: string,
+): string {
+  const polyCore = extractPolyCore(poligonal) || normalizeText(poligonal);
+  return `${normalizeArea(localizacao)}::${polyCore}::${normalizeSeal(selo)}`;
+}
+
+export function isLegacySheetSource(row: { legacy_row_number?: number | null }): boolean {
+  return Number(row.legacy_row_number ?? 0) > 0;
+}
+
+export function isAppAddedSource(row: {
+  proprietario_coluna?: string | null;
+  log_registro?: string | null;
+}): boolean {
+  const prop = String(row.proprietario_coluna || "").trim().toUpperCase();
+  const log = String(row.log_registro || "");
+  return prop === "APP" || /servi[cç]o inclu[ií]do no app/i.test(log);
 }
 
 export const SERVICOS_SELOS_HEADERS = [
@@ -207,12 +245,29 @@ export function parseColunaGWithNucleo(
     const lastPart = parts.length > 1 ? parts[parts.length - 1] : afterFirstDash;
 
     let localizacaoG = lastPart || afterFirstDash || nucleoClean;
-    if (knownAreaNames && knownAreaNames.length > 0 && parts.length > 2) {
-      const knownSet = new Set(knownAreaNames.map((n) => normalizeArea(n)).filter(Boolean));
-      if (knownSet.has(normalizeArea(lastPart))) {
-        localizacaoG = lastPart;
-      } else if (knownSet.has(normalizeArea(afterFirstDash))) {
-        localizacaoG = afterFirstDash;
+    if (knownAreaNames && knownAreaNames.length > 0) {
+      const knownMap = new Map<string, string>();
+      for (const name of knownAreaNames) {
+        const norm = normalizeArea(name);
+        if (norm && !knownMap.has(norm)) knownMap.set(norm, name);
+      }
+      if (parts.length > 2) {
+        const matchLast = knownMap.get(normalizeArea(lastPart));
+        const matchAfter = knownMap.get(normalizeArea(afterFirstDash));
+        if (matchLast) {
+          localizacaoG = matchLast;
+        } else if (matchAfter) {
+          localizacaoG = matchAfter;
+        }
+      }
+      if (nucleoClean) {
+        const combinedA = knownMap.get(normalizeArea(`${localizacaoG} - ${nucleoClean}`));
+        const combinedB = knownMap.get(normalizeArea(`${nucleoClean} - ${localizacaoG}`));
+        if (combinedA) {
+          localizacaoG = combinedA;
+        } else if (combinedB) {
+          localizacaoG = combinedB;
+        }
       }
     }
 
@@ -539,16 +594,47 @@ export function parseServicosRowsFromMatrix(
 export function classifyBatchDuplicates(
   parsedRows: ExcelParsedServicoRow[],
   existingRows: ExistingServicoFingerprintSource[],
+  options?: ClassifyBatchOptions,
 ): {
   rows: ExcelParsedServicoRow[];
   novos: ExcelParsedServicoRow[];
   duplicadosBanco: ExcelParsedServicoRow[];
   duplicadosLote: ExcelParsedServicoRow[];
 } {
+  const ignoreLegacy = Boolean(options?.ignoreLegacySheetRows);
+  const replacePrevExcelOnSameSeals = Boolean(options?.replaceExistingExcelOnUploadedSeals);
+
+  const uploadedSealKeys = new Set<string>();
+  if (replacePrevExcelOnSameSeals) {
+    for (const row of parsedRows) {
+      if (row.localizacaoTratada && row.seloConcatenado) {
+        uploadedSealKeys.add(
+          buildExcelSealMatchKey(row.localizacaoTratada, row.poligonalTratada, row.seloConcatenado),
+        );
+      }
+    }
+  }
+
   const existingCounts = new Map<string, number>();
   const existingHashes = new Set<string>();
 
   for (const row of existingRows) {
+    if (ignoreLegacy && isLegacySheetSource(row)) {
+      continue;
+    }
+    if (replacePrevExcelOnSameSeals && !isLegacySheetSource(row) && !isAppAddedSource(row)) {
+      const seloMerged =
+        String(row.selo_concatenado || "").trim() ||
+        `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
+      const rKey = buildExcelSealMatchKey(
+        String(row.localizacao_tratada || ""),
+        String(row.poligonal_tratada || ""),
+        seloMerged,
+      );
+      if (uploadedSealKeys.has(rKey)) {
+        continue;
+      }
+    }
     if (row.import_hash) {
       existingHashes.add(String(row.import_hash));
     }
