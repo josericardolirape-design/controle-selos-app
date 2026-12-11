@@ -14,6 +14,7 @@ import {
   History,
   Layers,
   LogOut,
+  Map as MapIcon,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -46,6 +47,7 @@ import type { ReconcileSupabaseResponse } from "../services/checklistClient";
 import type {
   AreaItem,
   PoligonalItem,
+  RegionMapsMap,
   SeloItem,
   SyncOutboxItem,
   SyncStatusState,
@@ -77,6 +79,20 @@ const PdfBatchUploadTab = lazy(() =>
   })),
 );
 
+const RegionMapManagerTab = lazy(() =>
+  import("./sync/RegionMapManagerTab").then((m) => ({
+    default: m.RegionMapManagerTab,
+  })),
+);
+
+export type SyncSubTabId =
+  | "fila"
+  | "previstos"
+  | "importar_excel"
+  | "upload_pdfs"
+  | "padronizar_selos"
+  | "mapa_regiao";
+
 interface SyncQueueViewProps {
   outbox: SyncOutboxItem[];
   syncStatus: SyncStatusState;
@@ -86,6 +102,9 @@ interface SyncQueueViewProps {
   poligonaisDetalhadas?: PoligonalItem[];
   poligonaisPorArea?: Record<string, string[]>;
   selosReferencia?: SeloItem[];
+  regionMaps?: RegionMapsMap;
+  initialSubTab?: SyncSubTabId | null;
+  initialRegionMapTarget?: { localizacao: string; poligonal: string; nonce?: number } | null;
   onSyncNow: () => Promise<void>;
   onRemoveItem: (clientOpId: string) => Promise<void>;
   onOpenConflictModal: () => void;
@@ -109,6 +128,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   poligonaisDetalhadas = [],
   poligonaisPorArea = {},
   selosReferencia = [],
+  regionMaps = {},
+  initialSubTab = null,
+  initialRegionMapTarget = null,
   onSyncNow,
   onRemoveItem,
   onOpenConflictModal,
@@ -118,9 +140,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   onSignOut,
 }) => {
   const isDesktop = useIsDesktop();
-  const [syncSubTab, setSyncSubTab] = useState<
-    "fila" | "previstos" | "importar_excel" | "upload_pdfs" | "padronizar_selos"
-  >("fila");
+  const [syncSubTab, setSyncSubTab] = useState<SyncSubTabId>(initialSubTab || "fila");
   const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
   const [showSheetsConfig, setShowSheetsConfig] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
@@ -146,6 +166,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [recoveryRestoreSummary, setRecoveryRestoreSummary] =
     useState<FieldRecoveryRestoreSummary | null>(null);
+
+  useEffect(() => {
+    if (initialSubTab) {
+      setSyncSubTab(initialSubTab);
+    }
+  }, [initialSubTab, initialRegionMapTarget?.nonce]);
 
   useEffect(() => {
     if (gasBackupUrl && isValidGasUrl(gasBackupUrl)) {
@@ -470,9 +496,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       </div>
 
-      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões | Qtd. Prevista | Importar Excel | Laudos PDF em Lote | Padronizar Selos */}
+      {/* Navegação interna exclusiva do Administrador no PC: Fila & Conexões | Qtd. Prevista | Importar Excel | Laudos PDF em Lote | Padronizar Selos | Mapa da Região */}
       {isAdmin && isDesktop && (
-        <div className="grid grid-cols-5 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+        <div className="grid grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
           <button
             type="button"
             onClick={() => setSyncSubTab("fila")}
@@ -541,6 +567,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           >
             <GitMerge className="w-4 h-4 text-[#176b4d] shrink-0" />
             <span className="truncate">Padronizar Selos (A2/A02)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSyncSubTab("mapa_regiao")}
+            className={`min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+              syncSubTab === "mapa_regiao"
+                ? "bg-white text-[#176b4d] shadow-sm"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            <MapIcon className="w-4 h-4 text-[#176b4d] shrink-0" />
+            <span className="truncate">Mapa da Região</span>
           </button>
         </div>
       )}
@@ -612,6 +651,26 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           <SealUnificationTab
             selosReferencia={selosReferencia}
             isOnline={syncStatus.online}
+            onRefreshData={onMigrationComplete}
+          />
+        </Suspense>
+      ) : isAdmin && isDesktop && syncSubTab === "mapa_regiao" ? (
+        <Suspense
+          fallback={
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center text-xs text-slate-500">
+              Carregando gerenciador de Mapa da Região...
+            </div>
+          }
+        >
+          <RegionMapManagerTab
+            gasUrl={gasBackupUrl || DEFAULT_GAS_URL}
+            areas={areas}
+            poligonaisDetalhadas={poligonaisDetalhadas}
+            poligonaisPorArea={poligonaisPorArea}
+            selosReferencia={selosReferencia}
+            regionMaps={regionMaps}
+            isOnline={syncStatus.online}
+            initialTarget={initialRegionMapTarget}
             onRefreshData={onMigrationComplete}
           />
         </Suspense>

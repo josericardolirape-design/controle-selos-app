@@ -150,6 +150,7 @@ const INITIAL_CACHE: LocalCacheState = {
   construtoras: [],
   poligonaisPorArea: {},
   pares: [],
+  regionMaps: {},
   selosEmAndamento: [],
   selosTodos: [],
   supportsServicosSelos: true,
@@ -162,6 +163,11 @@ export default function App() {
   const isDesktop = useIsDesktop();
   const supabaseReady = isSupabaseConfigured();
   const [activeTab, setActiveTab] = useState<ActiveTab>("checklist");
+  const [syncRegionMapTarget, setSyncRegionMapTarget] = useState<{
+    localizacao: string;
+    poligonal: string;
+    nonce: number;
+  } | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<Record<ActiveTab, boolean>>({
     checklist: true,
     resumo: false,
@@ -870,6 +876,20 @@ export default function App() {
               isConnected={isOnline && supabaseReady}
               syncVersion={syncVersion}
               canManageCadastrosAndDeletes={canManageAdmin}
+              regionMaps={cache.regionMaps}
+              onOpenRegionMapUpload={
+                canManageAdmin && isDesktop
+                  ? (target) => {
+                      setSyncRegionMapTarget({
+                        localizacao: target.localizacao,
+                        poligonal: target.poligonal,
+                        nonce: Date.now(),
+                      });
+                      setVisitedTabs((prev) => ({ ...prev, sync: true }));
+                      setActiveTab("sync");
+                    }
+                  : undefined
+              }
               onRefreshPoligonais={async () => {}}
               onRefreshSelos={async () => {}}
               onCreateCadastro={handleCreateCadastro}
@@ -974,6 +994,9 @@ export default function App() {
                 selosReferencia={
                   cache.selosTodos && cache.selosTodos.length > 0 ? cache.selosTodos : selosEmAndamento
                 }
+                regionMaps={cache.regionMaps}
+                initialSubTab={syncRegionMapTarget ? "mapa_regiao" : null}
+                initialRegionMapTarget={syncRegionMapTarget}
                 onSyncNow={() => triggerSync(true)}
                 onRemoveItem={async (clientOpId) => {
                   await syncEngine.removeOutboxItem(clientOpId);

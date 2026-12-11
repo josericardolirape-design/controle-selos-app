@@ -41,6 +41,12 @@ import type {
   SyncStatusState,
 } from "../types/checklist";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
+import {
+  REGION_MAPS_CONFIG_KEY,
+  REGION_MAPS_DIRTY_META_KEY,
+  flushPendingRegionMapsToSupabase,
+  parseRegionMapsJson,
+} from "./regionMaps";
 
 export interface SyncRpcResponse {
   ok: boolean;
@@ -88,6 +94,7 @@ export interface RemotePullPayload {
   servicosIncremental?: boolean;
   servicosMaxUpdatedAt?: string | null;
   gas_webapp_url?: string | null;
+  regiao_mapas_json?: string | null;
 }
 
 export interface RemotePullOptions {
@@ -103,6 +110,7 @@ export interface SyncTransport {
     payload: Record<string, unknown>;
   }): Promise<SyncRpcResponse>;
   pullAll(options?: RemotePullOptions): Promise<RemotePullPayload>;
+  flushPendingConfig?(targetDb: ChecklistDexieDB): Promise<void>;
   updateServicoLegacyRowNumber?(id: string, rowNumber: number): Promise<void>;
   updateSeloLegacyId?(id: string, legacyId: string): Promise<void>;
 }
@@ -289,7 +297,7 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
         return rows;
       };
 
-      const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw, gasUrlValue] =
+      const [areasRaw, polysRaw, selosRaw, visitoriasRaw, servicosRaw, appConfigMap] =
         await Promise.all([
           (async () => {
             try {
@@ -345,17 +353,27 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
               );
             }
           })(),
-          (async (): Promise<string | null> => {
+          (async (): Promise<{ gasUrl: string | null; regionMapsJson: string | null }> => {
             try {
               const { data, error } = await client
                 .from("configuracoes_app")
-                .select("value")
-                .eq("key", "gas_webapp_url")
-                .maybeSingle();
-              if (error || !data?.value) return null;
-              return String(data.value).trim() || null;
+                .select("key, value")
+                .in("key", ["gas_webapp_url", REGION_MAPS_CONFIG_KEY]);
+              if (error || !Array.isArray(data)) {
+                return { gasUrl: null, regionMapsJson: null };
+              }
+              let gasUrl: string | null = null;
+              let regionMapsJson: string | null = null;
+              for (const row of data) {
+                if (row.key === "gas_webapp_url" && row.value) {
+                  gasUrl = String(row.value).trim() || null;
+                } else if (row.key === REGION_MAPS_CONFIG_KEY && row.value !== undefined) {
+                  regionMapsJson = row.value !== null ? String(row.value) : null;
+                }
+              }
+              return { gasUrl, regionMapsJson };
             } catch {
-              return null;
+              return { gasUrl: null, regionMapsJson: null };
             }
           })(),
         ]);
@@ -428,8 +446,20 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
         servicos_selos: servicosRaw.map(mapServerServicoSeloRow),
         servicosIncremental: Boolean(servicosUpdatedAfter),
         servicosMaxUpdatedAt,
-        gas_webapp_url: gasUrlValue,
+        gas_webapp_url: appConfigMap.gasUrl,
+        regiao_mapas_json: appConfigMap.regionMapsJson,
       };
+    },
+
+    async flushPendingConfig(targetDb: ChecklistDexieDB) {
+      try {
+        await flushPendingRegionMapsToSupabase({
+          supabase: client,
+          targetDb,
+        });
+      } catch {
+        // mantém flag dirty para tentar novamente no próximo sync
+      }
     },
 
     async updateServicoLegacyRowNumber(id: string, rowNumber: number) {
@@ -990,6 +1020,20 @@ export class OfflineFirstSyncEngine {
           await setMetaValue(this.targetDb, "servicos_last_pulled_at", nextServicosCursor);
         }
 
+        if (payload.regiao_mapas_json !== undefined && payload.regiao_mapas_json !== null) {
+          const hasPendingMaps = await getMetaValue<boolean>(
+            this.targetDb,
+            REGION_MAPS_DIRTY_META_KEY,
+          );
+          if (!hasPendingMaps) {
+            await setMetaValue(
+              this.targetDb,
+              REGION_MAPS_CONFIG_KEY,
+              parseRegionMapsJson(payload.regiao_mapas_json),
+            );
+          }
+        }
+
         const nowIso = new Date().toISOString();
         this.lastSyncedAt = nowIso;
         await setMetaValue(this.targetDb, "last_synced_at", nowIso);
@@ -1025,6 +1069,7 @@ export class OfflineFirstSyncEngine {
     this.emit();
 
     try {
+      await transport.flushPendingConfig?.(this.targetDb);
       const nowMs = Date.now();
       const allOps = await this.targetDb.fila_operacoes.orderBy("created_at").toArray();
       const eligibleOps = allOps.filter((op) => {

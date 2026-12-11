@@ -93,6 +93,14 @@ import {
   subtractDaysIso,
 } from "../utils/sealListFilter";
 import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../utils/pdfLinks";
+import {
+  buildRegionMapKey,
+  isSupportedRegionMapFile,
+  parseRegionMapsJson,
+  removeRegionMapEntry,
+  resolveRegionMap,
+  saveRegionMapLink,
+} from "../services/regionMaps";
 import { matchPdfBatchToSelos, parsePdfFilenameClues } from "../utils/pdfBatchMatcher";
 import {
   auditDatabaseCodeDivergences,
@@ -3858,6 +3866,82 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(dbReport.totalOcorrencias).toBe(2);
     expect(dbReport.byArea.find((a) => a.area === "Brejo da Guabiraba")?.codigoDivergente).toBe(1);
     expect(dbReport.byArea.find((a) => a.area === "Alto da Bica")?.servicosSemSeloApp).toBe(1);
+  });
+
+  it("resolve, persiste e sincroniza Mapa da Região por poligonal ou mapa geral da área", async () => {
+    expect(isSupportedRegionMapFile(new File(["pdf"], "mapa.pdf", { type: "application/pdf" }))).toBe("pdf");
+    expect(isSupportedRegionMapFile(new File(["png"], "mapa.png", { type: "image/png" }))).toBe("image");
+    expect(isSupportedRegionMapFile(new File(["jpg"], "foto.jpg", { type: "image/jpeg" }))).toBe("image");
+    expect(isSupportedRegionMapFile(new File(["txt"], "virus.exe", { type: "application/octet-stream" }))).toBeNull();
+
+    const db = createChecklistDb(`region_maps_${Math.random()}`);
+    const saveRes1 = await saveRegionMapLink({
+      url: "https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUv",
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "Poligonal 2",
+      fileName: "mapa_poly2.pdf",
+      supabase: null,
+      isOnline: false,
+      targetDb: db,
+    });
+    expect(saveRes1.entry.url).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view");
+
+    const saveResGeral = await saveRegionMapLink({
+      url: "https://drive.google.com/file/d/1GeralMapaArea12345/view?usp=sharing",
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "*",
+      fileName: "mapa_geral.png",
+      supabase: null,
+      isOnline: false,
+      targetDb: db,
+    });
+    expect(saveResGeral.entry.key).toBe(buildRegionMapKey("Alto da bica - Passarinho", "*"));
+
+    const snapshot = await loadLocalSnapshot(db);
+    // Match por poligonal numérica equivalente ("2" encontra "Poligonal 2")
+    const matchedPoly2 = resolveRegionMap(
+      snapshot.regionMaps,
+      "Alto da bica - Passarinho",
+      "2",
+    );
+    expect(matchedPoly2?.url).toBe("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view");
+
+    // Fallback para Mapa Geral quando a poligonal não tem mapa próprio
+    const matchedFallback = resolveRegionMap(
+      snapshot.regionMaps,
+      "Alto da bica - Passarinho",
+      "3",
+    );
+    expect(matchedFallback?.url).toBe("https://drive.google.com/file/d/1GeralMapaArea12345/view");
+
+    // Remoção funciona e pull remoto atualiza mapas no Dexie quando não há alteração pendente
+    await removeRegionMapEntry({
+      key: saveRes1.entry.key,
+      supabase: null,
+      isOnline: false,
+      targetDb: db,
+    });
+    const afterRemove = await loadLocalSnapshot(db);
+    expect(
+      resolveRegionMap(afterRemove.regionMaps, "Alto da bica - Passarinho", "2")?.url,
+    ).toBe("https://drive.google.com/file/d/1GeralMapaArea12345/view");
+
+    const parsed = parseRegionMapsJson(
+      JSON.stringify({
+        [buildRegionMapKey("Vasco da Gama", "1")]: {
+          key: buildRegionMapKey("Vasco da Gama", "1"),
+          localizacao: "Vasco da Gama",
+          poligonal: "1",
+          url: "https://drive.google.com/open?id=1VascoPoly1Mapa98765",
+          fileName: "vasco_p1.pdf",
+          fileType: "pdf",
+          updatedAt: "2026-12-11T10:00:00.000Z",
+        },
+      }),
+    );
+    expect(resolveRegionMap(parsed, "Vasco da Gama", "1")?.url).toBe(
+      "https://drive.google.com/file/d/1VascoPoly1Mapa98765/view",
+    );
   });
 });
 

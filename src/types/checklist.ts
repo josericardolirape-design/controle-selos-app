@@ -34,6 +34,18 @@ export interface ParRecente {
   poligonal: string;
 }
 
+export interface RegionMapEntry {
+  key: string;
+  localizacao: string;
+  poligonal: string;
+  url: string;
+  fileName: string;
+  fileType: "pdf" | "image" | "link";
+  updatedAt: string;
+}
+
+export type RegionMapsMap = Record<string, RegionMapEntry>;
+
 export interface SeloItem {
   id: string;
   area_id?: string | null;
@@ -234,6 +246,7 @@ export interface LocalCacheState {
   poligonaisPorArea: Record<string, string[]>;
   poligonaisDetalhadas?: PoligonalItem[];
   pares: ParRecente[];
+  regionMaps?: RegionMapsMap;
   selosEmAndamento: SeloItem[];
   selosTodos?: SeloItem[];
   supportsServicosSelos: boolean | null;

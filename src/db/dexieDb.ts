@@ -9,6 +9,7 @@ import type {
   LocalCacheState,
   ParRecente,
   PoligonalItem,
+  RegionMapsMap,
   ResumoConstrutora,
   ResumoResponse,
   SeloFinalizado,
@@ -215,11 +216,12 @@ export async function setMetaValue(
 }
 
 export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<LocalCacheState> {
-  const [areas, poligonais, selos, paresMeta, lastSyncedAt] = await Promise.all([
+  const [areas, poligonais, selos, paresMeta, regionMapsMeta, lastSyncedAt] = await Promise.all([
     targetDb.areas.toArray(),
     targetDb.poligonais.toArray(),
     targetDb.selos.filter((s) => !s.deleted_at).toArray(),
     getMetaValue<ParRecente[]>(targetDb, "pares_recentes"),
+    getMetaValue<RegionMapsMap>(targetDb, "regiao_mapas_json"),
     getMetaValue<string | null>(targetDb, "last_synced_at"),
   ]);
 
@@ -253,6 +255,7 @@ export async function loadLocalSnapshot(targetDb: ChecklistDexieDB): Promise<Loc
     poligonaisPorArea,
     poligonaisDetalhadas: poligonais,
     pares: Array.isArray(paresMeta) ? paresMeta : [],
+    regionMaps: regionMapsMeta && typeof regionMapsMeta === "object" ? regionMapsMeta : {},
     selosEmAndamento,
     selosTodos: selos,
     supportsServicosSelos: true,

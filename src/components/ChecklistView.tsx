@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   Link2,
+  Map as MapIcon,
   MapPin,
   Minus,
   Plus,
@@ -22,7 +23,15 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { AreaItem, PoligonalItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import { useIsDesktop } from "../hooks/useIsDesktop";
+import { resolveRegionMap } from "../services/regionMaps";
+import type {
+  AreaItem,
+  PoligonalItem,
+  RegionMapsMap,
+  SeloItem,
+  ServicoSeloItem,
+} from "../types/checklist";
 import { db } from "../db/dexieDb";
 import {
   buildLocationActionHref,
@@ -118,6 +127,8 @@ interface ChecklistViewProps {
   onExcluirSelo: (selo: SeloItem) => Promise<void>;
   onSearchFocusChange?: (active: boolean) => void;
   canManageCadastrosAndDeletes?: boolean;
+  regionMaps?: RegionMapsMap;
+  onOpenRegionMapUpload?: (target: { localizacao: string; poligonal: string }) => void;
 }
 
 export const ChecklistView: React.FC<ChecklistViewProps> = ({
@@ -142,7 +153,10 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   onExcluirSelo,
   onSearchFocusChange,
   canManageCadastrosAndDeletes = true,
+  regionMaps = {},
+  onOpenRegionMapUpload,
 }) => {
+  const isDesktop = useIsDesktop();
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
   const [servicosOrcamentoCache, setServicosOrcamentoCache] = useState<ServicoSeloItem[]>([]);
 
@@ -195,6 +209,19 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [finalizadosSort, setFinalizadosSort] = useState<FinalizedSortOrder>("fim-desc");
   const [visibleFinalizedCount, setVisibleFinalizedCount] = useState(20);
   const [seloMsg, setSeloMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [showRegionMapMissingNote, setShowRegionMapMissingNote] = useState(false);
+
+  const resolvedRegionMap = useMemo(
+    () =>
+      selectedLocalizacao
+        ? resolveRegionMap(regionMaps, selectedLocalizacao, selectedPoligonal)
+        : null,
+    [regionMaps, selectedLocalizacao, selectedPoligonal],
+  );
+
+  useEffect(() => {
+    setShowRegionMapMissingNote(false);
+  }, [selectedLocalizacao, selectedPoligonal, resolvedRegionMap?.url]);
 
   // Edit / Finish selo drawer state
   const [activeSeal, setActiveSeal] = useState<SeloItem | null>(null);
@@ -1802,7 +1829,65 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         </span>
                       </button>
                     </div>
+
+                    {resolvedRegionMap ? (
+                      <a
+                        href={resolvedRegionMap.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title={`Abrir Mapa da Região (${resolvedRegionMap.fileName})`}
+                        className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[#176b4d] text-xs font-extrabold tracking-wide inline-flex items-center justify-center gap-2 transition-colors shadow-xs"
+                      >
+                        <MapIcon className="w-4 h-4 shrink-0" />
+                        <span>MAPA DA REGIÃO</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isDesktop && canManageCadastrosAndDeletes && onOpenRegionMapUpload) {
+                            onOpenRegionMapUpload({
+                              localizacao: selectedLocalizacao,
+                              poligonal: selectedPoligonal,
+                            });
+                            return;
+                          }
+                          setShowRegionMapMissingNote((prev) => !prev);
+                        }}
+                        title={
+                          isDesktop && canManageCadastrosAndDeletes
+                            ? "Enviar imagem ou PDF do Mapa da Região em Fila & Sync"
+                            : "Mapa da região ainda não cadastrado"
+                        }
+                        className="w-full sm:w-auto min-h-[44px] px-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-extrabold tracking-wide inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <MapIcon className="w-4 h-4 text-slate-500 shrink-0" />
+                        <span>MAPA DA REGIÃO</span>
+                      </button>
+                    )}
                   </div>
+
+                  {!resolvedRegionMap && showRegionMapMissingNote && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 flex items-center justify-between gap-2">
+                      <span>
+                        Nenhum mapa enviado ainda para{" "}
+                        <strong>
+                          {selectedLocalizacao} ({selectedPoligonal})
+                        </strong>
+                        . O administrador pode enviar a imagem ou PDF no PC pela aba{" "}
+                        <strong>Fila &amp; Sync → Mapa da Região</strong>.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowRegionMapMissingNote(false)}
+                        aria-label="Fechar aviso"
+                        className="text-amber-700 hover:text-amber-950 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
 
                   <p className="text-xs text-slate-500">
                     {sealListTab === "em_andamento"
