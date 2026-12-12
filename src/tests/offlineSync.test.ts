@@ -4289,6 +4289,45 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     // "B4 - Vasco da Gama.pdf" traz CPF de Simone (Gameleira), não do Vasco:
     // trava anticonflito rejeita Vasco (CPF diverge) e vincula/protege contra envio errado
     expect(matchByCpf[1].matchedSelo?.id).not.toBe("selo-b4-vasco");
+
+    // 5. Trava anticonflito contra falso positivo por sobrenomes comuns ("Silva", "Santos")
+    const selosComSobrenomeComum: SeloItem[] = [
+      {
+        id: "selo-b19-vila-arraes",
+        numero_selo: "B19",
+        localizacao: "Vila Arraes",
+        poligonal: "2",
+        data_inicio: "2026-10-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+    const moradoresComSobrenomeComum: MoradorCpfItem[] = [
+      {
+        id: "morador-maria-jose-b19",
+        selo_id: "selo-b19-vila-arraes",
+        localizacao: "Vila Arraes",
+        poligonal: "2",
+        numero_selo: "B19",
+        proprietario: "Maria José da Silva Santos",
+        cpf: "",
+        cpf_digits: "",
+        chave_unica: "vila arraes::2::b19",
+      },
+    ];
+    const falseMatchCheck = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-simone-b4",
+          fileName: "QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+        },
+      ],
+      selos: selosComSobrenomeComum,
+      moradoresCpf: moradoresComSobrenomeComum,
+    });
+    expect(falseMatchCheck[0].status).toBe("unmatched");
+    expect(falseMatchCheck[0].matchedSelo).toBeNull();
   });
 });
 

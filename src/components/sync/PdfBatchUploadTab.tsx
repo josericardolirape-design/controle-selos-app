@@ -184,6 +184,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [moradoresSnapshot, setMoradoresSnapshot] = useState<MoradorCpfItem[]>([]);
   const [missingMoradoresTable, setMissingMoradoresTable] = useState(false);
   const [copiedMoradoresSql, setCopiedMoradoresSql] = useState(false);
+  const [showMoradoresSqlPreview, setShowMoradoresSqlPreview] = useState(false);
   const [titularesLoading, setTitularesLoading] = useState(false);
   const [titularOrigin, setTitularOrigin] = useState<"local" | "supabase">("local");
   const [matches, setMatches] = useState<PdfBatchMatchResult[]>([]);
@@ -1278,6 +1279,38 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   <span>Atualizar titulares e CPFs</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
+                    setCopiedMoradoresSql(true);
+                    window.setTimeout(() => setCopiedMoradoresSql(false), 3000);
+                  } catch {
+                    setShowMoradoresSqlPreview(true);
+                  }
+                }}
+                className="px-2 py-0.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 font-semibold text-amber-900 inline-flex items-center gap-1"
+              >
+                {copiedMoradoresSql ? (
+                  <Check className="w-3 h-3 text-emerald-700" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>
+                  {copiedMoradoresSql
+                    ? "SQL moradores_cpf copiado!"
+                    : "Copiar SQL moradores_cpf (Supabase)"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowMoradoresSqlPreview((v) => !v)}
+                className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 inline-flex items-center gap-1"
+              >
+                <Database className="w-3 h-3 text-slate-600" />
+                <span>{showMoradoresSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
+              </button>
             </div>
             {missingMoradoresTable && (
               <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
@@ -1292,7 +1325,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                       setCopiedMoradoresSql(true);
                       window.setTimeout(() => setCopiedMoradoresSql(false), 3000);
                     } catch {
-                      setCopiedMoradoresSql(false);
+                      setShowMoradoresSqlPreview(true);
                     }
                   }}
                   className="px-2.5 py-1 rounded bg-amber-800 hover:bg-amber-900 text-white font-bold inline-flex items-center gap-1"
@@ -1304,6 +1337,34 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   )}
                   <span>{copiedMoradoresSql ? "SQL copiado!" : "Copiar SQL moradores_cpf"}</span>
                 </button>
+              </div>
+            )}
+            {showMoradoresSqlPreview && (
+              <div className="mt-2 rounded-xl border border-slate-200 bg-slate-900 text-slate-100 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-bold text-amber-300">
+                    Cole no SQL Editor do Supabase e clique em Run:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
+                        setCopiedMoradoresSql(true);
+                        window.setTimeout(() => setCopiedMoradoresSql(false), 3000);
+                      } catch {
+                        setCopiedMoradoresSql(false);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold inline-flex items-center gap-1"
+                  >
+                    {copiedMoradoresSql ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedMoradoresSql ? "Copiado!" : "Copiar tudo"}</span>
+                  </button>
+                </div>
+                <pre className="text-[10px] leading-relaxed overflow-x-auto max-h-48 whitespace-pre-wrap select-all font-mono">
+                  {MORADORES_CPF_SCHEMA_SQL}
+                </pre>
               </div>
             )}
           </div>

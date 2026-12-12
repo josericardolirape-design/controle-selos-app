@@ -118,6 +118,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [cpfSyncBusy, setCpfSyncBusy] = useState(false);
   const [cpfSyncResult, setCpfSyncResult] = useState<MoradoresCpfSyncResult | null>(null);
   const [copiedCpfSql, setCopiedCpfSql] = useState(false);
+  const [showCpfSqlPreview, setShowCpfSqlPreview] = useState(false);
 
   useEffect(() => {
     if (rawParsedRows.length === 0) {
@@ -606,6 +607,32 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               e <strong>X (Log)</strong>, verifique duplicidades contra o aplicativo e sincronize no
               Supabase. Operação exclusiva para Administrador no PC (via Fila &amp; Sync).
             </p>
+            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() => void handleCopyMoradoresCpfSql()}
+                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold inline-flex items-center gap-1"
+              >
+                {copiedCpfSql ? (
+                  <Check className="w-3 h-3 text-emerald-700" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>
+                  {copiedCpfSql
+                    ? "SQL moradores_cpf copiado!"
+                    : "Copiar SQL moradores_cpf (Supabase)"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCpfSqlPreview((v) => !v)}
+                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1"
+              >
+                <Database className="w-3 h-3 text-slate-600" />
+                <span>{showCpfSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
+              </button>
+            </div>
           </div>
           {allRows.length > 0 && (
             <button
@@ -619,6 +646,27 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </button>
           )}
         </div>
+
+        {showCpfSqlPreview && (
+          <div className="rounded-xl border border-slate-200 bg-slate-900 text-slate-100 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-bold text-amber-300">
+                Cole no SQL Editor do Supabase para criar a tabela moradores_cpf:
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyMoradoresCpfSql()}
+                className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold inline-flex items-center gap-1"
+              >
+                {copiedCpfSql ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedCpfSql ? "Copiado!" : "Copiar tudo"}</span>
+              </button>
+            </div>
+            <pre className="text-[10px] leading-relaxed overflow-x-auto max-h-48 whitespace-pre-wrap select-all font-mono">
+              {MORADORES_CPF_SCHEMA_SQL}
+            </pre>
+          </div>
+        )}
 
         <input
           ref={fileInputRef}

@@ -176,6 +176,58 @@ const GENERIC_AREA_WORDS = new Set([
   "santo",
 ]);
 
+const COMMON_SURNAMES = new Set([
+  "silva",
+  "santos",
+  "souza",
+  "sousa",
+  "oliveira",
+  "pereira",
+  "costa",
+  "ferreira",
+  "rodrigues",
+  "almeida",
+  "nascimento",
+  "lima",
+  "araujo",
+  "fernandes",
+  "carvalho",
+  "gomes",
+  "martins",
+  "rocha",
+  "ribeiro",
+  "alves",
+  "monteiro",
+  "mendes",
+  "barros",
+  "freitas",
+  "barbosa",
+  "pinto",
+  "moura",
+  "cavalcanti",
+  "dias",
+  "castro",
+  "campos",
+  "cardoso",
+  "teixeira",
+  "vieira",
+  "moreira",
+  "nunes",
+  "marques",
+  "machado",
+  "lopes",
+  "andrade",
+  "soares",
+  "ramos",
+  "medeiros",
+  "batista",
+  "fonseca",
+  "santana",
+  "correia",
+  "correa",
+  "bezerra",
+]);
+
 function stripPdfExtension(name: string): string {
   return String(name || "").replace(/\.pdf$/i, "").trim();
 }
@@ -874,12 +926,13 @@ function scoreSeloForPdf(
   const ownerCompareTokens = hasExplicitOwner ? ownerTokensInput : clues.textTokens;
   const titularTokens = extractNameTokens(titular);
 
-  let titularMatchedCount = 0;
-  for (const tok of titularTokens) {
-    if (ownerTokenMatches(tok, ownerCompareTokens)) {
-      titularMatchedCount += 1;
-    }
-  }
+  const matchedTitularTokens = titularTokens.filter((tok) =>
+    ownerTokenMatches(tok, ownerCompareTokens),
+  );
+  const titularMatchedCount = matchedTitularTokens.length;
+  const nonCommonSurnameMatches = matchedTitularTokens.filter(
+    (tok) => !COMMON_SURNAMES.has(tok),
+  ).length;
 
   const maxTokenLen = Math.max(
     titularTokens.length,
@@ -890,6 +943,11 @@ function scoreSeloForPdf(
     titularTokens.length >= 1 &&
     ownerCompareTokens.length >= 1 &&
     ownerTokenMatches(titularTokens[0], [ownerCompareTokens[0]]);
+  const firstNamePresent =
+    titularTokens.length >= 1 &&
+    ownerCompareTokens.length >= 1 &&
+    (ownerTokenMatches(titularTokens[0], ownerCompareTokens) ||
+      ownerTokenMatches(ownerCompareTokens[0], titularTokens));
   const firstAndLastMatch =
     titularTokens.length >= 2 &&
     ownerTokenMatches(titularTokens[0], ownerCompareTokens) &&
@@ -897,12 +955,14 @@ function scoreSeloForPdf(
 
   const strongTitularMatch =
     titularTokens.length >= 2 &&
+    (exactCpfMatch || firstNamePresent) &&
     (titularMatchedCount >= 3 || ratio >= 0.75);
   const goodTitularMatch =
     !strongTitularMatch &&
     titularTokens.length >= 2 &&
+    (exactCpfMatch || firstNamePresent) &&
     titularMatchedCount >= 2 &&
-    (ratio >= 0.45 || firstAndLastMatch);
+    (ratio >= 0.45 || firstAndLastMatch || nonCommonSurnameMatches >= 2);
   const exactFullTitularPhrase =
     titularTokens.length >= 2 &&
     titularMatchedCount === titularTokens.length &&
@@ -911,10 +971,11 @@ function scoreSeloForPdf(
   // Trava anticonflito rigorosa quando o PDF traz nome explícito do proprietário (>= 2 palavras) e NÃO houve confirmação por CPF exato
   if (!exactCpfMatch && hasExplicitOwner && titularTokens.length >= 2) {
     const isIncompatibleOwner =
+      !firstNamePresent ||
       titularMatchedCount === 0 ||
       (titularMatchedCount === 1 && !firstAndLastMatch && !firstMatches);
     if (isIncompatibleOwner) {
-      // Nunca vincula PDF de Simone a um selo cujo titular cadastrado é outro proprietário
+      // Nunca vincula PDF de um proprietário a outro selo apenas por sobrenomes comuns (ex.: Silva/Santos)
       return null;
     }
   }

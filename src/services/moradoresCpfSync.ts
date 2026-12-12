@@ -113,7 +113,9 @@ function findBestSeloId(
   return withoutPoly?.id ?? null;
 }
 
-function isMissingMoradoresCpfTableError(errMsg: string): boolean {
+function isMissingMoradoresCpfTableError(errMsg: string, errCode?: string): boolean {
+  const code = String(errCode || "").toUpperCase();
+  if (code === "PGRST205" || code === "42P01") return true;
   const lower = errMsg.toLowerCase();
   return (
     lower.includes("moradores_cpf") &&
@@ -261,7 +263,7 @@ export async function syncMoradoresCpfRegistry(params: {
       .select("id, chave_unica");
 
     if (error) {
-      if (isMissingMoradoresCpfTableError(error.message)) {
+      if (isMissingMoradoresCpfTableError(error.message, error.code)) {
         return {
           totalPrepared: normalizedItems.length,
           withCpfCount,
@@ -340,7 +342,7 @@ export async function loadMoradoresCpfRegistry(params: {
           .range(from, to);
 
         if (error) {
-          if (isMissingMoradoresCpfTableError(error.message)) {
+          if (isMissingMoradoresCpfTableError(error.message, error.code)) {
             missingTable = true;
           }
           break;
