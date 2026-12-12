@@ -162,6 +162,20 @@ export interface ServicoSeloItem {
   _conflict?: boolean;
 }
 
+export interface MoradorCpfItem {
+  id: string;
+  selo_id?: string | null;
+  localizacao: string;
+  poligonal: string;
+  numero_selo: string;
+  proprietario: string;
+  cpf: string;
+  cpf_digits: string;
+  chave_unica: string;
+  origem?: string;
+  updated_at?: string;
+}
+
 export interface ServicoSeloBuscaResponse {
   ok: true;
   aba: string;

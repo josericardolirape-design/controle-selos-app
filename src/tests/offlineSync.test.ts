@@ -107,7 +107,14 @@ import {
   auditUploadedSealPdfs,
   summarizePdfBatchDivergences,
 } from "../utils/pdfDivergenceReport";
-import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
+import { buildMoradoresCpfFromExcelRows } from "../services/moradoresCpfSync";
+import {
+  extractCpfAndOwnerFromFirstPageText,
+  formatCpfDigits,
+  isValidCpfDigits,
+  normalizeCpfDigitsWithPad,
+} from "../utils/pdfFirstPageReader";
+import type { AreaItem, MoradorCpfItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
 
 class InMemoryServerMock implements SyncTransport {
   areas: AreaItem[] = [];
@@ -4110,4 +4117,178 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(driveMatch[0].status).toBe("matched");
     expect(driveMatch[0].matchedSelo?.id).toBe("selo-b4-gameleira-simone");
   });
+
+  it("extrai e valida CPF da 1ª página do PDF, consolida cadastro moradores_cpf do Excel e cruza sem conflitos", () => {
+    // 1. Validação Mod-11 e recuperação de zero à esquerda do Excel
+    expect(isValidCpfDigits("52998224725")).toBe(true);
+    expect(isValidCpfDigits("01456789031")).toBe(true);
+    expect(isValidCpfDigits("11111111111")).toBe(false);
+    expect(isValidCpfDigits("52998224720")).toBe(false);
+    expect(normalizeCpfDigitsWithPad("1456789031")).toBe("01456789031");
+    expect(formatCpfDigits("01456789031")).toBe("014.567.890-31");
+
+    // 2. Extração de CPF e nome na 1ª página ignorando telefone de 11 dígitos
+    const page1Sample = `
+      LAUDO DE SERVIÇO HABITACIONAL - ORDEM DE SERVIÇO
+      Telefone: (81) 99876-5432
+      Proprietária: Simone Santos da Silva
+      CPF: 014.567.890-31
+      Localização: Gameleira/Bezerros - Poligonal 3
+    `;
+    const extracted = extractCpfAndOwnerFromFirstPageText(page1Sample);
+    expect(extracted.cpfDigits).toBe("01456789031");
+    expect(extracted.cpfFormatted).toBe("014.567.890-31");
+    expect(extracted.ownerName).toBe("Simone Santos da Silva");
+
+    // 3. Consolidação enxuta de moradores_cpf a partir de múltiplas linhas do Excel para o mesmo selo
+    const selos: SeloItem[] = [
+      {
+        id: "selo-b4-gameleira",
+        numero_selo: "B4",
+        localizacao: "Gameleira/Bezerros",
+        poligonal: "3",
+        data_inicio: "2026-10-05",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-b4-vasco",
+        numero_selo: "B4",
+        localizacao: "Vasco da Gama",
+        poligonal: "1",
+        data_inicio: "2026-10-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const excelRows = [
+      {
+        sourceFile: "gameleira_b4.xlsx",
+        sourceRow: 2,
+        laudo: "1001",
+        dataVisita: "10/10/2026",
+        titular: "Simone",
+        cpf: "",
+        municipio: "Bezerros",
+        nucleo: "Gameleira/Bezerros",
+        colunaG: "3 - Gameleira/Bezerros",
+        poligonalTratada: "3",
+        localizacaoTratada: "Gameleira/Bezerros",
+        setor: "Q",
+        quadra: "B",
+        unidade: "4",
+        seloConcatenado: "B4",
+        lote: "1",
+        itemNumero: "1",
+        tipoServico: "PISO",
+        codigoSinapi: "100",
+        servico: "PISO CERÂMICO",
+        unidadeMedida: "M2",
+        quantidade: 10,
+        precoUnitario: 50,
+        valorTotal: 500,
+        adicao: 0,
+        supressao: 0,
+        saldo: 10,
+        valorFinal: 500,
+        logAlteracao: "",
+        baseKey: "k1",
+        fileOccurrenceIndex: 1,
+        importHash: "h1",
+        duplicateStatus: "novo" as const,
+      },
+      {
+        sourceFile: "gameleira_b4.xlsx",
+        sourceRow: 3,
+        laudo: "1001",
+        dataVisita: "10/10/2026",
+        titular: "Simone Santos da Silva",
+        cpf: "1456789031",
+        municipio: "Bezerros",
+        nucleo: "Gameleira/Bezerros",
+        colunaG: "3 - Gameleira/Bezerros",
+        poligonalTratada: "3",
+        localizacaoTratada: "Gameleira/Bezerros",
+        setor: "Q",
+        quadra: "B",
+        unidade: "4",
+        seloConcatenado: "B4",
+        lote: "1",
+        itemNumero: "2",
+        tipoServico: "PINTURA",
+        codigoSinapi: "101",
+        servico: "PINTURA LÁTEX",
+        unidadeMedida: "M2",
+        quantidade: 20,
+        precoUnitario: 25,
+        valorTotal: 500,
+        adicao: 0,
+        supressao: 0,
+        saldo: 20,
+        valorFinal: 500,
+        logAlteracao: "",
+        baseKey: "k2",
+        fileOccurrenceIndex: 1,
+        importHash: "h2",
+        duplicateStatus: "novo" as const,
+      },
+    ];
+
+    const moradores = buildMoradoresCpfFromExcelRows(excelRows, selos);
+    expect(moradores).toHaveLength(1);
+    expect(moradores[0].selo_id).toBe("selo-b4-gameleira");
+    expect(moradores[0].cpf_digits).toBe("01456789031");
+    expect(moradores[0].cpf).toBe("014.567.890-31");
+    expect(moradores[0].proprietario).toBe("Simone Santos da Silva");
+
+    const extraMoradores: MoradorCpfItem[] = [
+      ...moradores,
+      {
+        id: "morador-vasco-b4",
+        selo_id: "selo-b4-vasco",
+        localizacao: "Vasco da Gama",
+        poligonal: "1",
+        numero_selo: "B4",
+        proprietario: "João Carlos Ferreira",
+        cpf: "529.982.247-25",
+        cpf_digits: "52998224725",
+        chave_unica: "vasco da gama::1::b4",
+      },
+    ];
+
+    // 4. PDF genérico sem código de selo no nome cruza exato pelo CPF extraído da 1ª página
+    //    e PDF com CPF diferente do cadastrado é bloqueado pela trava anticonflito por CPF
+    const matchByCpf = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-generico-simone",
+          fileName: "ordem_servico_digitalizada_01.pdf",
+          pdfContentCpf: extracted.cpfDigits,
+          pdfContentOwner: extracted.ownerName,
+          pdfPage1Status: "cpf_encontrado",
+        },
+        {
+          id: "pdf-conflito-cpf",
+          fileName: "B4 - Vasco da Gama.pdf",
+          pdfContentCpf: "01456789031",
+          pdfPage1Status: "cpf_encontrado",
+        },
+      ],
+      selos,
+      moradoresCpf: extraMoradores,
+    });
+
+    expect(matchByCpf[0].status).toBe("matched");
+    expect(matchByCpf[0].matchedSelo?.id).toBe("selo-b4-gameleira");
+    expect(matchByCpf[0].matchedCpf).toBe("014.567.890-31");
+    expect(matchByCpf[0].effectiveCpfOrigin).toBe("primeira_pagina");
+
+    // "B4 - Vasco da Gama.pdf" traz CPF de Simone (Gameleira), não do Vasco:
+    // trava anticonflito rejeita Vasco (CPF diverge) e vincula/protege contra envio errado
+    expect(matchByCpf[1].matchedSelo?.id).not.toBe("selo-b4-vasco");
+  });
 });
+

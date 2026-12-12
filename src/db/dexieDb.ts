@@ -7,6 +7,7 @@ import {
 import type {
   AreaItem,
   LocalCacheState,
+  MoradorCpfItem,
   ParRecente,
   PoligonalItem,
   RegionMapsMap,
@@ -57,6 +58,12 @@ export interface ServicoSeloRecord extends ServicoSeloItem {
   updated_at: string;
 }
 
+export interface MoradorCpfRecord extends MoradorCpfItem {
+  localizacao_normalizada: string;
+  poligonal_normalizada: string;
+  numero_selo_normalizado: string;
+}
+
 export interface MetaRecord {
   key: string;
   value: unknown;
@@ -68,6 +75,7 @@ export class ChecklistDexieDB extends Dexie {
   selos!: Table<SeloRecord, string>;
   visitorias!: Table<VistoriaRecord, string>;
   servicos_selos!: Table<ServicoSeloRecord, string>;
+  moradores_cpf!: Table<MoradorCpfRecord, string>;
   fila_operacoes!: Table<SyncOutboxItem, string>;
   meta!: Table<MetaRecord, string>;
 
@@ -81,6 +89,19 @@ export class ChecklistDexieDB extends Dexie {
       visitorias: "id, localizacao_normalizada, poligonal_normalizada, data_visitoria, deleted_at",
       servicos_selos:
         "id, legacy_row_number, localizacao_normalizada, poligonal_normalizada, selo_normalizado",
+      fila_operacoes: "client_op_id, status, entity_id, created_at, next_retry_at",
+      meta: "key",
+    });
+    this.version(2).stores({
+      areas: "id, nome_normalizado, construtora, updated_at",
+      poligonais: "id, area_id, localizacao_normalizada, poligonal_normalizada",
+      selos:
+        "id, localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado, status, data_fim, deleted_at",
+      visitorias: "id, localizacao_normalizada, poligonal_normalizada, data_visitoria, deleted_at",
+      servicos_selos:
+        "id, legacy_row_number, localizacao_normalizada, poligonal_normalizada, selo_normalizado",
+      moradores_cpf:
+        "id, chave_unica, cpf_digits, selo_id, localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado",
       fila_operacoes: "client_op_id, status, entity_id, created_at, next_retry_at",
       meta: "key",
     });
@@ -198,6 +219,17 @@ export function toServicoSeloRecord(item: ServicoSeloItem): ServicoSeloRecord {
     poligonal_normalizada: normalizeText(item.poligonalTratada || ""),
     selo_normalizado: normalizeSeal(seloMerged),
     version: item.version ?? 1,
+    updated_at: item.updated_at || new Date().toISOString(),
+  };
+}
+
+export function toMoradorCpfRecord(item: MoradorCpfItem): MoradorCpfRecord {
+  return {
+    ...item,
+    cpf_digits: String(item.cpf_digits || item.cpf || "").replace(/\D/g, ""),
+    localizacao_normalizada: normalizeArea(item.localizacao || ""),
+    poligonal_normalizada: normalizeText(item.poligonal || ""),
+    numero_selo_normalizado: normalizeSeal(item.numero_selo || ""),
     updated_at: item.updated_at || new Date().toISOString(),
   };
 }

@@ -1,9 +1,11 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Database,
   Download,
   FileSpreadsheet,
@@ -14,6 +16,7 @@ import {
   ShieldCheck,
   Trash2,
   UploadCloud,
+  UserCheck,
 } from "lucide-react";
 import { getSupabaseClient } from "../../lib/supabaseClient";
 import { formatCurrencyBRL } from "../../services/checklistClient";
@@ -22,6 +25,12 @@ import {
   loadExistingActiveFingerprints,
   syncVerifiedExcelRowsToSupabase,
 } from "../../services/excelBatchSync";
+import {
+  MORADORES_CPF_SCHEMA_SQL,
+  type MoradoresCpfSyncResult,
+  buildMoradoresCpfFromExcelRows,
+  syncMoradoresCpfRegistry,
+} from "../../services/moradoresCpfSync";
 import {
   type SupabaseStorageSnapshot,
   estimateAdditionalServicosBytes,
@@ -106,6 +115,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
   const [syncResult, setSyncResult] = useState<BatchSyncExecutionResult | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [cpfSyncBusy, setCpfSyncBusy] = useState(false);
+  const [cpfSyncResult, setCpfSyncResult] = useState<MoradoresCpfSyncResult | null>(null);
+  const [copiedCpfSql, setCopiedCpfSql] = useState(false);
 
   useEffect(() => {
     if (rawParsedRows.length === 0) {
@@ -171,6 +183,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
       setSyncError(null);
       setSyncResult(null);
+      setCpfSyncResult(null);
       setVerifyWarning(null);
       setShowErrorsList(false);
       setPreviewPage(1);
@@ -234,6 +247,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setFilesProcessed(0);
     setFilesWithRows(0);
     setSyncResult(null);
+    setCpfSyncResult(null);
     setSyncError(null);
     setVerifyWarning(null);
     setProgressText("");
@@ -268,6 +282,48 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     }
   };
 
+  const moradoresCpfItems = useMemo(
+    () => buildMoradoresCpfFromExcelRows(allRows, selosReferencia, "excel"),
+    [allRows, selosReferencia],
+  );
+
+  const moradoresWithCpfCount = useMemo(
+    () => moradoresCpfItems.filter((m) => m.cpf_digits.length >= 11).length,
+    [moradoresCpfItems],
+  );
+
+  const handleCopyMoradoresCpfSql = async () => {
+    try {
+      await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
+      setCopiedCpfSql(true);
+      window.setTimeout(() => setCopiedCpfSql(false), 3000);
+    } catch {
+      setCopiedCpfSql(false);
+    }
+  };
+
+  const handleSyncMoradoresCpfOnly = async () => {
+    if (moradoresCpfItems.length === 0 || cpfSyncBusy) return;
+    setCpfSyncBusy(true);
+    setSyncError(null);
+    try {
+      const cpfRes = await syncMoradoresCpfRegistry({
+        supabase: isOnline ? supabase : null,
+        items: moradoresCpfItems,
+      });
+      setCpfSyncResult(cpfRes);
+      if (cpfRes.remoteSavedCount > 0) {
+        await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+      }
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : "Falha ao gravar o cadastro de Moradores e CPF.",
+      );
+    } finally {
+      setCpfSyncBusy(false);
+    }
+  };
+
   const handleSyncToSupabase = async () => {
     if (!supabase) {
       setSyncError("Supabase não está configurado neste ambiente.");
@@ -294,17 +350,30 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         replaceExistingExcelRowsForUploadedSeals: substituirExcelAnterior,
         existingSourcesSnapshot: existingSources,
         onProgress: ({ sent, total }) => {
-          const pct = Math.min(100, Math.round((sent / Math.max(1, total)) * 100));
+          const pct = Math.min(95, Math.round((sent / Math.max(1, total)) * 95));
           setProgressPct(pct);
           setProgressText(`Sincronizando ${sent} de ${total} serviços no Supabase...`);
         },
       });
+
+      if (moradoresCpfItems.length > 0) {
+        setProgressPct(97);
+        setProgressText(
+          `Gravando cadastro de ${moradoresCpfItems.length} morador(es) e CPF para cruzamento com PDF...`,
+        );
+        const cpfRes = await syncMoradoresCpfRegistry({
+          supabase,
+          items: moradoresCpfItems,
+        });
+        setCpfSyncResult(cpfRes);
+      }
 
       setSyncResult(res);
       if (res.failedChunks > 0 && res.errorMessage) {
         setSyncError(`Alguns lotes falharam: ${res.errorMessage}`);
       }
       setPhase("done");
+      setProgressPct(100);
       setProgressText("");
       await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
     } catch (err) {
@@ -687,6 +756,42 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </div>
           </div>
         )}
+
+        {cpfSyncResult && (
+          <div
+            className={`rounded-2xl border p-4 flex items-start gap-3 ${
+              cpfSyncResult.missingTable || cpfSyncResult.warning
+                ? "border-amber-300 bg-amber-50/90 text-amber-950"
+                : "border-sky-300 bg-sky-50/85 text-sky-950"
+            }`}
+          >
+            <UserCheck className="w-5 h-5 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-2 flex-1">
+              <p className="font-bold text-sm">
+                Banco de Moradores &amp; CPF:{" "}
+                {cpfSyncResult.remoteSavedCount > 0
+                  ? `${cpfSyncResult.remoteSavedCount} selo(s) gravado(s) no Supabase (${cpfSyncResult.withCpfCount} com CPF)!`
+                  : `${cpfSyncResult.localSavedCount} selo(s) salvo(s) localmente (${cpfSyncResult.withCpfCount} com CPF)`}
+              </p>
+              {cpfSyncResult.warning && <p>{cpfSyncResult.warning}</p>}
+              {cpfSyncResult.missingTable && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-[11px] font-medium">
+                    Para compartilhar a tabela <code className="bg-amber-100 px-1 rounded">public.moradores_cpf</code> com outros computadores no Supabase, execute o SQL abaixo no <strong>SQL Editor</strong> e clique em <strong>Salvar Moradores &amp; CPF</strong> novamente:
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyMoradoresCpfSql()}
+                    className="min-h-[34px] px-3 rounded-lg bg-amber-800 hover:bg-amber-900 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    {copiedCpfSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedCpfSql ? "SQL copiado!" : "Copiar SQL da tabela moradores_cpf"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* 3. Resultado da leitura, prevenção de duplicidade, exportação .xlsx e envio */}
@@ -727,7 +832,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           )}
 
           {/* KPIs do lote */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
               <span className="text-[11px] font-semibold text-slate-500 block">
                 Arquivos processados
@@ -755,7 +860,17 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               </span>
             </div>
 
-            <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3 py-2.5">
+            <div className="rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2.5">
+              <span className="text-[11px] font-semibold text-sky-800 block">
+                Moradores &amp; CPF
+              </span>
+              <span className="text-base font-extrabold text-sky-950 font-mono-tabular">
+                {moradoresWithCpfCount.toLocaleString("pt-BR")} /{" "}
+                {moradoresCpfItems.length.toLocaleString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3 py-2.5 col-span-2 lg:col-span-1">
               <span className="text-[11px] font-semibold text-[#5b21b6] block">
                 Valor final novos (Col W)
               </span>
@@ -839,27 +954,45 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               </label>
             </div>
 
-            <button
-              type="button"
-              disabled={
-                novosRows.length === 0 ||
-                !isOnline ||
-                !supabase ||
-                phase === "syncing" ||
-                phase === "done"
-              }
-              onClick={() => void handleSyncToSupabase()}
-              className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-sm"
-            >
-              <Database className="w-4 h-4" />
-              <span>
-                {phase === "syncing"
-                  ? "Sincronizando..."
-                  : phase === "done"
-                    ? "Sincronizado no Supabase"
-                    : `Sincronizar ${novosRows.length.toLocaleString("pt-BR")} novos no Supabase`}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {moradoresCpfItems.length > 0 && (
+                <button
+                  type="button"
+                  disabled={cpfSyncBusy || phase === "syncing"}
+                  onClick={() => void handleSyncMoradoresCpfOnly()}
+                  className="min-h-[46px] px-4 py-2.5 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-60 text-sky-950 text-xs font-bold flex items-center gap-2"
+                >
+                  <UserCheck className="w-4 h-4 text-sky-700" />
+                  <span>
+                    {cpfSyncBusy
+                      ? "Salvando CPFs..."
+                      : `Salvar Moradores & CPF (${moradoresCpfItems.length.toLocaleString("pt-BR")})`}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={
+                  novosRows.length === 0 ||
+                  !isOnline ||
+                  !supabase ||
+                  phase === "syncing" ||
+                  phase === "done"
+                }
+                onClick={() => void handleSyncToSupabase()}
+                className="min-h-[46px] px-5 py-2.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-sm"
+              >
+                <Database className="w-4 h-4" />
+                <span>
+                  {phase === "syncing"
+                    ? "Sincronizando..."
+                    : phase === "done"
+                      ? "Sincronizado no Supabase"
+                      : `Sincronizar ${novosRows.length.toLocaleString("pt-BR")} novos no Supabase`}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* Filtros e pré-visualização paginada (25 itens/página) */}

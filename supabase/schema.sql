@@ -374,6 +374,38 @@ CREATE TRIGGER trg_servicos_selos_audit
   BEFORE INSERT OR UPDATE ON public.servicos_selos
   FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
 
+-- Cadastro enxuto de Morador + CPF por selo (alimentado pelo upload de Excel e cruzado com PDFs)
+CREATE TABLE IF NOT EXISTS public.moradores_cpf (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  selo_id uuid REFERENCES public.selos(id) ON DELETE SET NULL,
+  localizacao text NOT NULL,
+  localizacao_normalizada text GENERATED ALWAYS AS (public.normalize_area(localizacao)) STORED,
+  poligonal text NOT NULL DEFAULT '',
+  poligonal_normalizada text GENERATED ALWAYS AS (public.normalize_text(poligonal)) STORED,
+  numero_selo text NOT NULL,
+  numero_selo_normalizado text GENERATED ALWAYS AS (public.normalize_seal(numero_selo)) STORED,
+  proprietario text NOT NULL DEFAULT '',
+  cpf text NOT NULL DEFAULT '',
+  cpf_digits text NOT NULL DEFAULT '',
+  chave_unica text NOT NULL UNIQUE,
+  origem text NOT NULL DEFAULT 'excel',
+  version integer NOT NULL DEFAULT 1,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_moradores_cpf_digits
+  ON public.moradores_cpf (cpf_digits) WHERE cpf_digits <> '';
+
+CREATE INDEX IF NOT EXISTS idx_moradores_cpf_busca
+  ON public.moradores_cpf (localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado);
+
+DROP TRIGGER IF EXISTS trg_moradores_cpf_audit ON public.moradores_cpf;
+CREATE TRIGGER trg_moradores_cpf_audit
+  BEFORE INSERT OR UPDATE ON public.moradores_cpf
+  FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
+
 -- ----------------------------------------------------------------------------
 -- 5. Log de idempotência para operações offline (UUID client_op_id)
 -- ----------------------------------------------------------------------------
@@ -428,6 +460,7 @@ ALTER TABLE public.poligonais ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.selos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.visitorias ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.servicos_selos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.moradores_cpf ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sync_operacoes_log ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.configuracoes_app ENABLE ROW LEVEL SECURITY;
 
@@ -536,6 +569,24 @@ CREATE POLICY servicos_selos_update_operator ON public.servicos_selos
 
 DROP POLICY IF EXISTS servicos_selos_delete_admin ON public.servicos_selos;
 CREATE POLICY servicos_selos_delete_admin ON public.servicos_selos
+  FOR DELETE USING (public.is_admin());
+
+-- moradores_cpf
+DROP POLICY IF EXISTS moradores_cpf_select_operator ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_select_operator ON public.moradores_cpf
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS moradores_cpf_insert_admin ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_insert_admin ON public.moradores_cpf
+  FOR INSERT WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS moradores_cpf_update_admin ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_update_admin ON public.moradores_cpf
+  FOR UPDATE USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+DROP POLICY IF EXISTS moradores_cpf_delete_admin ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_delete_admin ON public.moradores_cpf
   FOR DELETE USING (public.is_admin());
 
 -- sync_operacoes_log
@@ -1258,6 +1309,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.selos,
   public.visitorias,
   public.servicos_selos,
+  public.moradores_cpf,
   public.sync_operacoes_log,
   public.configuracoes_app
 TO authenticated;

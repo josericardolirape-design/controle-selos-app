@@ -1,6 +1,11 @@
 import { normalizeArea, normalizeSeal } from "../services/checklistClient";
-import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import type { AreaItem, MoradorCpfItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
+import {
+  formatCpfDigits,
+  normalizeCpfDigitsWithPad,
+  type PdfFirstPageReadStatus,
+} from "./pdfFirstPageReader";
 
 export interface PdfBatchInputFile {
   id: string;
@@ -8,6 +13,9 @@ export interface PdfBatchInputFile {
   relativePath?: string;
   sizeBytes?: number;
   file?: File;
+  pdfContentCpf?: string;
+  pdfContentOwner?: string;
+  pdfPage1Status?: PdfFirstPageReadStatus;
 }
 
 export interface QuadraUnidadeTag {
@@ -75,9 +83,13 @@ export interface PdfBatchMatchResult {
   sizeBytes: number;
   file?: File;
   clues: ParsedPdfFilenameClues;
+  effectiveCpfDigits?: string;
+  effectiveCpfOrigin?: "nome_arquivo" | "primeira_pagina";
+  pdfPage1Status?: PdfFirstPageReadStatus;
   status: PdfBatchMatchStatus;
   matchedSelo: SeloItem | null;
   matchedTitular?: string;
+  matchedCpf?: string;
   candidates: PdfMatchCandidate[];
   score: number;
   matchReasons: string[];
@@ -101,7 +113,19 @@ export type ServicoTitularSource = Pick<
   localizacao_normalizada?: string;
   poligonal_normalizada?: string;
   selo_normalizado?: string;
+  cpf?: string;
 };
+
+export type MoradorCpfSource = Pick<
+  MoradorCpfItem,
+  | "selo_id"
+  | "localizacao"
+  | "poligonal"
+  | "numero_selo"
+  | "proprietario"
+  | "cpf"
+  | "cpf_digits"
+>;
 
 const STOPWORDS = new Set([
   "qc",
@@ -535,6 +559,9 @@ export interface SeloTitularIndex {
   bySeloId: Map<string, string>;
   byComposite: Map<string, string>;
   byPolySealFuzzy: Map<string, Array<{ locNorm: string; owner: string }>>;
+  bySeloIdCpf: Map<string, string>;
+  byCompositeCpf: Map<string, string>;
+  byPolySealFuzzyCpf: Map<string, Array<{ locNorm: string; cpf: string }>>;
 }
 
 function isPlaceholderOwner(owner: string): boolean {
@@ -543,40 +570,49 @@ function isPlaceholderOwner(owner: string): boolean {
 }
 
 /**
- * Indexa o nome do proprietário (titular) por `selo_id` e por chave composta
- * `(localizacao, poligonal, numero_selo)` a partir de `servicos_selos`.
+ * Indexa nome do proprietário (titular) e CPF por `selo_id` e por chave composta
+ * `(localizacao, poligonal, numero_selo)` a partir de `servicos_selos` e `moradores_cpf`.
  */
 export function buildSeloTitularIndex(
   servicos: ServicoTitularSource[],
+  moradoresCpf: MoradorCpfSource[] = [],
 ): SeloTitularIndex {
   const bySeloId = new Map<string, string>();
   const byComposite = new Map<string, string>();
   const byPolySealFuzzy = new Map<string, Array<{ locNorm: string; owner: string }>>();
+  const bySeloIdCpf = new Map<string, string>();
+  const byCompositeCpf = new Map<string, string>();
+  const byPolySealFuzzyCpf = new Map<string, Array<{ locNorm: string; cpf: string }>>();
 
-  for (const row of servicos) {
-    const owner = String(row.proprietario || "").replace(/\s+/g, " ").trim();
-    if (!owner || isPlaceholderOwner(owner)) continue;
+  const indexRecord = (params: {
+    seloId?: string | null;
+    rawLocs: string[];
+    rawPoly: string;
+    sealCandidate: string;
+    rawOwner: string;
+    rawCpf?: string;
+  }) => {
+    const owner = String(params.rawOwner || "").replace(/\s+/g, " ").trim();
+    const validOwner = owner && !isPlaceholderOwner(owner) ? owner : "";
+    const cpfDigits = normalizeCpfDigitsWithPad(params.rawCpf || "");
 
-    if (row.selo_id && !bySeloId.has(row.selo_id)) {
-      bySeloId.set(row.selo_id, owner);
+    if (!validOwner && !cpfDigits) return;
+
+    if (params.seloId) {
+      if (validOwner && !bySeloId.has(params.seloId)) {
+        bySeloId.set(params.seloId, validOwner);
+      }
+      if (cpfDigits && !bySeloIdCpf.has(params.seloId)) {
+        bySeloIdCpf.set(params.seloId, cpfDigits);
+      }
     }
 
-    const polyCore =
-      extractPolyCore(row.poligonal_normalizada || row.poligonalTratada || "") || "";
-    const sealCandidate =
-      row.selo_normalizado ||
-      row.seloConcatenado ||
-      `${row.colunaI || ""}${row.colunaJ || ""}` ||
-      (row.chaveConcatenada ? String(row.chaveConcatenada).split(/::|\|/).pop() : "");
-    const sealNorm = normalizeSeal(sealCandidate || "");
-    if (!sealNorm) continue;
+    const polyCore = extractPolyCore(params.rawPoly || "") || "";
+    const sealNorm = normalizeSeal(params.sealCandidate || "");
+    if (!sealNorm) return;
 
-    const rawLocs = [
-      row.localizacao_normalizada || row.localizacaoTratada || "",
-      row.colunaG || "",
-    ];
     const locVariants: string[] = [];
-    for (const rawLoc of rawLocs) {
+    for (const rawLoc of params.rawLocs) {
       const locNorm = normalizeArea(rawLoc);
       if (locNorm) {
         addUnique(locVariants, locNorm);
@@ -589,31 +625,85 @@ export function buildSeloTitularIndex(
 
     for (const locVariant of locVariants) {
       const compKey = `${locVariant}::${polyCore}::${sealNorm}`;
-      if (!byComposite.has(compKey)) {
-        byComposite.set(compKey, owner);
-      }
       const noPolyKey = `${locVariant}::::${sealNorm}`;
-      if (!byComposite.has(noPolyKey)) {
-        byComposite.set(noPolyKey, owner);
-      }
-
       const polySealKey = `${polyCore}::${sealNorm}`;
-      const listPoly = byPolySealFuzzy.get(polySealKey) || [];
-      if (!listPoly.some((x) => x.locNorm === locVariant && x.owner === owner)) {
-        listPoly.push({ locNorm: locVariant, owner });
-        byPolySealFuzzy.set(polySealKey, listPoly);
+      const anyPolyKey = `::${sealNorm}`;
+
+      if (validOwner) {
+        if (!byComposite.has(compKey)) byComposite.set(compKey, validOwner);
+        if (!byComposite.has(noPolyKey)) byComposite.set(noPolyKey, validOwner);
+
+        const listPoly = byPolySealFuzzy.get(polySealKey) || [];
+        if (!listPoly.some((x) => x.locNorm === locVariant && x.owner === validOwner)) {
+          listPoly.push({ locNorm: locVariant, owner: validOwner });
+          byPolySealFuzzy.set(polySealKey, listPoly);
+        }
+
+        const listAny = byPolySealFuzzy.get(anyPolyKey) || [];
+        if (!listAny.some((x) => x.locNorm === locVariant && x.owner === validOwner)) {
+          listAny.push({ locNorm: locVariant, owner: validOwner });
+          byPolySealFuzzy.set(anyPolyKey, listAny);
+        }
       }
 
-      const anyPolyKey = `::${sealNorm}`;
-      const listAny = byPolySealFuzzy.get(anyPolyKey) || [];
-      if (!listAny.some((x) => x.locNorm === locVariant && x.owner === owner)) {
-        listAny.push({ locNorm: locVariant, owner });
-        byPolySealFuzzy.set(anyPolyKey, listAny);
+      if (cpfDigits) {
+        if (!byCompositeCpf.has(compKey)) byCompositeCpf.set(compKey, cpfDigits);
+        if (!byCompositeCpf.has(noPolyKey)) byCompositeCpf.set(noPolyKey, cpfDigits);
+
+        const listPolyCpf = byPolySealFuzzyCpf.get(polySealKey) || [];
+        if (!listPolyCpf.some((x) => x.locNorm === locVariant && x.cpf === cpfDigits)) {
+          listPolyCpf.push({ locNorm: locVariant, cpf: cpfDigits });
+          byPolySealFuzzyCpf.set(polySealKey, listPolyCpf);
+        }
+
+        const listAnyCpf = byPolySealFuzzyCpf.get(anyPolyKey) || [];
+        if (!listAnyCpf.some((x) => x.locNorm === locVariant && x.cpf === cpfDigits)) {
+          listAnyCpf.push({ locNorm: locVariant, cpf: cpfDigits });
+          byPolySealFuzzyCpf.set(anyPolyKey, listAnyCpf);
+        }
       }
     }
+  };
+
+  for (const m of moradoresCpf) {
+    indexRecord({
+      seloId: m.selo_id ?? null,
+      rawLocs: [m.localizacao || ""],
+      rawPoly: m.poligonal || "",
+      sealCandidate: m.numero_selo || "",
+      rawOwner: m.proprietario || "",
+      rawCpf: m.cpf_digits || m.cpf || "",
+    });
   }
 
-  return { bySeloId, byComposite, byPolySealFuzzy };
+  for (const row of servicos) {
+    const sealCandidate =
+      row.selo_normalizado ||
+      row.seloConcatenado ||
+      `${row.colunaI || ""}${row.colunaJ || ""}` ||
+      (row.chaveConcatenada ? String(row.chaveConcatenada).split(/::|\|/).pop() : "") ||
+      "";
+    indexRecord({
+      seloId: row.selo_id ?? null,
+      rawLocs: [
+        row.localizacao_normalizada || row.localizacaoTratada || "",
+        row.colunaG || "",
+      ],
+      rawPoly: row.poligonal_normalizada || row.poligonalTratada || "",
+      sealCandidate,
+      rawOwner: row.proprietario || "",
+      rawCpf: row.cpf,
+    });
+  }
+
+  return {
+    bySeloId,
+    byComposite,
+    byPolySealFuzzy,
+    bySeloIdCpf,
+    byCompositeCpf,
+    byPolySealFuzzyCpf,
+  };
 }
 
 export function resolveSeloTitular(
@@ -655,16 +745,81 @@ export function resolveSeloTitular(
   return undefined;
 }
 
+export function resolveSeloCpf(
+  selo: SeloItem,
+  index: SeloTitularIndex,
+): string | undefined {
+  const direct = index.bySeloIdCpf.get(selo.id);
+  if (direct) return direct;
+
+  const locNorm = normalizeArea(selo.localizacao);
+  const locNoPrefix = stripLeadingNumberPrefix(locNorm);
+  const polyCore = extractPolyCore(selo.poligonal) || "";
+  const sealNorm = normalizeSeal(selo.numero_selo);
+  if (!sealNorm) return undefined;
+
+  for (const locKey of locNoPrefix && locNoPrefix !== locNorm ? [locNorm, locNoPrefix] : [locNorm]) {
+    const exact =
+      index.byCompositeCpf.get(`${locKey}::${polyCore}::${sealNorm}`) ||
+      index.byCompositeCpf.get(`${locKey}::::${sealNorm}`);
+    if (exact) return exact;
+  }
+
+  const candidateLists = [
+    index.byPolySealFuzzyCpf.get(`${polyCore}::${sealNorm}`) || [],
+    index.byPolySealFuzzyCpf.get(`::${sealNorm}`) || [],
+  ];
+
+  for (const fuzzyList of candidateLists) {
+    for (const entry of fuzzyList) {
+      if (
+        (locNoPrefix && entry.locNorm && (locNoPrefix.includes(entry.locNorm) || entry.locNorm.includes(locNoPrefix))) ||
+        (locNorm && entry.locNorm && (locNorm.includes(entry.locNorm) || entry.locNorm.includes(locNorm)))
+      ) {
+        return entry.cpf;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 function scoreSeloForPdf(
   selo: SeloItem,
   clues: ParsedPdfFilenameClues,
   titular: string | undefined,
+  seloCpf: string | undefined,
+  extra?: {
+    effectiveCpfDigits?: string;
+    effectiveCpfOrigin?: "nome_arquivo" | "primeira_pagina";
+    effectiveOwnerName?: string;
+    effectiveOwnerTokens?: string[];
+  },
 ): PdfMatchCandidate | null {
   const seloNorm = normalizeSeal(selo.numero_selo);
   if (!seloNorm) return null;
 
+  const pdfCpf = extra?.effectiveCpfDigits || "";
+  // Trava anticonflito rigorosa por CPF: se PDF e selo têm CPFs distintos, nunca vincula
+  if (pdfCpf.length === 11 && seloCpf && seloCpf.length === 11 && pdfCpf !== seloCpf) {
+    return null;
+  }
+
+  const exactCpfMatch = Boolean(
+    pdfCpf.length === 11 && seloCpf && seloCpf.length === 11 && pdfCpf === seloCpf,
+  );
+
   let score = 0;
   const reasons: string[] = [];
+
+  if (exactCpfMatch) {
+    score += 260;
+    reasons.push(
+      extra?.effectiveCpfOrigin === "primeira_pagina"
+        ? `CPF 1ª página (${formatCpfDigits(pdfCpf)})`
+        : `CPF exato (${formatCpfDigits(pdfCpf)})`,
+    );
+  }
 
   const isPrimarySealMatch = clues.primarySealCodesNorm.includes(seloNorm);
   const isSecondarySealMatch =
@@ -710,11 +865,13 @@ function scoreSeloForPdf(
     }
   }
 
-  // Cruzamento de titular/proprietário (prioriza o trecho após o 4º separador quando presente)
-  const hasExplicitOwner = clues.extractedOwnerTokens.length >= 2;
-  const ownerCompareTokens = hasExplicitOwner
-    ? clues.extractedOwnerTokens
-    : clues.textTokens;
+  // Cruzamento de titular/proprietário (prioriza o trecho após o 4º separador ou extraído da 1ª página)
+  const ownerTokensInput =
+    extra?.effectiveOwnerTokens && extra.effectiveOwnerTokens.length > 0
+      ? extra.effectiveOwnerTokens
+      : clues.extractedOwnerTokens;
+  const hasExplicitOwner = ownerTokensInput.length >= 2;
+  const ownerCompareTokens = hasExplicitOwner ? ownerTokensInput : clues.textTokens;
   const titularTokens = extractNameTokens(titular);
 
   let titularMatchedCount = 0;
@@ -726,7 +883,7 @@ function scoreSeloForPdf(
 
   const maxTokenLen = Math.max(
     titularTokens.length,
-    hasExplicitOwner ? clues.extractedOwnerTokens.length : titularTokens.length,
+    hasExplicitOwner ? ownerTokensInput.length : titularTokens.length,
   );
   const ratio = maxTokenLen > 0 ? titularMatchedCount / maxTokenLen : 0;
   const firstMatches =
@@ -749,10 +906,10 @@ function scoreSeloForPdf(
   const exactFullTitularPhrase =
     titularTokens.length >= 2 &&
     titularMatchedCount === titularTokens.length &&
-    (!hasExplicitOwner || clues.extractedOwnerTokens.length === titularTokens.length);
+    (!hasExplicitOwner || ownerTokensInput.length === titularTokens.length);
 
-  // Trava anticonflito rigorosa quando o PDF traz nome explícito do proprietário (>= 2 palavras)
-  if (hasExplicitOwner && titularTokens.length >= 2) {
+  // Trava anticonflito rigorosa quando o PDF traz nome explícito do proprietário (>= 2 palavras) e NÃO houve confirmação por CPF exato
+  if (!exactCpfMatch && hasExplicitOwner && titularTokens.length >= 2) {
     const isIncompatibleOwner =
       titularMatchedCount === 0 ||
       (titularMatchedCount === 1 && !firstAndLastMatch && !firstMatches);
@@ -768,13 +925,13 @@ function scoreSeloForPdf(
       score += 20;
     }
     reasons.push(`Titular (${titular})`);
-    if (hasExplicitOwner && isPrimarySealMatch) {
+    if ((hasExplicitOwner || exactCpfMatch) && isPrimarySealMatch) {
       reasons.push(`Localização identificada: ${selo.localizacao} (Pol. ${selo.poligonal})`);
     }
   } else if (goodTitularMatch) {
     score += 100;
     reasons.push(`Titular (${titular})`);
-    if (hasExplicitOwner && isPrimarySealMatch) {
+    if ((hasExplicitOwner || exactCpfMatch) && isPrimarySealMatch) {
       reasons.push(`Localização identificada: ${selo.localizacao} (Pol. ${selo.poligonal})`);
     }
   } else if (
@@ -784,20 +941,23 @@ function scoreSeloForPdf(
   ) {
     score += 55;
     reasons.push(`Titular (${titular})`);
-  } else if (titularMatchedCount === 1 && titularTokens[0] && ownerTokenMatches(titularTokens[0], ownerCompareTokens)) {
+  } else if (
+    titularMatchedCount === 1 &&
+    titularTokens[0] &&
+    ownerTokenMatches(titularTokens[0], ownerCompareTokens)
+  ) {
     score += 20;
     reasons.push(`Nome parcial (${titular})`);
-  } else if (titularTokens.length >= 2 && titularMatchedCount === 0) {
+  } else if (!exactCpfMatch && titularTokens.length >= 2 && titularMatchedCount === 0) {
     const nonAreaClueTokens = clues.textTokens.filter((t) => !areaWordSet.has(t));
     if (nonAreaClueTokens.length >= 2) {
       return null;
     }
   }
 
-  // Se o PDF trouxe nome explícito do proprietário (>= 2 palavras), mas o selo candidato NÃO tem titular
-  // cadastrado em servicos_selos e nem confirmação explícita de área na pasta, mantém pontuação baixa (revisão)
-  // para impedir envio silencioso para localização errada.
-  if (hasExplicitOwner && titularTokens.length === 0 && !areaConfirmed) {
+  // Se o PDF trouxe nome explícito do proprietário (>= 2 palavras) sem confirmação por CPF e sem titular no selo,
+  // mantém pontuação baixa (revisão) para impedir envio silencioso para localização errada.
+  if (!exactCpfMatch && hasExplicitOwner && titularTokens.length === 0 && !areaConfirmed) {
     score = Math.min(score, 62);
     reasons.push("Sem titular indexado neste selo para confirmar");
   }
@@ -808,7 +968,7 @@ function scoreSeloForPdf(
   if (
     !isPrimarySealMatch &&
     !isSecondarySealMatch &&
-    hasTitularSupport &&
+    (hasTitularSupport || exactCpfMatch) &&
     seloTrailingDigits &&
     clues.unitNumberTokens.includes(seloTrailingDigits)
   ) {
@@ -816,8 +976,8 @@ function scoreSeloForPdf(
     reasons.push(`Unidade ${seloTrailingDigits} (${selo.numero_selo})`);
   }
 
-  // Sem código exato de selo: exige apoio suficiente de titular (evita falso positivo só por nome de área)
-  if (!isPrimarySealMatch && !isSecondarySealMatch) {
+  // Sem código exato de selo e sem CPF exato: exige apoio suficiente de titular (evita falso positivo só por nome de área)
+  if (!exactCpfMatch && !isPrimarySealMatch && !isSecondarySealMatch) {
     const allowedSingleWordOwner =
       titularTokens.length === 1 && titularMatchedCount === 1 && titularTokens[0].length >= 4;
     if (!hasTitularSupport && !allowedSingleWordOwner) {
@@ -834,7 +994,7 @@ function scoreSeloForPdf(
 
   // Permite que candidatos de mesmo código sem titular (score 62) apareçam na lista de revisão quando não houver titular confirmado
   if (score < 60) return null;
-  if (score < 70 && !hasExplicitOwner) return null;
+  if (score < 70 && !hasExplicitOwner && !exactCpfMatch) return null;
 
   return {
     selo,
@@ -846,32 +1006,46 @@ function scoreSeloForPdf(
 
 /**
  * Cruza um lote de arquivos PDF com os selos cadastrados no sistema.
- * Disambigua selos repetidos entre obras distintas usando nome do titular/proprietário
- * (`servicos_selos`), unidade numérica (ex.: U26 -> C26), área, poligonal e subpasta.
+ * Disambigua selos repetidos entre obras distintas usando CPF (nome do arquivo ou 1ª página),
+ * nome do titular/proprietário (`moradores_cpf` e `servicos_selos`), unidade numérica, área, poligonal e subpasta.
  */
 export function matchPdfBatchToSelos(params: {
   files: PdfBatchInputFile[];
   selos: SeloItem[];
   areas?: AreaItem[];
   servicos?: ServicoTitularSource[];
+  moradoresCpf?: MoradorCpfSource[];
 }): PdfBatchMatchResult[] {
   const activeSelos = params.selos.filter((s) => !s.deleted_at);
-  const titularIndex = buildSeloTitularIndex(params.servicos || []);
+  const titularIndex = buildSeloTitularIndex(
+    params.servicos || [],
+    params.moradoresCpf || [],
+  );
 
-  // Pré-computa titular e índice invertido por token de titular uma única vez
+  // Pré-computa titular, CPF e índices invertidos uma única vez
   const titularBySeloId = new Map<string, string | undefined>();
+  const cpfBySeloId = new Map<string, string | undefined>();
   const selosByTitularToken = new Map<string, SeloItem[]>();
   const selosByNorm = new Map<string, SeloItem[]>();
+  const selosByCpfDigits = new Map<string, SeloItem[]>();
 
   for (const s of activeSelos) {
     const owner = resolveSeloTitular(s, titularIndex);
+    const seloCpf = resolveSeloCpf(s, titularIndex);
     titularBySeloId.set(s.id, owner);
+    cpfBySeloId.set(s.id, seloCpf);
 
     const key = normalizeSeal(s.numero_selo);
     if (key) {
       const list = selosByNorm.get(key) || [];
       list.push(s);
       selosByNorm.set(key, list);
+    }
+
+    if (seloCpf) {
+      const listCpf = selosByCpfDigits.get(seloCpf) || [];
+      listCpf.push(s);
+      selosByCpfDigits.set(seloCpf, listCpf);
     }
 
     if (owner) {
@@ -888,11 +1062,42 @@ export function matchPdfBatchToSelos(params: {
 
   const initialResults: PdfBatchMatchResult[] = params.files.map((input) => {
     const relativePath = input.relativePath || input.fileName;
-    const clues = parsePdfFilenameClues(input.fileName, relativePath);
+    const baseClues = parsePdfFilenameClues(input.fileName, relativePath);
 
-    // Pool candidato: união de selos com código coincidente E selos com tokens do titular em comum
+    const contentCpfDigits = normalizeCpfDigitsWithPad(input.pdfContentCpf || "");
+    const filenameCpfDigits = normalizeCpfDigitsWithPad(baseClues.extractedCpf || "");
+    const effectiveCpfDigits = contentCpfDigits || filenameCpfDigits || undefined;
+    const effectiveCpfOrigin: "nome_arquivo" | "primeira_pagina" | undefined = contentCpfDigits
+      ? "primeira_pagina"
+      : filenameCpfDigits
+        ? "nome_arquivo"
+        : undefined;
+
+    const effectiveOwnerName = baseClues.extractedOwnerName || input.pdfContentOwner;
+    const effectiveOwnerTokens =
+      baseClues.extractedOwnerTokens.length > 0
+        ? baseClues.extractedOwnerTokens
+        : extractNameTokens(input.pdfContentOwner);
+
+    const clues: ParsedPdfFilenameClues = {
+      ...baseClues,
+      extractedOwnerName: effectiveOwnerName,
+      extractedOwnerTokens: effectiveOwnerTokens,
+      extractedCpf: effectiveCpfDigits || baseClues.extractedCpf,
+    };
+
+    // Pool candidato: união de selos por CPF exato, código coincidente E tokens do titular
     const candidateSealIds = new Set<string>();
     const candidatePool: SeloItem[] = [];
+
+    if (effectiveCpfDigits) {
+      for (const s of selosByCpfDigits.get(effectiveCpfDigits) || []) {
+        if (!candidateSealIds.has(s.id)) {
+          candidateSealIds.add(s.id);
+          candidatePool.push(s);
+        }
+      }
+    }
 
     for (const code of [...clues.primarySealCodesNorm, ...clues.secondarySealCodesNorm]) {
       const matched = selosByNorm.get(code) || [];
@@ -916,7 +1121,12 @@ export function matchPdfBatchToSelos(params: {
 
     const scored: PdfMatchCandidate[] = [];
     for (const s of candidatePool) {
-      const cand = scoreSeloForPdf(s, clues, titularBySeloId.get(s.id));
+      const cand = scoreSeloForPdf(s, clues, titularBySeloId.get(s.id), cpfBySeloId.get(s.id), {
+        effectiveCpfDigits,
+        effectiveCpfOrigin,
+        effectiveOwnerName,
+        effectiveOwnerTokens,
+      });
       if (cand) scored.push(cand);
     }
 
@@ -945,6 +1155,9 @@ export function matchPdfBatchToSelos(params: {
         sizeBytes: input.sizeBytes ?? input.file?.size ?? 0,
         file: input.file,
         clues,
+        effectiveCpfDigits,
+        effectiveCpfOrigin,
+        pdfPage1Status: input.pdfPage1Status,
         status: "unmatched",
         matchedSelo: null,
         candidates: [],
@@ -959,9 +1172,11 @@ export function matchPdfBatchToSelos(params: {
           appCode: "Não encontrado",
           area: inferFolderArea(),
           reason:
-            clues.quadraUnidadeTag
-              ? `PDF usa ${clues.quadraUnidadeTag.rawPair} (selo ${clues.quadraUnidadeTag.quadra}${clues.quadraUnidadeTag.unidade}${clues.extractedOwnerName ? ` · Titular: ${clues.extractedOwnerName}` : ""}), não encontrado com segurança em nenhuma área sem conflito.`
-              : "PDF sem selo correspondente cadastrado (verificar área, código ou titular).",
+            effectiveCpfDigits
+              ? `CPF ${formatCpfDigits(effectiveCpfDigits)} (${effectiveCpfOrigin === "primeira_pagina" ? "lido na 1ª página" : "no nome do arquivo"})${clues.extractedOwnerName ? ` · ${clues.extractedOwnerName}` : ""} não localizado sem conflito nos selos cadastrados.`
+              : clues.quadraUnidadeTag
+                ? `PDF usa ${clues.quadraUnidadeTag.rawPair} (selo ${clues.quadraUnidadeTag.quadra}${clues.quadraUnidadeTag.unidade}${clues.extractedOwnerName ? ` · Titular: ${clues.extractedOwnerName}` : ""}), não encontrado com segurança em nenhuma área sem conflito.`
+                : "PDF sem selo correspondente cadastrado (verificar área, código, CPF ou titular).",
         },
       };
     }
@@ -976,6 +1191,8 @@ export function matchPdfBatchToSelos(params: {
       const isDirectSealMatch =
         clues.primarySealCodesNorm.includes(seloNorm) ||
         clues.secondarySealCodesNorm.includes(seloNorm);
+      const matchedCpfDigits = cpfBySeloId.get(top.selo.id);
+      const matchedCpfFormatted = matchedCpfDigits ? formatCpfDigits(matchedCpfDigits) : undefined;
 
       let divergence: PdfCodeDivergenceInfo;
       if (
@@ -994,6 +1211,12 @@ export function matchPdfBatchToSelos(params: {
         const hadNoCode =
           clues.primarySealCodesNorm.length === 0 &&
           clues.secondarySealCodesNorm.length === 0;
+        const viaCpfHint =
+          effectiveCpfOrigin === "primeira_pagina" && matchedCpfFormatted
+            ? `CPF da 1ª página (${matchedCpfFormatted})`
+            : matchedCpfFormatted
+              ? `CPF (${matchedCpfFormatted})`
+              : null;
         divergence = {
           isDivergent: true,
           category: hadNoCode ? "somente_titular" : "codigo_diferente",
@@ -1001,8 +1224,8 @@ export function matchPdfBatchToSelos(params: {
           appCode: top.selo.numero_selo,
           area: top.selo.localizacao,
           reason: hadNoCode
-            ? `Nome do PDF sem código de selo; vinculado pelo titular (${top.titular || "—"}).`
-            : `Código do arquivo (${clues.rawCodeLabel}) diverge do selo no app (${top.selo.numero_selo}); vinculado pelo titular (${top.titular || "—"}).`,
+            ? `Nome do PDF sem código de selo; vinculado pelo ${viaCpfHint ? `${viaCpfHint} · ` : ""}titular (${top.titular || "—"}).`
+            : `Código do arquivo (${clues.rawCodeLabel}) diverge do selo no app (${top.selo.numero_selo}); vinculado pelo ${viaCpfHint ? `${viaCpfHint} · ` : ""}titular (${top.titular || "—"}).`,
         };
       } else {
         divergence = {
@@ -1022,9 +1245,13 @@ export function matchPdfBatchToSelos(params: {
         sizeBytes: input.sizeBytes ?? input.file?.size ?? 0,
         file: input.file,
         clues,
+        effectiveCpfDigits,
+        effectiveCpfOrigin,
+        pdfPage1Status: input.pdfPage1Status,
         status: "matched",
         matchedSelo: top.selo,
         matchedTitular: top.titular,
+        matchedCpf: matchedCpfFormatted,
         candidates: scored.slice(0, 6),
         score: top.score,
         matchReasons: top.reasons,
@@ -1045,6 +1272,9 @@ export function matchPdfBatchToSelos(params: {
       sizeBytes: input.sizeBytes ?? input.file?.size ?? 0,
       file: input.file,
       clues,
+      effectiveCpfDigits,
+      effectiveCpfOrigin,
+      pdfPage1Status: input.pdfPage1Status,
       status: "ambiguous",
       matchedSelo: null,
       candidates: scored.slice(0, 8),
@@ -1059,8 +1289,8 @@ export function matchPdfBatchToSelos(params: {
         appCode: scored.slice(0, 3).map((c) => c.selo.numero_selo).join(" / "),
         area: candidateAreas.join(" · ") || inferFolderArea(),
         reason: missingOwnerConfirm
-          ? `Selo candidato sem titular '${clues.extractedOwnerName}' indexado em servicos_selos; bloqueado para evitar envio à localização errada.`
-          : `Múltiplos selos possíveis (${scored.length}): falta área/poligonal/titular único para desambiguar.`,
+          ? `Selo candidato sem titular '${clues.extractedOwnerName}' indexado em servicos_selos/moradores_cpf; bloqueado para evitar envio à localização errada.`
+          : `Múltiplos selos possíveis (${scored.length}): falta área/poligonal/CPF/titular único para desambiguar.`,
       },
     };
   });
