@@ -210,6 +210,50 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [visibleFinalizedCount, setVisibleFinalizedCount] = useState(20);
   const [seloMsg, setSeloMsg] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [showRegionMapMissingNote, setShowRegionMapMissingNote] = useState(false);
+  const [armedOsSeloId, setArmedOsSeloId] = useState<string | null>(null);
+  const osArmTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (osArmTimerRef.current !== null) {
+        window.clearTimeout(osArmTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleOsLinkClick = (
+    e: React.MouseEvent<HTMLAnchorElement>,
+    seloId: string,
+  ) => {
+    const isTouchOrMobile =
+      !isDesktop ||
+      (typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches);
+
+    if (!isTouchOrMobile) {
+      return;
+    }
+
+    if (armedOsSeloId === seloId) {
+      if (osArmTimerRef.current !== null) {
+        window.clearTimeout(osArmTimerRef.current);
+        osArmTimerRef.current = null;
+      }
+      setArmedOsSeloId(null);
+      return;
+    }
+
+    e.preventDefault();
+    if (osArmTimerRef.current !== null) {
+      window.clearTimeout(osArmTimerRef.current);
+    }
+    setArmedOsSeloId(seloId);
+    osArmTimerRef.current = window.setTimeout(() => {
+      setArmedOsSeloId((cur) => (cur === seloId ? null : cur));
+      osArmTimerRef.current = null;
+    }, 3000);
+  };
 
   const resolvedRegionMap = useMemo(
     () =>
@@ -1980,11 +2024,22 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         referrerPolicy="no-referrer"
-                                        title="Abrir OS (PDF correspondente ao selo)"
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900 text-[11px] font-bold uppercase whitespace-nowrap transition-colors"
+                                        onClick={(e) => handleOsLinkClick(e, selo.id)}
+                                        title={
+                                          armedOsSeloId === selo.id
+                                            ? "Toque mais uma vez para abrir a OS (PDF)"
+                                            : "Abrir OS (PDF correspondente ao selo)"
+                                        }
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold uppercase whitespace-nowrap transition-colors touch-manipulation ${
+                                          armedOsSeloId === selo.id
+                                            ? "border-amber-500 bg-amber-200 text-amber-950 ring-2 ring-amber-300"
+                                            : "border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900"
+                                        }`}
                                       >
                                         <FileText className="w-3 h-3 shrink-0" />
-                                        <span>OS</span>
+                                        <span>
+                                          {armedOsSeloId === selo.id ? "2º toque: OS" : "OS"}
+                                        </span>
                                         <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
                                       </a>
                                     )}
@@ -2240,11 +2295,22 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         referrerPolicy="no-referrer"
-                                        title="Abrir OS (PDF correspondente ao selo)"
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900 text-[11px] font-bold uppercase whitespace-nowrap transition-colors"
+                                        onClick={(e) => handleOsLinkClick(e, selo.id)}
+                                        title={
+                                          armedOsSeloId === selo.id
+                                            ? "Toque mais uma vez para abrir a OS (PDF)"
+                                            : "Abrir OS (PDF correspondente ao selo)"
+                                        }
+                                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold uppercase whitespace-nowrap transition-colors touch-manipulation ${
+                                          armedOsSeloId === selo.id
+                                            ? "border-amber-500 bg-amber-200 text-amber-950 ring-2 ring-amber-300"
+                                            : "border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900"
+                                        }`}
                                       >
                                         <FileText className="w-3 h-3 shrink-0" />
-                                        <span>OS</span>
+                                        <span>
+                                          {armedOsSeloId === selo.id ? "2º toque: OS" : "OS"}
+                                        </span>
                                         <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
                                       </a>
                                     )}
