@@ -4328,6 +4328,80 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     });
     expect(falseMatchCheck[0].status).toBe("unmatched");
     expect(falseMatchCheck[0].matchedSelo).toBeNull();
+
+    // 6. Selo único no app (ex.: A52 sem titular/CPF cadastrado ainda) vincula automaticamente sem ficar preso em "1 selo possível"
+    const selosUnicoA52: SeloItem[] = [
+      {
+        id: "selo-a52-favela",
+        numero_selo: "A52",
+        localizacao: "Favela de plástico - Corrego Genipapo",
+        poligonal: "1",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-b06-dois-unidos",
+        numero_selo: "B06",
+        localizacao: "Dois unidos I",
+        poligonal: "1",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-b06-eucalipto",
+        numero_selo: "B06",
+        localizacao: "Rua alto do eucalipto",
+        poligonal: "1",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const moradoresDivergenciaNomeArea: MoradorCpfItem[] = [
+      {
+        id: "morador-rita-b06",
+        selo_id: null, // Mesmo sem selo_id pré-vinculado e com "Dois Unidos 1" vs "Dois unidos I"
+        localizacao: "Dois Unidos 1",
+        poligonal: "1",
+        numero_selo: "B6",
+        proprietario: "Rita de Cassia Silva de Arruda",
+        cpf: "093.869.674-21",
+        cpf_digits: "09386967421",
+        chave_unica: "dois unidos 1::1::b6",
+      },
+    ];
+
+    const resUnicoEFuzzy = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-a52-unico",
+          fileName: "QA_U52_LE_09893708443_Jaqueline_Walmeri_Pereira_da_Silva.pdf",
+          pdfContentCpf: "09893708443",
+          pdfPage1Status: "cpf_encontrado",
+        },
+        {
+          id: "pdf-b06-rita",
+          fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf",
+          pdfContentCpf: "09386967421",
+          pdfPage1Status: "cpf_encontrado",
+        },
+      ],
+      selos: selosUnicoA52,
+      moradoresCpf: moradoresDivergenciaNomeArea,
+    });
+
+    expect(resUnicoEFuzzy[0].status).toBe("matched");
+    expect(resUnicoEFuzzy[0].matchedSelo?.id).toBe("selo-a52-favela");
+
+    expect(resUnicoEFuzzy[1].status).toBe("matched");
+    expect(resUnicoEFuzzy[1].matchedSelo?.id).toBe("selo-b06-dois-unidos");
+    expect(resUnicoEFuzzy[1].matchedCpf).toBe("093.869.674-21");
   });
 });
 

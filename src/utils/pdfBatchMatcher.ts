@@ -243,6 +243,61 @@ function stripLeadingNumberPrefix(locNorm: string): string {
   return locNorm.replace(/^\d+\s+/, "").trim();
 }
 
+function normalizeLocationForFuzzy(locNorm: string): string {
+  return locNorm
+    .replace(/\biii\b/g, "3")
+    .replace(/\bii\b/g, "2")
+    .replace(/\biv\b/g, "4")
+    .replace(/\bi\b/g, "1")
+    .replace(/j/g, "g");
+}
+
+function locationsLooselyMatch(locA: string, locB: string): boolean {
+  const normA = normalizeArea(locA);
+  const normB = normalizeArea(locB);
+  if (!normA || !normB) return false;
+
+  const noPrefixA = stripLeadingNumberPrefix(normA);
+  const noPrefixB = stripLeadingNumberPrefix(normB);
+
+  if (
+    normA === normB ||
+    normA.includes(normB) ||
+    normB.includes(normA) ||
+    (noPrefixA && noPrefixB && (noPrefixA.includes(noPrefixB) || noPrefixB.includes(noPrefixA)))
+  ) {
+    return true;
+  }
+
+  const fuzzyA = normalizeLocationForFuzzy(noPrefixA || normA);
+  const fuzzyB = normalizeLocationForFuzzy(noPrefixB || normB);
+  if (fuzzyA === fuzzyB || fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA)) {
+    return true;
+  }
+
+  const tokensA = fuzzyA
+    .split(" ")
+    .filter((w) => w.length >= 3 && !STOPWORDS.has(w) && !GENERIC_AREA_WORDS.has(w));
+  const tokensB = fuzzyB
+    .split(" ")
+    .filter((w) => w.length >= 3 && !STOPWORDS.has(w) && !GENERIC_AREA_WORDS.has(w));
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+
+  const setB = new Set(tokensB);
+  const shared = tokensA.filter((w) => setB.has(w));
+  if (shared.some((w) => w.length >= 5) || shared.length >= 2) {
+    // Evita cruzar obras numeradas diferentes (ex: "Dois Unidos 1" vs "Dois Unidos 2")
+    const numsA = fuzzyA.match(/\b\d+\b/g) || [];
+    const numsB = fuzzyB.match(/\b\d+\b/g) || [];
+    if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 function extractTrailingDigits(codeNorm: string): string {
   const match = String(codeNorm || "").match(/(\d{1,4})[a-z]{0,2}$/i);
   if (!match?.[1]) return "";
@@ -614,6 +669,7 @@ export interface SeloTitularIndex {
   bySeloIdCpf: Map<string, string>;
   byCompositeCpf: Map<string, string>;
   byPolySealFuzzyCpf: Map<string, Array<{ locNorm: string; cpf: string }>>;
+  byCpfDigits: Map<string, MoradorCpfSource[]>;
 }
 
 function isPlaceholderOwner(owner: string): boolean {
@@ -635,6 +691,7 @@ export function buildSeloTitularIndex(
   const bySeloIdCpf = new Map<string, string>();
   const byCompositeCpf = new Map<string, string>();
   const byPolySealFuzzyCpf = new Map<string, Array<{ locNorm: string; cpf: string }>>();
+  const byCpfDigits = new Map<string, MoradorCpfSource[]>();
 
   const indexRecord = (params: {
     seloId?: string | null;
@@ -718,6 +775,12 @@ export function buildSeloTitularIndex(
   };
 
   for (const m of moradoresCpf) {
+    const mCpfDigits = normalizeCpfDigitsWithPad(m.cpf_digits || m.cpf || "");
+    if (mCpfDigits.length === 11) {
+      const list = byCpfDigits.get(mCpfDigits) || [];
+      list.push(m);
+      byCpfDigits.set(mCpfDigits, list);
+    }
     indexRecord({
       seloId: m.selo_id ?? null,
       rawLocs: [m.localizacao || ""],
@@ -755,6 +818,7 @@ export function buildSeloTitularIndex(
     bySeloIdCpf,
     byCompositeCpf,
     byPolySealFuzzyCpf,
+    byCpfDigits,
   };
 }
 
@@ -785,10 +849,7 @@ export function resolveSeloTitular(
 
   for (const fuzzyList of candidateLists) {
     for (const entry of fuzzyList) {
-      if (
-        (locNoPrefix && entry.locNorm && (locNoPrefix.includes(entry.locNorm) || entry.locNorm.includes(locNoPrefix))) ||
-        (locNorm && entry.locNorm && (locNorm.includes(entry.locNorm) || entry.locNorm.includes(locNorm)))
-      ) {
+      if (locationsLooselyMatch(selo.localizacao, entry.locNorm)) {
         return entry.owner;
       }
     }
@@ -824,10 +885,7 @@ export function resolveSeloCpf(
 
   for (const fuzzyList of candidateLists) {
     for (const entry of fuzzyList) {
-      if (
-        (locNoPrefix && entry.locNorm && (locNoPrefix.includes(entry.locNorm) || entry.locNorm.includes(locNoPrefix))) ||
-        (locNorm && entry.locNorm && (locNorm.includes(entry.locNorm) || entry.locNorm.includes(locNorm)))
-      ) {
+      if (locationsLooselyMatch(selo.localizacao, entry.locNorm)) {
         return entry.cpf;
       }
     }
@@ -846,6 +904,7 @@ function scoreSeloForPdf(
     effectiveCpfOrigin?: "nome_arquivo" | "primeira_pagina";
     effectiveOwnerName?: string;
     effectiveOwnerTokens?: string[];
+    totalSelosWithSameCode?: number;
   },
 ): PdfMatchCandidate | null {
   const seloNorm = normalizeSeal(selo.numero_selo);
@@ -1016,11 +1075,18 @@ function scoreSeloForPdf(
     }
   }
 
-  // Se o PDF trouxe nome explícito do proprietário (>= 2 palavras) sem confirmação por CPF e sem titular no selo,
-  // mantém pontuação baixa (revisão) para impedir envio silencioso para localização errada.
+  // Se o PDF trouxe nome explícito do proprietário (>= 2 palavras) sem confirmação por CPF e sem titular no selo:
+  // - Se houver apenas 1 selo com esse código no app inteiro e o código principal coincidiu, vincula como selo único;
+  // - Se existirem 2+ selos com o mesmo código em obras diferentes, mantém em revisão (score 62) para evitar envio errado.
+  const isUniqueSealInApp = (extra?.totalSelosWithSameCode ?? 2) === 1;
   if (!exactCpfMatch && hasExplicitOwner && titularTokens.length === 0 && !areaConfirmed) {
-    score = Math.min(score, 62);
-    reasons.push("Sem titular indexado neste selo para confirmar");
+    if (isPrimarySealMatch && isUniqueSealInApp && !seloCpf) {
+      score = Math.max(score, 92);
+      reasons.push("Selo único no app (sem titular/CPF cadastrado p/ conferir)");
+    } else {
+      score = Math.min(score, 62);
+      reasons.push("Sem titular indexado neste selo para confirmar");
+    }
   }
 
   // Pista complementar de unidade numérica quando o código do arquivo difere na letra da quadra (ex.: U26 <-> C26)
@@ -1151,11 +1217,37 @@ export function matchPdfBatchToSelos(params: {
     const candidateSealIds = new Set<string>();
     const candidatePool: SeloItem[] = [];
 
+    const directMoradorHits = effectiveCpfDigits
+      ? titularIndex.byCpfDigits.get(effectiveCpfDigits) || []
+      : [];
+
     if (effectiveCpfDigits) {
       for (const s of selosByCpfDigits.get(effectiveCpfDigits) || []) {
         if (!candidateSealIds.has(s.id)) {
           candidateSealIds.add(s.id);
           candidatePool.push(s);
+        }
+      }
+      // Fallback direto em moradores_cpf caso o nome da comunidade no Excel difira do nome na planilha RNL2 Lotes
+      for (const mHit of directMoradorHits) {
+        if (mHit.selo_id) {
+          const directSelo = activeSelos.find((s) => s.id === mHit.selo_id);
+          if (directSelo && !candidateSealIds.has(directSelo.id)) {
+            candidateSealIds.add(directSelo.id);
+            candidatePool.push(directSelo);
+          }
+        }
+        const mSealNorm = normalizeSeal(mHit.numero_selo || "");
+        if (mSealNorm) {
+          for (const s of selosByNorm.get(mSealNorm) || []) {
+            if (
+              locationsLooselyMatch(s.localizacao, mHit.localizacao || "") &&
+              !candidateSealIds.has(s.id)
+            ) {
+              candidateSealIds.add(s.id);
+              candidatePool.push(s);
+            }
+          }
         }
       }
     }
@@ -1182,11 +1274,30 @@ export function matchPdfBatchToSelos(params: {
 
     const scored: PdfMatchCandidate[] = [];
     for (const s of candidatePool) {
-      const cand = scoreSeloForPdf(s, clues, titularBySeloId.get(s.id), cpfBySeloId.get(s.id), {
+      const sNorm = normalizeSeal(s.numero_selo);
+      let resolvedTitularForSelo = titularBySeloId.get(s.id);
+      let resolvedCpfForSelo = cpfBySeloId.get(s.id);
+      if (!resolvedCpfForSelo && effectiveCpfDigits && directMoradorHits.length > 0) {
+        const matchedMorador = directMoradorHits.find(
+          (mHit) =>
+            mHit.selo_id === s.id ||
+            (normalizeSeal(mHit.numero_selo || "") === sNorm &&
+              locationsLooselyMatch(s.localizacao, mHit.localizacao || "")),
+        );
+        if (matchedMorador) {
+          resolvedCpfForSelo = effectiveCpfDigits;
+          if (!resolvedTitularForSelo && matchedMorador.proprietario) {
+            resolvedTitularForSelo = matchedMorador.proprietario;
+          }
+        }
+      }
+
+      const cand = scoreSeloForPdf(s, clues, resolvedTitularForSelo, resolvedCpfForSelo, {
         effectiveCpfDigits,
         effectiveCpfOrigin,
         effectiveOwnerName,
         effectiveOwnerTokens,
+        totalSelosWithSameCode: sNorm ? (selosByNorm.get(sNorm) || []).length : 0,
       });
       if (cand) scored.push(cand);
     }

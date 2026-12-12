@@ -229,11 +229,34 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
       setExistingSources(existing.sources);
       setRawParsedRows(parsed.rows);
+
+      // Grava automaticamente Moradores + CPF (Dexie + Supabase) mesmo que todas as linhas de serviço já existam
+      const builtMoradores = buildMoradoresCpfFromExcelRows(
+        parsed.rows,
+        selosReferencia,
+        "excel",
+      );
+      if (builtMoradores.length > 0) {
+        setProgressPct(90);
+        setProgressText(
+          `Salvando ${builtMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com PDF...`,
+        );
+        try {
+          const autoCpfRes = await syncMoradoresCpfRegistry({
+            supabase: isOnline ? supabase : null,
+            items: builtMoradores,
+          });
+          setCpfSyncResult(autoCpfRes);
+        } catch {
+          // Mantém botão manual "Salvar Moradores & CPF" disponível
+        }
+      }
+
       setPhase("ready");
       setProgressPct(100);
       setProgressText("");
     },
-    [areas, supabase],
+    [areas, isOnline, selosReferencia, supabase],
   );
 
   const handleReset = () => {

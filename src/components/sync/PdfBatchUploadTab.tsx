@@ -293,24 +293,40 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           try {
             if (supabase) {
               const PAGE_LIMIT = 1000;
+              let includeNormCols = true;
               for (let pageIdx = 0; pageIdx < 60; pageIdx += 1) {
                 const from = pageIdx * PAGE_LIMIT;
                 const to = from + PAGE_LIMIT - 1;
+                const selectCols = includeNormCols
+                  ? "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j"
+                  : "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j";
                 const { data, error } = await supabase
                   .from("servicos_selos")
-                  .select(
-                    "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j",
-                  )
+                  .select(selectCols)
                   .neq("proprietario", "")
                   .order("id", { ascending: true })
                   .range(from, to);
 
-                if (error) break;
-                const rows = Array.isArray(data) ? data : [];
+                if (error) {
+                  if (
+                    includeNormCols &&
+                    /(localizacao_normalizada|poligonal_normalizada|selo_normalizado)/i.test(
+                      error.message,
+                    )
+                  ) {
+                    includeNormCols = false;
+                    pageIdx -= 1;
+                    continue;
+                  }
+                  break;
+                }
+                const rows = (Array.isArray(data) ? data : []) as unknown as Array<
+                  Record<string, unknown>
+                >;
                 fetchedFromSupabase = true;
                 for (const row of rows) {
                   addEntry({
-                    selo_id: row.selo_id ?? null,
+                    selo_id: row.selo_id ? String(row.selo_id) : null,
                     localizacaoTratada: String(row.localizacao_tratada || ""),
                     localizacao_normalizada: String(row.localizacao_normalizada || ""),
                     poligonalTratada: String(row.poligonal_tratada || ""),
@@ -1312,6 +1328,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                 <span>{showMoradoresSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
               </button>
             </div>
+            {!titularesLoading && !missingMoradoresTable && cpfBySeloId.size === 0 && (
+              <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-950">
+                <strong>0 selos com CPF cadastrado no banco:</strong> a planilha <em>RNL2 Lotes</em> traz apenas selos, poligonais e datas (sem CPF nem titular). Para eliminar os ambíguos pelo CPF único, carregue as planilhas Excel na aba <strong>Serviços Selos &gt; Planilhas Excel</strong> para gravar os CPFs automaticamente em <code className="bg-sky-100 px-1 rounded">moradores_cpf</code>.
+              </div>
+            )}
             {missingMoradoresTable && (
               <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
                 <span>
@@ -1981,7 +2002,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                         ) : effectiveStatus === "ambiguous" ? (
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 text-amber-900 text-[11px] font-bold">
-                              {row.candidates.length} selos possíveis
+                              {row.candidates.length}{" "}
+                              {row.candidates.length === 1 ? "selo possível" : "selos possíveis"}
                             </span>
                             {row.candidates.slice(0, 3).map((cand) => (
                               <button
