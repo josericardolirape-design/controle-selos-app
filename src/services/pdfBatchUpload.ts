@@ -296,3 +296,186 @@ export async function optimizeSeloPdfUrlsBatch(params: {
 
   return updatedCount;
 }
+
+export interface SupabaseSeloPdfDiagnostic {
+  checkedAt: string;
+  supabaseConfigured: boolean;
+  hasLaudoPdfColumn: boolean;
+  totalSelosRemote: number;
+  remoteWithPdfCount: number;
+  localWithPdfCount: number;
+  errorMessage?: string;
+  sampleRemoteLinked: Array<{
+    id: string;
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    laudo_pdf_url: string;
+  }>;
+}
+
+/**
+ * Consulta diretamente o Supabase para responder:
+ * 1) A coluna `laudo_pdf_url` existe na tabela `selos`?
+ * 2) Quantos selos no servidor realmente possuem PDF salvo (`remoteWithPdfCount`) vs local?
+ */
+export async function diagnoseSupabaseSeloPdfLinks(params: {
+  supabase: SupabaseClient | null;
+  localSelos: SeloItem[];
+}): Promise<SupabaseSeloPdfDiagnostic> {
+  const { supabase, localSelos } = params;
+  const localWithPdfCount = localSelos.filter(
+    (s) => !s.deleted_at && Boolean(String(s.laudo_pdf_url || "").trim()),
+  ).length;
+
+  const base: SupabaseSeloPdfDiagnostic = {
+    checkedAt: new Date().toISOString(),
+    supabaseConfigured: Boolean(supabase),
+    hasLaudoPdfColumn: true,
+    totalSelosRemote: 0,
+    remoteWithPdfCount: 0,
+    localWithPdfCount,
+    sampleRemoteLinked: [],
+  };
+
+  if (!supabase) {
+    return {
+      ...base,
+      hasLaudoPdfColumn: false,
+      errorMessage: "Supabase não configurado neste dispositivo.",
+    };
+  }
+
+  try {
+    const totalRes = await supabase
+      .from("selos")
+      .select("id", { count: "exact", head: true })
+      .is("deleted_at", null);
+
+    if (totalRes.error) {
+      return {
+        ...base,
+        errorMessage: `Falha ao consultar tabela selos no Supabase: ${totalRes.error.message}`,
+      };
+    }
+
+    const totalSelosRemote = Number(totalRes.count ?? 0);
+
+    const pdfRes = await supabase
+      .from("selos")
+      .select("id, numero_selo, localizacao, poligonal, laudo_pdf_url", {
+        count: "exact",
+      })
+      .is("deleted_at", null)
+      .not("laudo_pdf_url", "is", null)
+      .neq("laudo_pdf_url", "")
+      .limit(25);
+
+    if (pdfRes.error) {
+      const msg = String(pdfRes.error.message || "");
+      const missingCol =
+        /laudo_pdf_url/i.test(msg) &&
+        (/does not exist/i.test(msg) ||
+          /não existe/i.test(msg) ||
+          /schema cache/i.test(msg) ||
+          /42703/.test(String(pdfRes.error.code || "")));
+      return {
+        ...base,
+        totalSelosRemote,
+        hasLaudoPdfColumn: !missingCol,
+        errorMessage: missingCol
+          ? "A coluna 'laudo_pdf_url' não existe na tabela 'public.selos' do Supabase."
+          : `Erro ao consultar laudo_pdf_url: ${msg}`,
+      };
+    }
+
+    const rows = Array.isArray(pdfRes.data) ? pdfRes.data : [];
+    const remoteWithPdfCount =
+      typeof pdfRes.count === "number" ? pdfRes.count : rows.length;
+
+    return {
+      ...base,
+      totalSelosRemote,
+      remoteWithPdfCount,
+      hasLaudoPdfColumn: true,
+      sampleRemoteLinked: rows.map((r) => ({
+        id: String(r.id),
+        numero_selo: String(r.numero_selo || ""),
+        localizacao: String(r.localizacao || ""),
+        poligonal: String(r.poligonal || ""),
+        laudo_pdf_url: String(r.laudo_pdf_url || ""),
+      })),
+    };
+  } catch (err) {
+    return {
+      ...base,
+      errorMessage:
+        err instanceof Error ? err.message : "Erro ao verificar Supabase.",
+    };
+  }
+}
+
+/**
+ * Grava no Supabase e no IndexedDB local os links de PDFs que já foram
+ * enviados ao Google Drive em outra sessão/PC, sem precisar reenviar o arquivo.
+ */
+export async function linkExistingDrivePdfsToSelosBatch(params: {
+  items: Array<{ selo: SeloItem; fileUrl: string }>;
+  supabase: SupabaseClient | null;
+}): Promise<{ updatedCount: number; errorCount: number; errors: string[] }> {
+  const { items, supabase } = params;
+  let updatedCount = 0;
+  let errorCount = 0;
+  const errors: string[] = [];
+  const seenSeloIds = new Set<string>();
+
+  for (const { selo, fileUrl } of items) {
+    if (seenSeloIds.has(selo.id)) continue;
+    const optimizedUrl = buildOptimizedPdfOpenUrl(fileUrl) || String(fileUrl || "").trim();
+    if (!optimizedUrl) continue;
+    seenSeloIds.add(selo.id);
+
+    let updatedVersion = (selo.version ?? 1) + 1;
+    let updatedAt = new Date().toISOString();
+
+    try {
+      if (supabase) {
+        const { data, error } = await supabase
+          .from("selos")
+          .update({ laudo_pdf_url: optimizedUrl })
+          .eq("id", selo.id)
+          .select("id, version, updated_at")
+          .single();
+
+        if (error) {
+          throw new Error(
+            /laudo_pdf_url/i.test(error.message)
+              ? "Coluna 'laudo_pdf_url' ausente no Supabase. Execute o comando SQL antes de vincular."
+              : error.message,
+          );
+        }
+        if (data) {
+          if (typeof data.version === "number") updatedVersion = data.version;
+          if (typeof data.updated_at === "string") updatedAt = data.updated_at;
+        }
+      }
+
+      await db.selos.update(selo.id, {
+        laudo_pdf_url: optimizedUrl,
+        version: updatedVersion,
+        updated_at: updatedAt,
+      });
+      updatedCount += 1;
+    } catch (err) {
+      errorCount += 1;
+      errors.push(
+        `${selo.numero_selo} (${selo.localizacao}): ${
+          err instanceof Error ? err.message : "Falha ao vincular"
+        }`,
+      );
+    }
+  }
+
+  return { updatedCount, errorCount, errors };
+}
+

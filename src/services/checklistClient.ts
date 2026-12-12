@@ -887,3 +887,31 @@ export async function uploadSeloPdfToDrive(
   };
 }
 
+export interface DriveSeloPdfEntry {
+  fileId: string;
+  fileName: string;
+  fileUrl: string;
+  folderName: string;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface DriveSeloPdfListResponse {
+  ok: true;
+  folderFound: boolean;
+  folderName: string;
+  folderUrl: string | null;
+  totalFiles?: number;
+  files: DriveSeloPdfEntry[];
+}
+
+export async function listDriveSeloPdfs(
+  gasUrl?: string,
+): Promise<DriveSeloPdfListResponse> {
+  return gasPost<DriveSeloPdfListResponse>(
+    "/api/selos/list-pdfs",
+    "POST",
+    {},
+    gasUrl,
+  );
+}

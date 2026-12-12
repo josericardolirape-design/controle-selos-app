@@ -260,6 +260,21 @@ function handleRequest_(route, method, params, payload) {
     }
   }
 
+  if (route === "/api/selos/list-pdfs") {
+    try {
+      return jsonResponse_(listSeloPdfsInDrive_());
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Falha ao listar PDFs no Google Drive.",
+          code: error.code || "drive_list_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
@@ -2992,6 +3007,73 @@ function uploadSeloPdfToDrive_(payload) {
     fileId: file.getId(),
     fileUrl: file.getUrl(),
     fileName: file.getName(),
+  };
+}
+
+function listSeloPdfsInDrive_() {
+  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
+  const rootFolders = DriveApp.getFoldersByName(ROOT_FOLDER_NAME);
+  if (!rootFolders.hasNext()) {
+    return {
+      ok: true,
+      folderFound: false,
+      folderName: ROOT_FOLDER_NAME,
+      folderUrl: null,
+      files: [],
+    };
+  }
+
+  const rootFolder = rootFolders.next();
+  const collected = [];
+  const seenIds = new Set();
+  const MAX_FILES = 1500;
+
+  const collectFromFolder_ = (folder, relPath, depth) => {
+    if (collected.length >= MAX_FILES) return;
+    const filesIter = folder.getFiles();
+    while (filesIter.hasNext() && collected.length < MAX_FILES) {
+      const f = filesIter.next();
+      try {
+        if (f.isTrashed()) continue;
+        const name = String(f.getName() || "");
+        const mime = String(f.getMimeType() || "").toLowerCase();
+        const isPdf = name.toLowerCase().endsWith(".pdf") || mime === "application/pdf";
+        if (!isPdf) continue;
+        const fid = f.getId();
+        if (seenIds.has(fid)) continue;
+        seenIds.add(fid);
+        collected.push({
+          fileId: fid,
+          fileName: name,
+          fileUrl: f.getUrl(),
+          folderName: relPath || "",
+          sizeBytes: Number(f.getSize() || 0),
+          updatedAt: f.getLastUpdated() ? f.getLastUpdated().toISOString() : "",
+        });
+      } catch (_fileErr) {
+        // Ignora arquivo inacessível
+      }
+    }
+
+    if (depth >= 2 || collected.length >= MAX_FILES) return;
+    const subIter = folder.getFolders();
+    while (subIter.hasNext() && collected.length < MAX_FILES) {
+      const sub = subIter.next();
+      const subName = String(sub.getName() || "").trim();
+      const nextRel = relPath ? \`\${relPath}/\${subName}\` : subName;
+      collectFromFolder_(sub, nextRel, depth + 1);
+    }
+  };
+
+  collectFromFolder_(rootFolder, "", 0);
+
+  return {
+    ok: true,
+    folderFound: true,
+    folderName: ROOT_FOLDER_NAME,
+    folderUrl: rootFolder.getUrl(),
+    totalFiles: collected.length,
+    files: collected,
   };
 }
 

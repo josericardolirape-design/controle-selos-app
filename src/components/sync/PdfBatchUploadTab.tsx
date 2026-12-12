@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
+  Database,
   ExternalLink,
   FileSpreadsheet,
   FileText,
+  FolderSearch,
   FolderUp,
   Link2,
   RefreshCw,
@@ -20,12 +24,20 @@ import {
 } from "lucide-react";
 import { db } from "../../db/dexieDb";
 import { getSupabaseClient } from "../../lib/supabaseClient";
-import { DEFAULT_GAS_URL, isValidGasUrl } from "../../services/checklistClient";
+import {
+  DEFAULT_GAS_URL,
+  type DriveSeloPdfEntry,
+  isValidGasUrl,
+  listDriveSeloPdfs,
+} from "../../services/checklistClient";
 import {
   type PdfBatchUploadItem,
   type PdfBatchUploadItemStatus,
   type PdfBatchUploadSummary,
+  type SupabaseSeloPdfDiagnostic,
+  diagnoseSupabaseSeloPdfLinks,
   executeSequentialPdfBatchUpload,
+  linkExistingDrivePdfsToSelosBatch,
   optimizeSeloPdfUrlsBatch,
   unlinkSeloPdfUrl,
 } from "../../services/pdfBatchUpload";
@@ -199,6 +211,21 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     type: "ok" | "erro";
     text: string;
   } | null>(null);
+
+  // Diagnóstico Supabase + Descoberta/Revinculação de PDFs já salvos no Google Drive
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [supabaseDiag, setSupabaseDiag] = useState<SupabaseSeloPdfDiagnostic | null>(null);
+  const [copiedSql, setCopiedSql] = useState(false);
+  const [syncingFromSupabaseBusy, setSyncingFromSupabaseBusy] = useState(false);
+  const autoDiagRanRef = useRef(false);
+
+  const [driveScanLoading, setDriveScanLoading] = useState(false);
+  const [driveScanError, setDriveScanError] = useState<string | null>(null);
+  const [driveScanNeedsScriptUpdate, setDriveScanNeedsScriptUpdate] = useState(false);
+  const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
+  const [driveFilesFound, setDriveFilesFound] = useState<DriveSeloPdfEntry[]>([]);
+  const [driveMatchResults, setDriveMatchResults] = useState<PdfBatchMatchResult[]>([]);
+  const [linkingDriveBusy, setLinkingDriveBusy] = useState(false);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -624,6 +651,192 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       });
     } finally {
       setAuditBusyId(null);
+    }
+  };
+
+  const SQL_ADD_LAUDO_PDF_COL =
+    "ALTER TABLE public.selos\n  ADD COLUMN IF NOT EXISTS laudo_pdf_url text;";
+
+  const handleRunSupabaseDiagnostic = useCallback(async () => {
+    if (diagLoading) return;
+    setDiagLoading(true);
+    try {
+      const supabase = getSupabaseClient();
+      const diag = await diagnoseSupabaseSeloPdfLinks({
+        supabase,
+        localSelos: activeSelos,
+      });
+      setSupabaseDiag(diag);
+    } finally {
+      setDiagLoading(false);
+    }
+  }, [activeSelos, diagLoading]);
+
+  useEffect(() => {
+    if (
+      !autoDiagRanRef.current &&
+      isOnline &&
+      activeSelos.length > 0 &&
+      uploadedAuditReport.totalComPdf === 0
+    ) {
+      autoDiagRanRef.current = true;
+      void handleRunSupabaseDiagnostic();
+    }
+  }, [activeSelos.length, handleRunSupabaseDiagnostic, isOnline, uploadedAuditReport.totalComPdf]);
+
+  const handleCopySqlSnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(SQL_ADD_LAUDO_PDF_COL);
+      setCopiedSql(true);
+      window.setTimeout(() => setCopiedSql(false), 2500);
+    } catch {
+      setCopiedSql(false);
+    }
+  };
+
+  const handleSyncLinksFromSupabase = async () => {
+    if (syncingFromSupabaseBusy || !isOnline) return;
+    setSyncingFromSupabaseBusy(true);
+    setAuditMessage(null);
+    try {
+      await onRefreshData();
+      await handleRunSupabaseDiagnostic();
+      setAuditMessage({
+        type: "ok",
+        text: "Sincronização com o Supabase concluída. A auditoria foi atualizada com os dados mais recentes.",
+      });
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text: err instanceof Error ? err.message : "Erro ao sincronizar dados com o Supabase.",
+      });
+    } finally {
+      setSyncingFromSupabaseBusy(false);
+    }
+  };
+
+  const driveEntryById = useMemo(() => {
+    const map = new Map<string, DriveSeloPdfEntry>();
+    for (const f of driveFilesFound) {
+      map.set(f.fileId, f);
+    }
+    return map;
+  }, [driveFilesFound]);
+
+  const driveLinkableItems = useMemo(() => {
+    const list: Array<{ selo: SeloItem; fileUrl: string; fileName: string; folderName: string }> =
+      [];
+    const seenSeloIds = new Set<string>();
+    for (const r of driveMatchResults) {
+      if (r.status !== "matched" || !r.matchedSelo) continue;
+      if (r.duplicateTargetInBatch || seenSeloIds.has(r.matchedSelo.id)) continue;
+      const existingUrl = String(r.matchedSelo.laudo_pdf_url || "").trim();
+      if (existingUrl) continue;
+      const driveFile = driveEntryById.get(r.id);
+      if (!driveFile?.fileUrl) continue;
+      seenSeloIds.add(r.matchedSelo.id);
+      list.push({
+        selo: r.matchedSelo,
+        fileUrl: driveFile.fileUrl,
+        fileName: driveFile.fileName,
+        folderName: driveFile.folderName,
+      });
+    }
+    return list;
+  }, [driveEntryById, driveMatchResults]);
+
+  const handleScanGoogleDrivePdfs = async () => {
+    if (driveScanLoading) return;
+    setDriveScanError(null);
+    setDriveScanNeedsScriptUpdate(false);
+
+    if (!isOnline) {
+      setDriveScanError("Conecte-se à internet para consultar os PDFs no Google Drive.");
+      return;
+    }
+
+    const targetGasUrl = (gasUrl || DEFAULT_GAS_URL).trim();
+    if (!isValidGasUrl(targetGasUrl)) {
+      setDriveScanError(
+        "URL do Google Apps Script (/exec) inválida. Configure na aba 'Fila & Conexões'.",
+      );
+      return;
+    }
+
+    setDriveScanLoading(true);
+    try {
+      const currentServicos =
+        servicosSnapshot.length > 0 && titularOrigin === "supabase"
+          ? servicosSnapshot
+          : await loadTitularIndexRows(true);
+
+      const res = await listDriveSeloPdfs(targetGasUrl);
+      setDriveFolderUrl(res.folderUrl || null);
+      const files = Array.isArray(res.files) ? res.files : [];
+      setDriveFilesFound(files);
+
+      if (files.length === 0) {
+        setDriveMatchResults([]);
+      } else {
+        const inputs: PdfBatchInputFile[] = files.map((f) => ({
+          id: f.fileId,
+          fileName: f.fileName,
+          relativePath: f.folderName ? `${f.folderName}/${f.fileName}` : f.fileName,
+          sizeBytes: f.sizeBytes,
+        }));
+        const matched = matchPdfBatchToSelos({
+          files: inputs,
+          selos: activeSelos,
+          areas,
+          servicos: currentServicos,
+        });
+        setDriveMatchResults(matched);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro ao consultar Google Drive.";
+      const lower = msg.toLowerCase();
+      if (lower.includes("rota não encontrada") || lower.includes("route_not_found") || lower.includes("not found")) {
+        setDriveScanNeedsScriptUpdate(true);
+        setDriveScanError(
+          "Seu Google Apps Script publicado ainda está na versão antiga sem a rota de listagem (/api/selos/list-pdfs).",
+        );
+      } else {
+        setDriveScanError(msg);
+      }
+    } finally {
+      setDriveScanLoading(false);
+    }
+  };
+
+  const handleLinkAllDrivePdfsToSupabase = async () => {
+    if (linkingDriveBusy || driveLinkableItems.length === 0 || !isOnline) return;
+    setLinkingDriveBusy(true);
+    setAuditMessage(null);
+    try {
+      const supabase = getSupabaseClient();
+      const res = await linkExistingDrivePdfsToSelosBatch({
+        items: driveLinkableItems.map((i) => ({
+          selo: i.selo,
+          fileUrl: i.fileUrl,
+        })),
+        supabase,
+      });
+      await onRefreshData();
+      await handleRunSupabaseDiagnostic();
+      setAuditMessage({
+        type: res.errorCount > 0 ? "erro" : "ok",
+        text:
+          res.errorCount > 0
+            ? `${res.updatedCount} PDF(s) vinculado(s), ${res.errorCount} erro(s): ${res.errors[0] || ""}`
+            : `${res.updatedCount} PDF(s) encontrado(s) no Google Drive vinculado(s) aos selos no Supabase com sucesso.`,
+      });
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text: err instanceof Error ? err.message : "Erro ao vincular PDFs do Drive.",
+      });
+    } finally {
+      setLinkingDriveBusy(false);
     }
   };
 
@@ -1590,6 +1803,26 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!isOnline || diagLoading}
+              onClick={() => void handleRunSupabaseDiagnostic()}
+              className="min-h-[36px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <Database className={`w-3.5 h-3.5 ${diagLoading ? "animate-pulse" : ""}`} />
+              <span>{diagLoading ? "Verificando..." : "Verificar no Supabase"}</span>
+            </button>
+            <button
+              type="button"
+              disabled={!isOnline || driveScanLoading}
+              onClick={() => void handleScanGoogleDrivePdfs()}
+              className="min-h-[36px] px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-950 text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <FolderSearch className={`w-3.5 h-3.5 ${driveScanLoading ? "animate-spin" : ""}`} />
+              <span>
+                {driveScanLoading ? "Buscando no Drive..." : "Buscar PDFs no Google Drive"}
+              </span>
+            </button>
             {uploadedAuditReport.totalLinksNaoOtimizados > 0 && (
               <button
                 type="button"
@@ -1623,6 +1856,234 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Diagnóstico do Supabase / Localização física dos uploads */}
+        {(supabaseDiag || uploadedAuditReport.totalComPdf === 0) && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 text-xs space-y-2.5">
+            {supabaseDiag && !supabaseDiag.hasLaudoPdfColumn && supabaseDiag.supabaseConfigured ? (
+              <div className="space-y-2 text-rose-900">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+                  <span>
+                    Atenção: falta criar a coluna <code className="bg-rose-100 px-1 rounded">laudo_pdf_url</code> no seu Supabase!
+                  </span>
+                </div>
+                <p className="text-[11px] text-rose-800">
+                  Sem essa coluna na tabela <code className="bg-rose-100 px-1 rounded">public.selos</code>, os uploads feitos em outro PC não ficam salvos no banco nem aparecem aqui. Execute este comando no <strong>SQL Editor</strong> do Supabase e depois clique em <strong>Buscar PDFs no Google Drive</strong> para revincular os arquivos sem reenviar:
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <code className="bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-900 whitespace-pre-wrap">
+                    {SQL_ADD_LAUDO_PDF_COL}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopySqlSnippet()}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                  >
+                    {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedSql ? "SQL copiado!" : "Copiar comando SQL"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : supabaseDiag &&
+              supabaseDiag.hasLaudoPdfColumn &&
+              supabaseDiag.remoteWithPdfCount > 0 &&
+              supabaseDiag.localWithPdfCount === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+                <div className="space-y-0.5">
+                  <p className="font-bold flex items-center gap-1.5">
+                    <Database className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      O Supabase já tem {supabaseDiag.remoteWithPdfCount} selo(s) com PDF salvo, mas o cache local deste PC está com 0!
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-amber-900">
+                    Clique no botão ao lado para baixar os links de OS do Supabase para este PC agora.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!isOnline || syncingFromSupabaseBusy}
+                  onClick={() => void handleSyncLinksFromSupabase()}
+                  className="min-h-[34px] px-3 rounded-lg bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingFromSupabaseBusy ? "animate-spin" : ""}`} />
+                  <span>
+                    {syncingFromSupabaseBusy
+                      ? "Sincronizando..."
+                      : `Sincronizar ${supabaseDiag.remoteWithPdfCount} link(s) do Supabase`}
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-1 text-slate-700">
+                <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                  <Database className="w-4 h-4 text-slate-600 shrink-0" />
+                  <span>
+                    {supabaseDiag
+                      ? `Supabase verificado: ${supabaseDiag.remoteWithPdfCount} selo(s) com PDF vinculado (de ${supabaseDiag.totalSelosRemote} selos ativos no banco).`
+                      : "Onde ficam seus uploads e por que aparece tudo zerado?"}
+                  </span>
+                </p>
+                <p className="text-[11px] text-slate-600">
+                  Os arquivos PDF físicos ficam guardados no <strong>Google Drive</strong> na pasta{" "}
+                  <code className="bg-white border border-slate-200 px-1.5 py-0.5 rounded font-semibold">
+                    Checklist de Obras - Laudos PDF
+                  </code>{" "}
+                  (subpastas por localização). Se você enviou os PDFs em outro PC diretamente no Drive ou antes da gravação no Supabase, clique em{" "}
+                  <strong>Buscar PDFs no Google Drive</strong> acima para visualizar todos eles e vincular automaticamente aos selos sem reenviar.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Resultado da busca direta no Google Drive */}
+        {(driveScanError || driveFilesFound.length > 0 || driveFolderUrl) && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                  <FolderSearch className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    {driveScanError
+                      ? "Consulta ao Google Drive"
+                      : `Google Drive ("Checklist de Obras - Laudos PDF"): ${driveFilesFound.length} PDF(s) encontrado(s)`}
+                  </span>
+                </p>
+                {!driveScanError && driveFilesFound.length > 0 && (
+                  <p className="text-[11px] text-amber-900">
+                    {driveLinkableItems.length} PDF(s) do Drive pronto(s) para vincular agora a selos
+                    ainda sem OS no Supabase ·{" "}
+                    {
+                      driveMatchResults.filter(
+                        (r) => r.status === "matched" && Boolean(r.matchedSelo?.laudo_pdf_url),
+                      ).length
+                    }{" "}
+                    já vinculado(s) ·{" "}
+                    {driveMatchResults.filter((r) => r.status !== "matched").length} sem vínculo
+                    automático.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {driveFolderUrl && (
+                  <a
+                    href={driveFolderUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
+                    className="min-h-[34px] px-3 rounded-lg border border-amber-300 bg-white hover:bg-amber-100/60 text-amber-950 text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Abrir pasta no Google Drive</span>
+                  </a>
+                )}
+                {driveLinkableItems.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={!isOnline || linkingDriveBusy}
+                    onClick={() => void handleLinkAllDrivePdfsToSupabase()}
+                    className="min-h-[34px] px-3 rounded-lg bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>
+                      {linkingDriveBusy
+                        ? "Vinculando..."
+                        : `Vincular ${driveLinkableItems.length} PDF(s) do Drive no Supabase`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {driveScanError && (
+              <div className="rounded-lg border border-amber-300 bg-white p-3 text-[11px] text-slate-700 space-y-1.5">
+                <p className="font-bold text-rose-800">{driveScanError}</p>
+                {driveScanNeedsScriptUpdate && (
+                  <p>
+                    Para listar os PDFs automaticamente por aqui: abra a sub-aba{" "}
+                    <strong>Fila &amp; Conexões &gt; Integração Planilha Google</strong>, copie o
+                    script atualizado (v2.11), cole no Apps Script e publique uma{" "}
+                    <strong>Nova versão</strong>. Ou acesse diretamente{" "}
+                    <strong>drive.google.com</strong> e pesquise pela pasta{" "}
+                    <code className="bg-slate-100 px-1 rounded">
+                      Checklist de Obras - Laudos PDF
+                    </code>{" "}
+                    para baixar a pasta e selecionar acima.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {!driveScanError && driveFilesFound.length > 0 && (
+              <div className="max-h-64 overflow-y-auto divide-y divide-amber-200/60 rounded-lg border border-amber-200 bg-white">
+                {driveMatchResults.slice(0, 80).map((r) => {
+                  const driveEntry = driveEntryById.get(r.id);
+                  const matched = r.matchedSelo;
+                  const alreadyInSupabase = Boolean(matched?.laudo_pdf_url);
+                  return (
+                    <div
+                      key={r.id}
+                      className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-bold text-slate-900 break-all">{r.fileName}</div>
+                        <div className="text-slate-500">
+                          Pasta Drive:{" "}
+                          <strong>{driveEntry?.folderName || "(Raiz de Laudos PDF)"}</strong>
+                          {matched ? (
+                            <>
+                              {" · "}
+                              <span className="text-emerald-800 font-semibold">
+                                → Selo {matched.numero_selo} ({matched.localizacao} · Pol.{" "}
+                                {matched.poligonal})
+                                {r.matchedTitular ? ` · ${r.matchedTitular}` : ""}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-rose-700 font-semibold">
+                              {" · "}Não identificado automaticamente
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {alreadyInSupabase ? (
+                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
+                            Já no Supabase
+                          </span>
+                        ) : matched ? (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
+                            Pronto p/ vincular
+                          </span>
+                        ) : null}
+                        {driveEntry?.fileUrl && (
+                          <a
+                            href={driveEntry.fileUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            referrerPolicy="no-referrer"
+                            className="min-h-[28px] px-2 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold inline-flex items-center gap-1"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Drive</span>
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {driveMatchResults.length > 80 && (
+                  <div className="p-2 text-center text-[11px] text-slate-500 bg-slate-50">
+                    Exibindo 80 de {driveMatchResults.length} PDFs encontrados no Google Drive.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* KPIs da Auditoria */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">

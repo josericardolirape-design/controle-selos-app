@@ -4084,11 +4084,30 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(gameleiraCoverage?.totalSelos).toBe(2);
     expect(gameleiraCoverage?.comPdf).toBe(0);
     expect(gameleiraCoverage?.semPdf).toBe(2);
+
+    // 4. Arquivo já renomeado pelo Apps Script dentro do Google Drive (ex: "<Selo> - Poligonal <N> - QB_U04_LE_...")
+    const drivePrefixedClues = parsePdfFilenameClues(
+      "B4 - Poligonal 3 - QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+      "Gameleira/Bezerros/B4 - Poligonal 3 - QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+    );
+    expect(drivePrefixedClues.quadraUnidadeTag?.combinedNorm).toBe("b4");
+    expect(drivePrefixedClues.primarySealCodesNorm[0]).toBe("b4");
+    expect(drivePrefixedClues.extractedOwnerName).toBe("Simone Santos da Silva");
+    expect(drivePrefixedClues.polyCoreHint).toBe("3");
+
+    const driveMatch = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "drive-file-1",
+          fileName: "B4 - Poligonal 3 - QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+          relativePath:
+            "Gameleira/Bezerros/B4 - Poligonal 3 - QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+        },
+      ],
+      selos,
+      servicos: servicosTitulares,
+    });
+    expect(driveMatch[0].status).toBe("matched");
+    expect(driveMatch[0].matchedSelo?.id).toBe("selo-b4-gameleira-simone");
   });
 });
-
-
-
-
-
-

@@ -295,6 +295,7 @@ export function parsePdfFilenameClues(
   //    Segmento 2: tipo do documento (ex.: `LE`)
   //    Segmento 3: CPF (11 dígitos)
   //    Segmento 4+: nome do proprietário após o 4º separador (_ ou -)
+  //    (Também aceita prefixo do Google Drive, ex.: `B4 - Poligonal 1 - QB_U04_LE_...`)
   let quadraUnidadeTag: QuadraUnidadeTag | undefined;
   let extractedOwnerName: string | undefined;
   let extractedCpf: string | undefined;
@@ -305,38 +306,52 @@ export function parsePdfFilenameClues(
     .filter(Boolean);
 
   if (delimitedParts.length >= 2) {
-    const seg0Match = delimitedParts[0].match(/^q([a-z]{1,2})$/i);
-    const seg1Match = delimitedParts[1].match(/^([a-z])0*(\d{1,4}[a-z]{0,2})$/i);
-    if (seg0Match && seg1Match) {
-      const quadra = seg0Match[1].toUpperCase();
-      const thirdLetter = seg1Match[1].toUpperCase();
-      const unidade = seg1Match[2].toUpperCase().replace(/^0+(?=\d)/, "");
-      const combinedNorm = normalizeSeal(`${quadra}${unidade}`);
-      const sepMatch = baseName.match(/^q[a-z]{1,2}([_-])([a-z]\d{1,4}[a-z]{0,2})/i);
-      const sepUsed = sepMatch?.[1] || "_";
-      const rawPair = `${delimitedParts[0]}${sepUsed}${delimitedParts[1]}`;
-
-      if (combinedNorm) {
-        addUnique(primarySealCodesNorm, combinedNorm);
-        quadraUnidadeTag = { quadra, unidade, combinedNorm, rawPair };
-        const unitWithLetter = normalizeSeal(`${thirdLetter}${unidade}`);
-        if (unitWithLetter && unitWithLetter !== combinedNorm) {
-          addUnique(secondarySealCodesNorm, unitWithLetter);
-        }
-        const digitsOnly = normalizeSeal(unidade);
-        if (digitsOnly) {
-          addUnique(secondarySealCodesNorm, digitsOnly);
-        }
+    let tagStartIdx = -1;
+    const maxStart = Math.min(3, delimitedParts.length - 2);
+    for (let idx = 0; idx <= maxStart; idx += 1) {
+      if (
+        /^q([a-z]{1,2})$/i.test(delimitedParts[idx]) &&
+        /^([a-z])0*(\d{1,4}[a-z]{0,2})$/i.test(delimitedParts[idx + 1])
+      ) {
+        tagStartIdx = idx;
+        break;
       }
+    }
 
-      if (delimitedParts[3] && /^\d{11}$/.test(delimitedParts[3])) {
-        extractedCpf = delimitedParts[3];
-      }
+    if (tagStartIdx >= 0) {
+      const seg0Match = delimitedParts[tagStartIdx].match(/^q([a-z]{1,2})$/i);
+      const seg1Match = delimitedParts[tagStartIdx + 1].match(/^([a-z])0*(\d{1,4}[a-z]{0,2})$/i);
+      if (seg0Match && seg1Match) {
+        const quadra = seg0Match[1].toUpperCase();
+        const thirdLetter = seg1Match[1].toUpperCase();
+        const unidade = seg1Match[2].toUpperCase().replace(/^0+(?=\d)/, "");
+        const combinedNorm = normalizeSeal(`${quadra}${unidade}`);
+        const rawPair = `${delimitedParts[tagStartIdx]}_${delimitedParts[tagStartIdx + 1]}`;
 
-      if (delimitedParts.length >= 5) {
-        const ownerCandidate = formatReadableOwnerSegment(delimitedParts.slice(4));
-        if (ownerCandidate && extractNameTokens(ownerCandidate).length >= 1) {
-          extractedOwnerName = ownerCandidate;
+        if (combinedNorm) {
+          addUnique(primarySealCodesNorm, combinedNorm);
+          quadraUnidadeTag = { quadra, unidade, combinedNorm, rawPair };
+          const unitWithLetter = normalizeSeal(`${thirdLetter}${unidade}`);
+          if (unitWithLetter && unitWithLetter !== combinedNorm) {
+            addUnique(secondarySealCodesNorm, unitWithLetter);
+          }
+          const digitsOnly = normalizeSeal(unidade);
+          if (digitsOnly) {
+            addUnique(secondarySealCodesNorm, digitsOnly);
+          }
+        }
+
+        if (delimitedParts[tagStartIdx + 3] && /^\d{11}$/.test(delimitedParts[tagStartIdx + 3])) {
+          extractedCpf = delimitedParts[tagStartIdx + 3];
+        }
+
+        if (delimitedParts.length >= tagStartIdx + 5) {
+          const ownerCandidate = formatReadableOwnerSegment(
+            delimitedParts.slice(tagStartIdx + 4),
+          );
+          if (ownerCandidate && extractNameTokens(ownerCandidate).length >= 1) {
+            extractedOwnerName = ownerCandidate;
+          }
         }
       }
     }
