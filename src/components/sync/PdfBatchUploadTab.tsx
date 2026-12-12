@@ -11,7 +11,10 @@ import {
   Link2,
   RefreshCw,
   Search,
+  ShieldAlert,
+  Sparkles,
   Trash2,
+  Unlink,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -23,6 +26,8 @@ import {
   type PdfBatchUploadItemStatus,
   type PdfBatchUploadSummary,
   executeSequentialPdfBatchUpload,
+  optimizeSeloPdfUrlsBatch,
+  unlinkSeloPdfUrl,
 } from "../../services/pdfBatchUpload";
 import type { AreaItem, SeloItem } from "../../types/checklist";
 import {
@@ -34,7 +39,9 @@ import {
   resolveSeloTitular,
 } from "../../utils/pdfBatchMatcher";
 import {
+  auditUploadedSealPdfs,
   exportPdfBatchDivergencesExcel,
+  exportUploadedPdfAuditExcel,
   summarizePdfBatchDivergences,
 } from "../../utils/pdfDivergenceReport";
 import { buildOptimizedPdfOpenUrl } from "../../utils/pdfLinks";
@@ -57,6 +64,12 @@ interface RowUploadState {
 }
 
 type ListFilter = "todos" | "vinculados" | "ambiguous" | "sem_vinculo" | "erro";
+type UploadedAuditFilter =
+  | "problemas"
+  | "duplicados"
+  | "nao_otimizados"
+  | "sem_titular"
+  | "todos";
 
 interface FileWithRelPath {
   file: File;
@@ -173,6 +186,20 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [showDivergencePanel, setShowDivergencePanel] = useState(false);
   const [exportingDivergences, setExportingDivergences] = useState(false);
 
+  // Auditoria de PDFs já enviados (base atual no Supabase/Dexie)
+  const [showUploadedAudit, setShowUploadedAudit] = useState(true);
+  const [auditFilter, setAuditFilter] = useState<UploadedAuditFilter>("problemas");
+  const [auditAreaFilter, setAuditAreaFilter] = useState("");
+  const [auditSearch, setAuditSearch] = useState("");
+  const [auditBusyId, setAuditBusyId] = useState<string | null>(null);
+  const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
+  const [optimizingLinksBusy, setOptimizingLinksBusy] = useState(false);
+  const [exportingAudit, setExportingAudit] = useState(false);
+  const [auditMessage, setAuditMessage] = useState<{
+    type: "ok" | "erro";
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     if (folderInputRef.current) {
       folderInputRef.current.setAttribute("webkitdirectory", "");
@@ -208,15 +235,16 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             const supabase = getSupabaseClient();
             if (supabase) {
               const PAGE_LIMIT = 1000;
-              for (let pageIdx = 0; pageIdx < 20; pageIdx += 1) {
+              for (let pageIdx = 0; pageIdx < 60; pageIdx += 1) {
                 const from = pageIdx * PAGE_LIMIT;
                 const to = from + PAGE_LIMIT - 1;
                 const { data, error } = await supabase
                   .from("servicos_selos")
                   .select(
-                    "selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j",
+                    "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j",
                   )
                   .neq("proprietario", "")
+                  .order("id", { ascending: true })
                   .range(from, to);
 
                 if (error) break;
@@ -450,6 +478,53 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     [matches],
   );
 
+  const uploadedAuditReport = useMemo(
+    () =>
+      auditUploadedSealPdfs({
+        selos: activeSelos,
+        servicos: servicosSnapshot,
+        batchResults: matches.length > 0 ? matches : undefined,
+      }),
+    [activeSelos, matches, servicosSnapshot],
+  );
+
+  const filteredAuditItems = useMemo(() => {
+    const q = auditSearch.trim().toLowerCase();
+    return uploadedAuditReport.items.filter((item) => {
+      if (auditFilter === "problemas" && item.severity === "ok") return false;
+      if (
+        auditFilter === "duplicados" &&
+        item.issueKind !== "pdf_duplicado_entre_selos" &&
+        item.issueKind !== "divergencia_com_lote"
+      ) {
+        return false;
+      }
+      if (
+        auditFilter === "nao_otimizados" &&
+        item.issueKind !== "link_nao_otimizado" &&
+        item.issueKind !== "link_invalido"
+      ) {
+        return false;
+      }
+      if (
+        auditFilter === "sem_titular" &&
+        item.issueKind !== "sem_titular_para_conferencia"
+      ) {
+        return false;
+      }
+      if (auditAreaFilter && item.selo.localizacao !== auditAreaFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.selo.numero_selo.toLowerCase().includes(q) ||
+        item.selo.localizacao.toLowerCase().includes(q) ||
+        item.titular.toLowerCase().includes(q) ||
+        item.selo.poligonal.toLowerCase().includes(q)
+      );
+    });
+  }, [auditAreaFilter, auditFilter, auditSearch, uploadedAuditReport.items]);
+
   const handleExportDivergenceExcel = async () => {
     if (matches.length === 0 || exportingDivergences) return;
     setExportingDivergences(true);
@@ -457,6 +532,98 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       await exportPdfBatchDivergencesExcel(matches);
     } finally {
       setExportingDivergences(false);
+    }
+  };
+
+  const handleExportUploadedAuditExcel = async () => {
+    if (exportingAudit) return;
+    setExportingAudit(true);
+    try {
+      const file = await exportUploadedPdfAuditExcel(uploadedAuditReport);
+      setAuditMessage({
+        type: "ok",
+        text: `Planilha de auditoria "${file}" exportada com sucesso.`,
+      });
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text:
+          err instanceof Error
+            ? err.message
+            : "Falha ao exportar planilha de auditoria.",
+      });
+    } finally {
+      setExportingAudit(false);
+    }
+  };
+
+  const handleOptimizeAllDriveLinks = async () => {
+    const candidates = uploadedAuditReport.items.filter(
+      (i) => i.issueKind === "link_nao_otimizado" && i.optimizedUrl,
+    );
+    if (candidates.length === 0 || optimizingLinksBusy) return;
+    if (!isOnline) {
+      setAuditMessage({
+        type: "erro",
+        text: "Conecte-se à internet para atualizar os links no Supabase.",
+      });
+      return;
+    }
+
+    setOptimizingLinksBusy(true);
+    setAuditMessage(null);
+    try {
+      const supabase = getSupabaseClient();
+      const count = await optimizeSeloPdfUrlsBatch({
+        items: candidates.map((c) => ({
+          selo: c.selo,
+          optimizedUrl: c.optimizedUrl!,
+        })),
+        supabase,
+      });
+      await onRefreshData();
+      setAuditMessage({
+        type: "ok",
+        text: `${count} link(s) do Google Drive convertido(s) para o padrão leve.`,
+      });
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text: err instanceof Error ? err.message : "Erro ao otimizar links.",
+      });
+    } finally {
+      setOptimizingLinksBusy(false);
+    }
+  };
+
+  const handleUnlinkConflictingPdf = async (selo: SeloItem) => {
+    if (auditBusyId) return;
+    if (!isOnline) {
+      setAuditMessage({
+        type: "erro",
+        text: "Conecte-se à internet para desvincular o PDF no Supabase.",
+      });
+      return;
+    }
+
+    setAuditBusyId(selo.id);
+    setAuditMessage(null);
+    try {
+      const supabase = getSupabaseClient();
+      await unlinkSeloPdfUrl({ selo, supabase });
+      setConfirmUnlinkId(null);
+      await onRefreshData();
+      setAuditMessage({
+        type: "ok",
+        text: `PDF desvinculado do selo ${selo.numero_selo} (${selo.localizacao}). Agora você pode reenviar o arquivo correto.`,
+      });
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text: err instanceof Error ? err.message : "Erro ao desvincular PDF.",
+      });
+    } finally {
+      setAuditBusyId(null);
     }
   };
 
@@ -548,6 +715,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     }
 
     const queue: PdfBatchUploadItem[] = [];
+    const conflictingDuplicateSeals = new Set<string>();
     for (const item of resolvedRows) {
       if (!item.effectiveSelo || !item.row.file || item.oversize) continue;
       if (onlyFailedRows) {
@@ -556,11 +724,30 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         if (item.uploadState?.status === "enviado") continue;
         if (skipExisting && item.alreadyHasPdf) continue;
       }
+      if (item.duplicateTargetInBatch) {
+        conflictingDuplicateSeals.add(
+          `${item.effectiveSelo.numero_selo} (${item.effectiveSelo.localizacao})`,
+        );
+        continue;
+      }
       queue.push({
         id: item.row.id,
         file: item.row.file,
         targetSelo: item.effectiveSelo,
       });
+    }
+
+    if (conflictingDuplicateSeals.size > 0 && queue.length === 0) {
+      setUploadError(
+        `Existem 2+ PDFs apontando para o mesmo selo (${Array.from(conflictingDuplicateSeals).join(", ")}). Desvincule o arquivo excedente antes de enviar para evitar conflito.`,
+      );
+      return;
+    }
+
+    if (conflictingDuplicateSeals.size > 0) {
+      setUploadError(
+        `Atenção: ${conflictingDuplicateSeals.size} selo(s) com 2+ PDFs no mesmo lote (${Array.from(conflictingDuplicateSeals).join(", ")}) ficaram de fora até você revisar.`,
+      );
     }
 
     if (queue.length === 0) {
@@ -633,13 +820,14 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <span>Upload em Lote de Laudos PDF (PC · Administrador)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Selecione uma pasta inteira ou dezenas de PDFs de uma vez. O sistema prioriza o{" "}
-              <strong>nome do titular/proprietário</strong> no banco de serviços junto com{" "}
-              <strong>código do selo / unidade</strong> (inclusive quando o arquivo usa{" "}
-              <code className="bg-slate-100 px-1 rounded">U26</code> no lugar de{" "}
-              <code className="bg-slate-100 px-1 rounded">C26</code>),{" "}
-              <strong>área</strong> e <strong>poligonal</strong>, envia 1 arquivo por vez para o
-              Google Drive e salva apenas o link leve no Supabase.
+              Selecione uma pasta inteira ou dezenas de PDFs de uma vez. Para arquivos no padrão{" "}
+              <code className="bg-slate-100 px-1 rounded">
+                QB_U04_LE_09835129495_Simone_Santos_da_Silva
+              </code>
+              , o sistema combina a <strong>2ª letra (B)</strong> + os{" "}
+              <strong>dígitos após a 3ª letra (4) → Selo B4</strong>, lê o{" "}
+              <strong>nome do proprietário após o 4º separador</strong> e descobre automaticamente a{" "}
+              <strong>localização e poligonal exatas</strong> sem conflitos entre obras.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
               <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
@@ -1146,6 +1334,14 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                             Pasta: {row.relativePath}
                           </p>
                         )}
+                        {row.clues.extractedOwnerName && (
+                          <p className="text-[11px] text-emerald-800 font-medium pl-6">
+                            Proprietário extraído: {row.clues.extractedOwnerName}
+                            {row.clues.quadraUnidadeTag
+                              ? ` · Selo esperado: ${row.clues.quadraUnidadeTag.quadra}${row.clues.quadraUnidadeTag.unidade}`
+                              : ""}
+                          </p>
+                        )}
                         {row.matchReasons.length > 0 && !item.hasOverride && (
                           <p className="text-[11px] text-slate-500 pl-6">
                             Pistas: {row.matchReasons.join(" · ")}
@@ -1378,6 +1574,354 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           )}
         </section>
       )}
+
+      {/* Auditoria dos PDFs já enviados na base atual */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>Auditoria dos PDFs Já Enviados (OS)</span>
+            </h3>
+            <p className="text-xs text-slate-600 mt-0.5">
+              Confere todos os selos que já têm PDF salvo no Supabase/app, detecta o mesmo arquivo
+              repetido em mais de um selo, links antigos para otimizar e selos sem titular
+              cadastrado para validação.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {uploadedAuditReport.totalLinksNaoOtimizados > 0 && (
+              <button
+                type="button"
+                disabled={!isOnline || optimizingLinksBusy}
+                onClick={() => void handleOptimizeAllDriveLinks()}
+                className="min-h-[36px] px-3 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>
+                  {optimizingLinksBusy
+                    ? "Otimizando..."
+                    : `Otimizar ${uploadedAuditReport.totalLinksNaoOtimizados} link(s) Drive`}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={exportingAudit}
+              onClick={() => void handleExportUploadedAuditExcel()}
+              className="min-h-[36px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>{exportingAudit ? "Exportando..." : "Exportar Auditoria (.xlsx)"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowUploadedAudit((prev) => !prev)}
+              className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+            >
+              {showUploadedAudit ? "Recolher" : "Expandir"}
+            </button>
+          </div>
+        </div>
+
+        {/* KPIs da Auditoria */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <p className="text-[11px] font-semibold text-slate-500 uppercase">Com OS (PDF)</p>
+            <p className="text-lg font-bold font-mono-tabular text-slate-900">
+              {uploadedAuditReport.totalComPdf}{" "}
+              <span className="text-xs font-normal text-slate-500">
+                / {uploadedAuditReport.totalSelosAtivos}
+              </span>
+            </p>
+          </div>
+          <div
+            className={`rounded-xl border p-3 ${
+              uploadedAuditReport.totalDuplicados + uploadedAuditReport.totalDivergentesLote > 0
+                ? "border-rose-300 bg-rose-50"
+                : "border-emerald-200 bg-emerald-50/70"
+            }`}
+          >
+            <p className="text-[11px] font-semibold uppercase text-rose-900">
+              PDFs Duplicados/Conflito
+            </p>
+            <p className="text-lg font-bold font-mono-tabular text-rose-900">
+              {uploadedAuditReport.totalDuplicados +
+                uploadedAuditReport.totalDivergentesLote +
+                uploadedAuditReport.totalLinksInvalidos}
+            </p>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3">
+            <p className="text-[11px] font-semibold text-amber-900 uppercase">
+              Sem Titular p/ Conferir
+            </p>
+            <p className="text-lg font-bold font-mono-tabular text-amber-900">
+              {uploadedAuditReport.totalSemTitular}
+            </p>
+          </div>
+          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+            <p className="text-[11px] font-semibold text-sky-900 uppercase">
+              Links p/ Otimizar
+            </p>
+            <p className="text-lg font-bold font-mono-tabular text-sky-900">
+              {uploadedAuditReport.totalLinksNaoOtimizados}
+            </p>
+          </div>
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 col-span-2 sm:col-span-1">
+            <p className="text-[11px] font-semibold text-emerald-800 uppercase">Conformes</p>
+            <p className="text-lg font-bold font-mono-tabular text-emerald-900">
+              {uploadedAuditReport.totalConformes}
+            </p>
+          </div>
+        </div>
+
+        {auditMessage && (
+          <div
+            className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+              auditMessage.type === "ok"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : "border-rose-200 bg-rose-50 text-rose-800"
+            }`}
+          >
+            {auditMessage.text}
+          </div>
+        )}
+
+        {showUploadedAudit && (
+          <div className="space-y-3 pt-1">
+            {/* Cobertura por Área */}
+            {uploadedAuditReport.byArea.length > 0 && (
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-2">Área / Localização</th>
+                      <th className="px-2 py-2 text-right">Selos</th>
+                      <th className="px-2 py-2 text-right">Com OS</th>
+                      <th className="px-2 py-2 text-right">Faltam</th>
+                      <th className="px-2 py-2 text-right">Duplicados</th>
+                      <th className="px-2 py-2 text-right">Sem Titular</th>
+                      <th className="px-3 py-2 text-right">Cobertura</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {uploadedAuditReport.byArea.map((a) => (
+                      <tr key={a.area} className="hover:bg-slate-50">
+                        <td className="px-3 py-1.5 font-semibold text-slate-900">{a.area}</td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular">
+                          {a.totalSelos}
+                        </td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular text-emerald-800 font-semibold">
+                          {a.comPdf}
+                        </td>
+                        <td className="px-2 py-1.5 text-right font-mono-tabular text-slate-600">
+                          {a.semPdf}
+                        </td>
+                        <td
+                          className={`px-2 py-1.5 text-right font-mono-tabular font-bold ${
+                            a.duplicados > 0 ? "text-rose-700" : "text-slate-400"
+                          }`}
+                        >
+                          {a.duplicados}
+                        </td>
+                        <td
+                          className={`px-2 py-1.5 text-right font-mono-tabular ${
+                            a.semTitular > 0 ? "text-amber-800 font-semibold" : "text-slate-400"
+                          }`}
+                        >
+                          {a.semTitular}
+                        </td>
+                        <td className="px-3 py-1.5 text-right font-mono-tabular font-semibold text-slate-800">
+                          {a.percentualCobertura.toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Filtros da lista auditada */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {
+                      id: "problemas",
+                      label: `Conflitos e Alertas (${uploadedAuditReport.items.filter((i) => i.severity !== "ok").length})`,
+                    },
+                    {
+                      id: "duplicados",
+                      label: `Duplicados (${uploadedAuditReport.totalDuplicados + uploadedAuditReport.totalDivergentesLote})`,
+                    },
+                    {
+                      id: "sem_titular",
+                      label: `Sem titular (${uploadedAuditReport.totalSemTitular})`,
+                    },
+                    {
+                      id: "nao_otimizados",
+                      label: `Links p/ otimizar (${uploadedAuditReport.totalLinksNaoOtimizados + uploadedAuditReport.totalLinksInvalidos})`,
+                    },
+                    {
+                      id: "todos",
+                      label: `Todos c/ PDF (${uploadedAuditReport.totalComPdf})`,
+                    },
+                  ] as Array<{ id: UploadedAuditFilter; label: string }>
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setAuditFilter(tab.id)}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                      auditFilter === tab.id
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={auditAreaFilter}
+                  onChange={(e) => setAuditAreaFilter(e.target.value)}
+                  className="min-h-[34px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                >
+                  <option value="">Todas as áreas</option>
+                  {uploadedAuditReport.byArea
+                    .filter((a) => a.comPdf > 0)
+                    .map((a) => (
+                      <option key={a.area} value={a.area}>
+                        {a.area} ({a.comPdf})
+                      </option>
+                    ))}
+                </select>
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={auditSearch}
+                    onChange={(e) => setAuditSearch(e.target.value)}
+                    placeholder="Buscar selo ou titular..."
+                    className="w-full min-h-[34px] rounded-lg border border-slate-200 bg-slate-50 pl-8 pr-7 text-xs text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                  />
+                  {auditSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setAuditSearch("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Itens da auditoria */}
+            <div className="max-h-96 overflow-y-auto divide-y divide-slate-100 rounded-xl border border-slate-200">
+              {filteredAuditItems.length === 0 ? (
+                <div className="p-5 text-center text-xs text-slate-500">
+                  {uploadedAuditReport.totalComPdf === 0
+                    ? "Nenhum selo possui PDF vinculado até o momento."
+                    : "Nenhum item encontrado neste filtro."}
+                </div>
+              ) : (
+                filteredAuditItems.slice(0, 60).map((item) => {
+                  const isConfirming = confirmUnlinkId === item.selo.id;
+                  const isBusy = auditBusyId === item.selo.id;
+                  return (
+                    <div
+                      key={item.selo.id}
+                      className="p-3 bg-white flex flex-col md:flex-row md:items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                              item.severity === "critico"
+                                ? "border-rose-200 bg-rose-50 text-rose-800"
+                                : item.severity === "atencao"
+                                  ? "border-amber-200 bg-amber-50 text-amber-900"
+                                  : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                            }`}
+                          >
+                            {item.issueLabel}
+                          </span>
+                          <span className="text-xs font-bold font-mono-tabular text-slate-900">
+                            Selo {item.selo.numero_selo}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-700">
+                            · {item.selo.localizacao} · Pol. {item.selo.poligonal}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600">
+                          Titular: <strong>{item.titular}</strong> · {item.detail}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {item.optimizedUrl && (
+                          <a
+                            href={item.optimizedUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            referrerPolicy="no-referrer"
+                            className="min-h-[32px] px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold uppercase inline-flex items-center gap-1"
+                          >
+                            <FileText className="w-3 h-3" />
+                            <span>OS</span>
+                            <ExternalLink className="w-2.5 h-2.5 opacity-75" />
+                          </a>
+                        )}
+                        {isConfirming ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleUnlinkConflictingPdf(item.selo)}
+                              className="min-h-[32px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[11px] font-bold"
+                            >
+                              {isBusy ? "Removendo..." : "Confirmar desvincular"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setConfirmUnlinkId(null)}
+                              className="min-h-[32px] px-2 rounded-lg border border-slate-200 bg-white text-slate-600 text-[11px] font-semibold"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={!isOnline || isBusy}
+                            onClick={() => setConfirmUnlinkId(item.selo.id)}
+                            className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-800 text-[11px] font-bold inline-flex items-center gap-1"
+                            title="Remove apenas o link salvo neste selo para permitir novo envio correto"
+                          >
+                            <Unlink className="w-3 h-3" />
+                            <span>Desvincular</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              {filteredAuditItems.length > 60 && (
+                <div className="p-2.5 text-center text-[11px] text-slate-500 bg-slate-50">
+                  Exibindo 60 de {filteredAuditItems.length} registros. Use os filtros ou exporte
+                  para Excel para visualizar tudo.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 };

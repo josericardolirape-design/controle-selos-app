@@ -1182,9 +1182,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                     </span>
                                   )}
                                   {sanitizeExternalUrl(selo.laudo_pdf_url) && (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-bold">
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-300 text-[10px] font-bold uppercase">
                                       <FileText className="w-2.5 h-2.5" />
-                                      PDF
+                                      OS
                                     </span>
                                   )}
                                 </div>
@@ -1980,11 +1980,11 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         referrerPolicy="no-referrer"
-                                        title="Abrir laudo PDF do selo"
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 sm:py-0.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 active:bg-red-100 text-red-700 text-[11px] font-bold whitespace-nowrap shadow-2xs transition-colors"
+                                        title="Abrir OS (PDF correspondente ao selo)"
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900 text-[11px] font-bold uppercase whitespace-nowrap transition-colors"
                                       >
                                         <FileText className="w-3 h-3 shrink-0" />
-                                        <span>Laudo PDF</span>
+                                        <span>OS</span>
                                         <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
                                       </a>
                                     )}
@@ -2240,11 +2240,11 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         referrerPolicy="no-referrer"
-                                        title="Abrir laudo PDF do selo"
-                                        className="inline-flex items-center gap-1 px-2.5 py-1 sm:py-0.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 active:bg-red-100 text-red-700 text-[11px] font-bold whitespace-nowrap shadow-2xs transition-colors"
+                                        title="Abrir OS (PDF correspondente ao selo)"
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 hover:bg-amber-100 active:bg-amber-100 text-amber-900 text-[11px] font-bold uppercase whitespace-nowrap transition-colors"
                                       >
                                         <FileText className="w-3 h-3 shrink-0" />
-                                        <span>Laudo PDF</span>
+                                        <span>OS</span>
                                         <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-75" />
                                       </a>
                                     )}

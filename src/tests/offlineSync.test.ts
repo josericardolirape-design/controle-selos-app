@@ -104,6 +104,7 @@ import {
 import { matchPdfBatchToSelos, parsePdfFilenameClues } from "../utils/pdfBatchMatcher";
 import {
   auditDatabaseCodeDivergences,
+  auditUploadedSealPdfs,
   summarizePdfBatchDivergences,
 } from "../utils/pdfDivergenceReport";
 import type { AreaItem, SeloItem, ServicoSeloItem, VistoriaItem } from "../types/checklist";
@@ -3942,6 +3943,147 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(resolveRegionMap(parsed, "Vasco da Gama", "1")?.url).toBe(
       "https://drive.google.com/file/d/1VascoPoly1Mapa98765/view",
     );
+  });
+
+  it("extrai selo posicional (2ª letra + dígitos após 3ª letra) e proprietário após 4º separador, descobre localização sem conflitos e audita PDFs enviados", () => {
+    // 1. Nomenclatura com underscore e com hífen: QB_U04_LE_09835129495_Simone_Santos_da_Silva -> B4 + Simone Santos da Silva
+    const cluesUnderscore = parsePdfFilenameClues(
+      "QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+    );
+    expect(cluesUnderscore.quadraUnidadeTag?.quadra).toBe("B");
+    expect(cluesUnderscore.quadraUnidadeTag?.unidade).toBe("4");
+    expect(cluesUnderscore.quadraUnidadeTag?.combinedNorm).toBe("b4");
+    expect(cluesUnderscore.primarySealCodesNorm[0]).toBe("b4");
+    expect(cluesUnderscore.extractedCpf).toBe("09835129495");
+    expect(cluesUnderscore.extractedOwnerName).toBe("Simone Santos da Silva");
+    expect(cluesUnderscore.extractedOwnerTokens).toEqual(["simone", "santos", "silva"]);
+
+    const cluesHyphen = parsePdfFilenameClues(
+      "QB-U04-LE-09835129495-Simone-Santos-da-Silva.pdf",
+    );
+    expect(cluesHyphen.quadraUnidadeTag?.combinedNorm).toBe("b4");
+    expect(cluesHyphen.extractedOwnerName).toBe("Simone Santos da Silva");
+
+    // 2. Descoberta exata de localização quando múltiplas obras possuem o mesmo selo B4 / B04
+    const selos: SeloItem[] = [
+      {
+        id: "selo-b4-vasco-sem-titular",
+        numero_selo: "B4",
+        localizacao: "Vasco da Gama",
+        poligonal: "1",
+        data_inicio: "2026-10-01",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/open?id=1DriveFileDuplicadoXYZ",
+      },
+      {
+        id: "selo-b4-alto-joao",
+        numero_selo: "B4",
+        localizacao: "Alto da Bica",
+        poligonal: "2",
+        data_inicio: "2026-10-02",
+        data_fim: "2026-11-10",
+        status: "finalizado",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/1DriveFileDuplicadoXYZ/view",
+      },
+      {
+        id: "selo-b4-gameleira-simone",
+        numero_selo: "B4",
+        localizacao: "Gameleira/Bezerros",
+        poligonal: "3",
+        data_inicio: "2026-10-05",
+        data_fim: "2026-11-20",
+        status: "finalizado",
+        pendencia: "",
+      },
+      {
+        id: "selo-c9-sem-pdf",
+        numero_selo: "C9",
+        localizacao: "Gameleira/Bezerros",
+        poligonal: "3",
+        data_inicio: "2026-10-08",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const servicosTitulares = [
+      {
+        selo_id: "selo-b4-alto-joao",
+        localizacaoTratada: "Alto da Bica",
+        poligonalTratada: "2",
+        seloConcatenado: "B4",
+        chaveConcatenada: "alto da bica::2::b4",
+        proprietario: "João Santos",
+        colunaI: "B",
+        colunaJ: "4",
+      },
+      {
+        selo_id: "selo-b4-gameleira-simone",
+        localizacaoTratada: "Gameleira/Bezerros",
+        poligonalTratada: "3",
+        seloConcatenado: "B4",
+        chaveConcatenada: "gameleira bezerros::3::b4",
+        proprietario: "Simone Santos da Silva",
+        colunaI: "B",
+        colunaJ: "4",
+      },
+    ];
+
+    const matchOk = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-simone",
+          fileName: "QB_U04_LE_09835129495_Simone_Santos_da_Silva.pdf",
+        },
+        {
+          // PDF de outro proprietário com o mesmo sobrenome "Santos" não deve ser vinculado a João Santos nem ao selo sem titular
+          id: "pdf-desconhecido",
+          fileName: "QB_U04_LE_11122233344_Carlos_Eduardo_Santos.pdf",
+        },
+      ],
+      selos,
+      servicos: servicosTitulares,
+    });
+
+    expect(matchOk[0].status).toBe("matched");
+    expect(matchOk[0].matchedSelo?.id).toBe("selo-b4-gameleira-simone");
+    expect(matchOk[0].matchedSelo?.localizacao).toBe("Gameleira/Bezerros");
+    expect(matchOk[0].matchedTitular).toBe("Simone Santos da Silva");
+
+    // Trava anticonflito impede envio automático de "Carlos Eduardo Santos" para João Santos ou Vasco sem titular
+    expect(matchOk[1].status).not.toBe("matched");
+    expect(matchOk[1].matchedSelo).toBeNull();
+
+    // 3. Auditoria dos PDFs já enviados detecta o mesmo Drive ID compartilhado entre Vasco e Alto da Bica
+    const audit = auditUploadedSealPdfs({
+      selos,
+      servicos: servicosTitulares,
+    });
+    expect(audit.totalSelosAtivos).toBe(4);
+    expect(audit.totalComPdf).toBe(2);
+    expect(audit.totalSemPdf).toBe(2);
+    expect(audit.totalDuplicados).toBe(2);
+
+    const itemVasco = audit.items.find(
+      (i) => i.selo.id === "selo-b4-vasco-sem-titular",
+    );
+    expect(itemVasco?.issueKind).toBe("pdf_duplicado_entre_selos");
+    expect(itemVasco?.severity).toBe("critico");
+    expect(itemVasco?.optimizedUrl).toBe(
+      "https://drive.google.com/file/d/1DriveFileDuplicadoXYZ/view",
+    );
+    expect(itemVasco?.duplicatePeers[0]).toContain("Alto da Bica");
+
+    const gameleiraCoverage = audit.byArea.find(
+      (a) => a.area === "Gameleira/Bezerros",
+    );
+    expect(gameleiraCoverage?.totalSelos).toBe(2);
+    expect(gameleiraCoverage?.comPdf).toBe(0);
+    expect(gameleiraCoverage?.semPdf).toBe(2);
   });
 });
 

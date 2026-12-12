@@ -85,12 +85,27 @@ export async function executeSequentialPdfBatchUpload(params: {
   let errorCount = 0;
   let aborted = false;
   let needsDriveAuth = false;
+  const processedTargetSeloIds = new Set<string>();
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (shouldAbort && shouldAbort()) {
       aborted = true;
       onProgress?.({ id: item.id, status: "cancelado" }, i, items.length);
+      continue;
+    }
+
+    if (processedTargetSeloIds.has(item.targetSelo.id)) {
+      errorCount += 1;
+      onProgress?.(
+        {
+          id: item.id,
+          status: "erro",
+          errorMessage: `Conflito no lote: outro PDF já foi vinculado ao selo ${item.targetSelo.numero_selo} (${item.targetSelo.localizacao}) nesta execução.`,
+        },
+        i,
+        items.length,
+      );
       continue;
     }
 
@@ -109,6 +124,7 @@ export async function executeSequentialPdfBatchUpload(params: {
       continue;
     }
 
+    processedTargetSeloIds.add(item.targetSelo.id);
     onProgress?.({ id: item.id, status: "enviando" }, i, items.length);
 
     try {
@@ -197,4 +213,86 @@ export async function executeSequentialPdfBatchUpload(params: {
     aborted,
     needsDriveAuth,
   };
+}
+
+/**
+ * Remove o vínculo `laudo_pdf_url` de um selo no Supabase e no cache local Dexie
+ * (usado na Auditoria dos PDFs já enviados para limpar atribuições duplicadas ou erradas).
+ */
+export async function unlinkSeloPdfUrl(params: {
+  selo: SeloItem;
+  supabase: SupabaseClient | null;
+}): Promise<void> {
+  const { selo, supabase } = params;
+  let updatedVersion = (selo.version ?? 1) + 1;
+  let updatedAt = new Date().toISOString();
+
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("selos")
+      .update({ laudo_pdf_url: null })
+      .eq("id", selo.id)
+      .select("id, version, updated_at")
+      .single();
+
+    if (error) {
+      throw new Error(`Falha ao desvincular PDF no Supabase: ${error.message}`);
+    }
+    if (data) {
+      if (typeof data.version === "number") updatedVersion = data.version;
+      if (typeof data.updated_at === "string") updatedAt = data.updated_at;
+    }
+  }
+
+  await db.selos.update(selo.id, {
+    laudo_pdf_url: null,
+    version: updatedVersion,
+    updated_at: updatedAt,
+  });
+}
+
+/**
+ * Converte em lote links antigos do Google Drive para o formato leve `/file/d/<ID>/view`
+ * no Supabase e no IndexedDB local.
+ */
+export async function optimizeSeloPdfUrlsBatch(params: {
+  items: Array<{ selo: SeloItem; optimizedUrl: string }>;
+  supabase: SupabaseClient | null;
+}): Promise<number> {
+  const { items, supabase } = params;
+  let updatedCount = 0;
+
+  for (const { selo, optimizedUrl } of items) {
+    if (!optimizedUrl) continue;
+    let updatedVersion = (selo.version ?? 1) + 1;
+    let updatedAt = new Date().toISOString();
+
+    if (supabase) {
+      const { data, error } = await supabase
+        .from("selos")
+        .update({ laudo_pdf_url: optimizedUrl })
+        .eq("id", selo.id)
+        .select("id, version, updated_at")
+        .single();
+
+      if (error) {
+        throw new Error(
+          `Erro ao otimizar link do selo ${selo.numero_selo}: ${error.message}`,
+        );
+      }
+      if (data) {
+        if (typeof data.version === "number") updatedVersion = data.version;
+        if (typeof data.updated_at === "string") updatedAt = data.updated_at;
+      }
+    }
+
+    await db.selos.update(selo.id, {
+      laudo_pdf_url: optimizedUrl,
+      version: updatedVersion,
+      updated_at: updatedAt,
+    });
+    updatedCount += 1;
+  }
+
+  return updatedCount;
 }

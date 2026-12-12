@@ -1,10 +1,21 @@
-import { normalizeArea, normalizeSeal } from "../services/checklistClient";
+import {
+  normalizeArea,
+  normalizeSeal,
+  sanitizeExternalUrl,
+} from "../services/checklistClient";
 import type { SeloItem, ServicoSeloItem } from "../types/checklist";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
-import type {
-  PdfBatchMatchResult,
-  PdfCodeDivergenceCategory,
+import {
+  type PdfBatchMatchResult,
+  type PdfCodeDivergenceCategory,
+  type ServicoTitularSource,
+  buildSeloTitularIndex,
+  resolveSeloTitular,
 } from "./pdfBatchMatcher";
+import {
+  buildOptimizedPdfOpenUrl,
+  extractGoogleDriveFileId,
+} from "./pdfLinks";
 import {
   DEFAULT_SEAL_CANONICAL_STYLE,
   type SealCanonicalStyle,
@@ -554,6 +565,347 @@ export async function exportDatabaseDivergencesExcel(
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const filename = `relatorio-divergencias-selos-areas-${todayIso}.xlsx`;
+  XLSX.writeFile(wb, filename);
+  return filename;
+}
+
+export type UploadedPdfIssueKind =
+  | "pdf_duplicado_entre_selos"
+  | "link_invalido"
+  | "link_nao_otimizado"
+  | "divergencia_com_lote"
+  | "sem_titular_para_conferencia"
+  | "conforme";
+
+export interface UploadedPdfAuditItem {
+  selo: SeloItem;
+  titular: string;
+  rawUrl: string;
+  optimizedUrl: string | null;
+  driveFileId: string | null;
+  issueKind: UploadedPdfIssueKind;
+  issueLabel: string;
+  severity: "critico" | "atencao" | "ok";
+  detail: string;
+  duplicatePeers: string[];
+}
+
+export interface UploadedPdfAreaCoverage {
+  area: string;
+  totalSelos: number;
+  comPdf: number;
+  semPdf: number;
+  duplicados: number;
+  linksNaoOtimizados: number;
+  semTitular: number;
+  divergentesLote: number;
+  percentualCobertura: number;
+}
+
+export interface UploadedPdfAuditReport {
+  totalSelosAtivos: number;
+  totalComPdf: number;
+  totalSemPdf: number;
+  totalDuplicados: number;
+  totalLinksNaoOtimizados: number;
+  totalLinksInvalidos: number;
+  totalSemTitular: number;
+  totalDivergentesLote: number;
+  totalConformes: number;
+  byArea: UploadedPdfAreaCoverage[];
+  items: UploadedPdfAuditItem[];
+}
+
+const UPLOADED_ISSUE_LABELS: Record<UploadedPdfIssueKind, string> = {
+  pdf_duplicado_entre_selos: "PDF repetido em 2+ selos (conflito)",
+  link_invalido: "Link de PDF inválido/corrompido",
+  link_nao_otimizado: "Link do Drive não otimizado (p/ converter)",
+  divergencia_com_lote: "Conflito com PDFs do lote carregado",
+  sem_titular_para_conferencia: "Sem titular indexado p/ conferência",
+  conforme: "Conforme (link válido + titular)",
+};
+
+const SEVERITY_ORDER: Record<UploadedPdfAuditItem["severity"], number> = {
+  critico: 0,
+  atencao: 1,
+  ok: 2,
+};
+
+/**
+ * Audita todos os selos ativos que já possuem `laudo_pdf_url` no banco/cache:
+ * - Detecta se o mesmo link/arquivo do Google Drive foi vinculado por engano a 2+ selos diferentes.
+ * - Identifica links inválidos ou ainda no formato antigo (`/open?id=`) passíveis de otimização.
+ * - Verifica se o selo possui titular em `servicos_selos` para conferência segura.
+ * - Opcionalmente cruza contra um lote local de PDFs carregado na tela para apontar colisões.
+ */
+export function auditUploadedSealPdfs(params: {
+  selos: SeloItem[];
+  servicos: ServicoTitularSource[];
+  batchResults?: PdfBatchMatchResult[];
+}): UploadedPdfAuditReport {
+  const activeSelos = params.selos.filter((s) => !s.deleted_at);
+  const titularIndex = buildSeloTitularIndex(params.servicos || []);
+
+  // Agrupa selos que compartilham o mesmo arquivo (por Drive ID ou URL normalizada)
+  const urlKeyToSelos = new Map<string, SeloItem[]>();
+  const batchBySeloId = new Map<string, PdfBatchMatchResult[]>();
+
+  for (const r of params.batchResults || []) {
+    if (r.matchedSelo) {
+      const list = batchBySeloId.get(r.matchedSelo.id) || [];
+      list.push(r);
+      batchBySeloId.set(r.matchedSelo.id, list);
+    }
+  }
+
+  for (const selo of activeSelos) {
+    const rawUrl = String(selo.laudo_pdf_url || "").trim();
+    if (!rawUrl) continue;
+    const optimized = buildOptimizedPdfOpenUrl(rawUrl);
+    const driveId = extractGoogleDriveFileId(rawUrl);
+    const dedupeKey = driveId
+      ? `gdrive:${driveId}`
+      : optimized
+        ? `url:${optimized.toLowerCase()}`
+        : `raw:${rawUrl.toLowerCase()}`;
+
+    const group = urlKeyToSelos.get(dedupeKey) || [];
+    group.push(selo);
+    urlKeyToSelos.set(dedupeKey, group);
+  }
+
+  const areaCoverageMap = new Map<string, UploadedPdfAreaCoverage>();
+  const items: UploadedPdfAuditItem[] = [];
+
+  let totalComPdf = 0;
+  let totalSemPdf = 0;
+  let totalDuplicados = 0;
+  let totalLinksNaoOtimizados = 0;
+  let totalLinksInvalidos = 0;
+  let totalSemTitular = 0;
+  let totalDivergentesLote = 0;
+  let totalConformes = 0;
+
+  for (const selo of activeSelos) {
+    const areaName = (selo.localizacao || "Área não informada").trim();
+    const coverage = areaCoverageMap.get(areaName) || {
+      area: areaName,
+      totalSelos: 0,
+      comPdf: 0,
+      semPdf: 0,
+      duplicados: 0,
+      linksNaoOtimizados: 0,
+      semTitular: 0,
+      divergentesLote: 0,
+      percentualCobertura: 0,
+    };
+
+    coverage.totalSelos += 1;
+
+    const rawUrl = String(selo.laudo_pdf_url || "").trim();
+    if (!rawUrl) {
+      coverage.semPdf += 1;
+      totalSemPdf += 1;
+      areaCoverageMap.set(areaName, coverage);
+      continue;
+    }
+
+    coverage.comPdf += 1;
+    totalComPdf += 1;
+
+    const cleanRaw = sanitizeExternalUrl(rawUrl);
+    const optimizedUrl = buildOptimizedPdfOpenUrl(rawUrl);
+    const driveFileId = extractGoogleDriveFileId(rawUrl);
+    const titular = resolveSeloTitular(selo, titularIndex) || "";
+
+    const dedupeKey = driveFileId
+      ? `gdrive:${driveFileId}`
+      : optimizedUrl
+        ? `url:${optimizedUrl.toLowerCase()}`
+        : `raw:${rawUrl.toLowerCase()}`;
+    const sameFileSelos = urlKeyToSelos.get(dedupeKey) || [];
+    const duplicatePeers = sameFileSelos
+      .filter((other) => other.id !== selo.id)
+      .map(
+        (other) =>
+          `${other.numero_selo} · ${other.localizacao} (Pol. ${other.poligonal})`,
+      );
+
+    const batchMatchesForSelo = batchBySeloId.get(selo.id) || [];
+    const hasBatchMultiTargetConflict = batchMatchesForSelo.length > 1;
+    const isDriveUnoptimized = Boolean(
+      cleanRaw && optimizedUrl && cleanRaw !== optimizedUrl && driveFileId,
+    );
+
+    let issueKind: UploadedPdfIssueKind = "conforme";
+    let severity: UploadedPdfAuditItem["severity"] = "ok";
+    let detail = titular
+      ? `Link válido atribuído ao selo ${selo.numero_selo} (${titular}).`
+      : "Link válido.";
+
+    if (!cleanRaw || !optimizedUrl) {
+      issueKind = "link_invalido";
+      severity = "critico";
+      detail =
+        "A URL salva neste selo não é um link web válido ou foi bloqueada por segurança.";
+      totalLinksInvalidos += 1;
+    } else if (duplicatePeers.length > 0) {
+      issueKind = "pdf_duplicado_entre_selos";
+      severity = "critico";
+      detail = `O mesmo PDF no Drive está vinculado simultaneamente a outro(s) ${duplicatePeers.length} selo(s): ${duplicatePeers.join(" | ")}.`;
+      totalDuplicados += 1;
+      coverage.duplicados += 1;
+    } else if (hasBatchMultiTargetConflict) {
+      issueKind = "divergencia_com_lote";
+      severity = "critico";
+      detail = `${batchMatchesForSelo.length} PDFs diferentes do lote carregado apontam para este selo: ${batchMatchesForSelo.map((m) => m.fileName).join(", ")}.`;
+      totalDivergentesLote += 1;
+      coverage.divergentesLote += 1;
+    } else if (isDriveUnoptimized) {
+      issueKind = "link_nao_otimizado";
+      severity = "atencao";
+      detail =
+        "Link antigo do Google Drive; recomenda-se converter para o padrão leve /file/d/.../view.";
+      totalLinksNaoOtimizados += 1;
+      coverage.linksNaoOtimizados += 1;
+    } else if (!titular) {
+      issueKind = "sem_titular_para_conferencia";
+      severity = "atencao";
+      detail =
+        "Este selo possui PDF, mas não tem proprietário cadastrado em servicos_selos nesta área/poligonal para validar a titularidade.";
+      totalSemTitular += 1;
+      coverage.semTitular += 1;
+    } else {
+      totalConformes += 1;
+    }
+
+    items.push({
+      selo,
+      titular: titular || "—",
+      rawUrl,
+      optimizedUrl,
+      driveFileId,
+      issueKind,
+      issueLabel: UPLOADED_ISSUE_LABELS[issueKind],
+      severity,
+      detail,
+      duplicatePeers,
+    });
+
+    areaCoverageMap.set(areaName, coverage);
+  }
+
+  const byArea = Array.from(areaCoverageMap.values())
+    .map((a) => ({
+      ...a,
+      percentualCobertura:
+        a.totalSelos > 0 ? Math.round((a.comPdf / a.totalSelos) * 1000) / 10 : 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.duplicados - a.duplicados ||
+        b.comPdf - a.comPdf ||
+        a.area.localeCompare(b.area, "pt-BR", { sensitivity: "base" }),
+    );
+
+  items.sort(
+    (a, b) =>
+      SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] ||
+      a.selo.localizacao.localeCompare(b.selo.localizacao, "pt-BR", {
+        sensitivity: "base",
+      }) ||
+      a.selo.numero_selo.localeCompare(b.selo.numero_selo, "pt-BR", {
+        numeric: true,
+      }),
+  );
+
+  return {
+    totalSelosAtivos: activeSelos.length,
+    totalComPdf,
+    totalSemPdf,
+    totalDuplicados,
+    totalLinksNaoOtimizados,
+    totalLinksInvalidos,
+    totalSemTitular,
+    totalDivergentesLote,
+    totalConformes,
+    byArea,
+    items,
+  };
+}
+
+export async function exportUploadedPdfAuditExcel(
+  report: UploadedPdfAuditReport,
+): Promise<string> {
+  const XLSX = await import("xlsx");
+  const wb = XLSX.utils.book_new();
+
+  const areaRows = report.byArea.map((a) => ({
+    "Área / Localização": a.area,
+    "Selos Ativos": a.totalSelos,
+    "Com OS (PDF)": a.comPdf,
+    "Sem OS (PDF)": a.semPdf,
+    "% Cobertura OS": `${a.percentualCobertura.toFixed(1)}%`,
+    "PDFs Duplicados (Conflito)": a.duplicados,
+    "Links Drive p/ Otimizar": a.linksNaoOtimizados,
+    "Sem Titular p/ Conferir": a.semTitular,
+    "Conflito com Lote": a.divergentesLote,
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      areaRows.length > 0
+        ? areaRows
+        : [{ Mensagem: "Nenhum selo cadastrado encontrado." }],
+    ),
+    "Cobertura por Área",
+  );
+
+  const issueRows = report.items
+    .filter((i) => i.severity !== "ok")
+    .map((i) => ({
+      Gravidade: i.severity === "critico" ? "CRÍTICO" : "ATENÇÃO",
+      Diagnóstico: i.issueLabel,
+      "Área / Localização": i.selo.localizacao,
+      Poligonal: i.selo.poligonal,
+      Selo: i.selo.numero_selo,
+      Status: i.selo.status === "finalizado" ? "Finalizado" : "Em andamento",
+      Titular: i.titular,
+      "Outros Selos c/ Mesmo PDF": i.duplicatePeers.join(" | ") || "—",
+      "URL Salva": i.rawUrl,
+      Detalhe: i.detail,
+    }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      issueRows.length > 0
+        ? issueRows
+        : [{ Mensagem: "Nenhum conflito ou alerta encontrado nos PDFs já enviados." }],
+    ),
+    "Conflitos e Alertas",
+  );
+
+  const allPdfRows = report.items.map((i) => ({
+    Situação: i.issueLabel,
+    "Área / Localização": i.selo.localizacao,
+    Poligonal: i.selo.poligonal,
+    Selo: i.selo.numero_selo,
+    Titular: i.titular,
+    "URL Otimizada (OS)": i.optimizedUrl || i.rawUrl,
+    "Drive File ID": i.driveFileId || "—",
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(
+      allPdfRows.length > 0
+        ? allPdfRows
+        : [{ Mensagem: "Nenhum selo com PDF enviado até o momento." }],
+    ),
+    "Todos PDFs Enviados",
+  );
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const filename = `auditoria-pdfs-enviados-${todayIso}.xlsx`;
   XLSX.writeFile(wb, filename);
   return filename;
 }
