@@ -61,6 +61,8 @@ import {
 } from "../utils/acompanhamentoSelosBatch";
 import {
   buildLocationActionHref,
+  isAppsScriptVersionAtLeast,
+  parseAppsScriptSemver,
   sanitizeExternalUrl,
 } from "../services/checklistClient";
 import {
@@ -4688,6 +4690,18 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const updatedMorador = await db.moradores_cpf.get("morador-jaqueline-a52");
     expect(updatedMorador?.selo_id).toBe(createdA52?.id);
   });
+
+  it("reconhece versões do Apps Script iguais ou superiores a v2.11 (como 2.13-supabase-local-sync) sem gerar conflito", () => {
+    expect(parseAppsScriptSemver("2.13-supabase-local-sync")).toEqual({ major: 2, minor: 13 });
+    expect(parseAppsScriptSemver("v2.11")).toEqual({ major: 2, minor: 11 });
+    expect(isAppsScriptVersionAtLeast("2.13-supabase-local-sync", 2, 11)).toBe(true);
+    expect(isAppsScriptVersionAtLeast("2.11-supabase-local-sync", 2, 11)).toBe(true);
+    expect(isAppsScriptVersionAtLeast("3.0", 2, 11)).toBe(true);
+    expect(isAppsScriptVersionAtLeast("2.10-legacy", 2, 11)).toBe(false);
+    expect(isAppsScriptVersionAtLeast("2.8", 2, 11)).toBe(false);
+    expect(isAppsScriptVersionAtLeast("", 2, 11)).toBe(false);
+  });
 });
+
 
 

@@ -168,6 +168,7 @@ export default function App() {
     poligonal: string;
     nonce: number;
   } | null>(null);
+  const [syncOpenAppsScriptNonce, setSyncOpenAppsScriptNonce] = useState<number | null>(null);
   const [visitedTabs, setVisitedTabs] = useState<Record<ActiveTab, boolean>>({
     checklist: true,
     resumo: false,
@@ -852,10 +853,13 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={() => switchTab("servicos_selos")}
+              onClick={() => {
+                setSyncOpenAppsScriptNonce(Date.now());
+                switchTab("sync");
+              }}
               className="px-2.5 py-1 rounded-lg border border-amber-300 text-amber-900 font-semibold"
             >
-              Verificar Apps Script
+              Verificar Apps Script no Sync
             </button>
           </div>
         </div>
@@ -962,10 +966,16 @@ export default function App() {
                       parserVersion !== undefined ? parserVersion : prev.servicosSelosParserVersion,
                   }))
                 }
-                onUpdateGasUrl={async (next) => handleUpdateGasBackupUrl(next)}
+                onOpenAppsScriptInSync={
+                  canManageAdmin
+                    ? () => {
+                        setSyncOpenAppsScriptNonce(Date.now());
+                        switchTab("sync");
+                      }
+                    : undefined
+                }
                 onUpdateServicoSelo={handleUpdateServicoSelo}
                 onCreateServicoSelo={handleCreateServicoSelo}
-                canManageScript={canManageAdmin}
                 syncVersion={syncVersion}
                 initialLookup={servicosLookupTarget}
               />
@@ -997,6 +1007,7 @@ export default function App() {
                 regionMaps={cache.regionMaps}
                 initialSubTab={syncRegionMapTarget ? "mapa_regiao" : null}
                 initialRegionMapTarget={syncRegionMapTarget}
+                initialOpenAppsScriptNonce={syncOpenAppsScriptNonce}
                 onSyncNow={() => triggerSync(true)}
                 onRemoveItem={async (clientOpId) => {
                   await syncEngine.removeOutboxItem(clientOpId);
@@ -1004,6 +1015,13 @@ export default function App() {
                 }}
                 onOpenConflictModal={() => setShowConflictModal(true)}
                 onUpdateGasBackupUrl={handleUpdateGasBackupUrl}
+                onAppsScriptValidated={(parserVersion) =>
+                  setCache((prev) => ({
+                    ...prev,
+                    supportsServicosSelos: true,
+                    servicosSelosParserVersion: parserVersion,
+                  }))
+                }
                 onCreateCadastro={handleCreateCadastro}
                 onMigrationComplete={() => triggerSync(false)}
                 onSignOut={handleSignOut}

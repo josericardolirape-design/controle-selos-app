@@ -1,0 +1,372 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Code2,
+  Copy,
+  FileDown,
+  Link2,
+  RefreshCw,
+  X,
+} from "lucide-react";
+import {
+  isAppsScriptVersionAtLeast,
+  isValidGasUrl,
+  parseAppsScriptSemver,
+  testGasConnection,
+} from "../../services/checklistClient";
+
+interface AppsScriptHelperCardProps {
+  gasUrl: string;
+  isOnline?: boolean;
+  needsScriptUpdate?: boolean;
+  onClose?: () => void;
+  onUpdateGasUrl: (nextUrl: string) => Promise<void> | void;
+  onScriptValidated?: (parserVersion: number, detectedVersion?: string) => void;
+}
+
+export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
+  gasUrl,
+  isOnline = true,
+  needsScriptUpdate = false,
+  onClose,
+  onUpdateGasUrl,
+  onScriptValidated,
+}) => {
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [customGasUrl, setCustomGasUrl] = useState(gasUrl);
+  const [testingUrl, setTestingUrl] = useState(false);
+  const [detectedVersion, setDetectedVersion] = useState<string | null>(null);
+  const [detectedIsUpToDate, setDetectedIsUpToDate] = useState<boolean | null>(null);
+  const [showRawScript, setShowRawScript] = useState(false);
+  const [rawScriptCode, setRawScriptCode] = useState("");
+  const [urlStatusMsg, setUrlStatusMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setCustomGasUrl(gasUrl);
+  }, [gasUrl]);
+
+  useEffect(() => {
+    if (!showRawScript || rawScriptCode) return;
+    let active = true;
+    void import("../../data/optimizedAppsScript").then(({ OPTIMIZED_APPS_SCRIPT_CODE }) => {
+      if (active) setRawScriptCode(OPTIMIZED_APPS_SCRIPT_CODE);
+    });
+    return () => {
+      active = false;
+    };
+  }, [showRawScript, rawScriptCode]);
+
+  const handleTestOrSwitchUrl = useCallback(
+    async (overrideTarget?: string, silentOnError = false) => {
+      const candidate = String(overrideTarget ?? customGasUrl).trim();
+      if (!isValidGasUrl(candidate)) {
+        if (!silentOnError) {
+          setUrlStatusMsg({
+            ok: false,
+            text: "URL inválida. Cole o link completo https://script.google.com/macros/s/.../exec",
+          });
+        }
+        return;
+      }
+      if (!isOnline) {
+        if (!silentOnError) {
+          setUrlStatusMsg({
+            ok: false,
+            text: "Dispositivo offline no momento. Conecte-se à internet para verificar a versão.",
+          });
+        }
+        return;
+      }
+
+      setTestingUrl(true);
+      if (!silentOnError) setUrlStatusMsg(null);
+
+      try {
+        const health = await testGasConnection(candidate);
+        const isNewUrl = candidate !== gasUrl;
+        if (isNewUrl) {
+          await onUpdateGasUrl(candidate);
+        }
+
+        const semver = parseAppsScriptSemver(health.version);
+        const isStrictlyNewerThanBase = Boolean(
+          semver && (semver.major > 2 || (semver.major === 2 && semver.minor > 11)),
+        );
+        const isUpToDate =
+          isAppsScriptVersionAtLeast(health.version, 2, 11) ||
+          Boolean(health.supportsReconcileSupabase);
+        const isCompatible =
+          isUpToDate ||
+          isAppsScriptVersionAtLeast(health.version, 2, 5) ||
+          Boolean(health.supportsCreateServicoSelo);
+
+        setDetectedVersion(health.version);
+        setDetectedIsUpToDate(isUpToDate);
+
+        setUrlStatusMsg({
+          ok: isCompatible,
+          text: isStrictlyNewerThanBase
+            ? `Conectado com sucesso na versão ${health.version} (mais recente que o modelo base v2.11 — nenhuma atualização necessária${isNewUrl ? "; nova URL salva e compartilhada" : ""}).`
+            : isUpToDate
+              ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
+              : isCompatible
+                ? `Conectado na versão anterior (${health.version}). Copie o modelo base v2.11 abaixo e publique uma Nova versão para ativar todos os recursos.`
+                : `Esta URL está respondendo na versão "${health.version}". Atualize para a versão 2.11+ (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
+        });
+
+        if (isCompatible) {
+          const parserVer =
+            isUpToDate || isAppsScriptVersionAtLeast(health.version, 2, 7) ? 5 : 4;
+          onScriptValidated?.(parserVer, health.version);
+        }
+      } catch (err) {
+        if (!silentOnError) {
+          setUrlStatusMsg({
+            ok: false,
+            text:
+              err instanceof Error
+                ? err.message
+                : "Não foi possível validar a versão nesta URL do Apps Script.",
+          });
+        }
+      } finally {
+        setTestingUrl(false);
+      }
+    },
+    [customGasUrl, gasUrl, isOnline, onScriptValidated, onUpdateGasUrl],
+  );
+
+  // Detecta automaticamente a versão publicada na URL atual ao abrir o painel no Sync
+  useEffect(() => {
+    if (!isOnline || !isValidGasUrl(gasUrl)) return;
+    void handleTestOrSwitchUrl(gasUrl, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gasUrl]);
+
+  const handleCopyScript = async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../../data/optimizedAppsScript");
+    try {
+      await navigator.clipboard.writeText(OPTIMIZED_APPS_SCRIPT_CODE);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2500);
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = OPTIMIZED_APPS_SCRIPT_CODE;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+        setCopiedCode(copied);
+        if (copied) {
+          window.setTimeout(() => setCopiedCode(false), 2500);
+        }
+      } catch {
+        setCopiedCode(false);
+      }
+    }
+  };
+
+  const handleDownloadScript = async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../../data/optimizedAppsScript");
+    const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "checklist-obras-apps-script-v2.11.gs";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const showOutdatedWarning =
+    detectedIsUpToDate === false || (detectedIsUpToDate === null && needsScriptUpdate);
+  const isConfirmedCurrent = detectedIsUpToDate === true;
+
+  const containerStyle = showOutdatedWarning
+    ? "bg-amber-50 border-amber-200"
+    : isConfirmedCurrent
+      ? "bg-emerald-50/60 border-emerald-200"
+      : "bg-slate-50 border-slate-200";
+
+  const titleColor = showOutdatedWarning
+    ? "text-amber-950"
+    : isConfirmedCurrent
+      ? "text-emerald-950"
+      : "text-slate-900";
+
+  const bodyColor = showOutdatedWarning
+    ? "text-amber-900"
+    : isConfirmedCurrent
+      ? "text-emerald-900"
+      : "text-slate-600";
+
+  return (
+    <section className={`rounded-2xl border p-4 space-y-3 ${containerStyle}`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="flex items-start gap-2.5">
+          {showOutdatedWarning ? (
+            <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+          ) : isConfirmedCurrent ? (
+            <CheckCircle2 className="w-5 h-5 text-[#176b4d] shrink-0 mt-0.5" />
+          ) : (
+            <Code2 className="w-5 h-5 text-slate-700 shrink-0 mt-0.5" />
+          )}
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className={`text-sm font-bold ${titleColor}`}>
+                Apps Script (Planilha Google &amp; Drive)
+              </h3>
+              {detectedVersion && (
+                <span
+                  className={`text-[11px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md border ${
+                    isConfirmedCurrent
+                      ? "bg-white border-emerald-200 text-[#176b4d]"
+                      : "bg-white border-amber-300 text-amber-900"
+                  }`}
+                >
+                  Ativo: {detectedVersion}
+                </span>
+              )}
+            </div>
+            <p className={`text-xs leading-relaxed ${bodyColor}`}>
+              {isConfirmedCurrent
+                ? `Conexão ativa e compatível na versão ${detectedVersion}. Caso você já rode uma versão personalizada mais recente (como 2.13+), não precisa substituir pelo modelo base v2.11.`
+                : "Gerencie aqui a URL /exec do Apps Script (para envio de PDFs no Drive, Coluna W e abas Local - ...) ou copie o modelo base v2.11 se precisar implantar em outra planilha."}
+            </p>
+            {showOutdatedWarning && (
+              <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5 pt-0.5">
+                <li>
+                  Copie o código abaixo, abra <strong>Extensões &gt; Apps Script</strong> na
+                  planilha, substitua tudo e salve.
+                </li>
+                <li>
+                  Para manter a mesma URL: <strong>Implantar &gt; Gerenciar implantações &gt;
+                  Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>.
+                </li>
+                <li>
+                  Se você clicou em <em>Nova implantação</em>, cole a nova URL{" "}
+                  <code className="font-mono-tabular">/exec</code> abaixo.
+                </li>
+              </ol>
+            )}
+          </div>
+        </div>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Fechar painel do Apps Script"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-600 hover:bg-white/70"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => void handleTestOrSwitchUrl(customGasUrl || gasUrl)}
+          disabled={testingUrl}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${testingUrl ? "animate-spin" : ""}`} />
+          <span>{testingUrl ? "Verificando..." : "Verificar versão atual"}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleCopyScript()}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+        >
+          {copiedCode ? <Check className="w-3.5 h-3.5 text-[#176b4d]" /> : <Copy className="w-3.5 h-3.5" />}
+          <span>{copiedCode ? "Modelo v2.11 copiado!" : "Copiar modelo base (v2.11)"}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleDownloadScript()}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+        >
+          <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
+          <span>Baixar .gs (v2.11)</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowRawScript((prev) => !prev)}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+        >
+          {showRawScript ? "Ocultar código" : "Ver código modelo"}
+        </button>
+      </div>
+
+      {showRawScript && (
+        <div className="space-y-1.5 pt-1">
+          <p className="text-[11px] font-semibold text-slate-700">
+            Clique dentro da caixa para selecionar tudo e copiar (Ctrl+C):
+          </p>
+          <textarea
+            readOnly
+            value={rawScriptCode || "Carregando código do Apps Script..."}
+            onFocus={(e) => e.currentTarget.select()}
+            onClick={(e) => e.currentTarget.select()}
+            rows={8}
+            className="w-full rounded-xl border border-slate-300 bg-white p-3 text-[11px] font-mono text-slate-800 focus:outline-none focus:border-[#176b4d]"
+          />
+        </div>
+      )}
+
+      <div className="pt-2 border-t border-slate-200/80 space-y-2">
+        <label
+          htmlFor="sync-gas-url"
+          className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-800"
+        >
+          <Link2 className="w-3.5 h-3.5 text-[#176b4d]" />
+          <span>URL /exec conectada (compartilhada com toda a equipe)</span>
+        </label>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            id="sync-gas-url"
+            type="url"
+            value={customGasUrl}
+            onChange={(e) => setCustomGasUrl(e.target.value)}
+            placeholder="https://script.google.com/macros/s/.../exec"
+            className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-mono-tabular text-slate-900 focus:border-[#176b4d] focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void handleTestOrSwitchUrl()}
+            disabled={testingUrl}
+            className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-semibold shrink-0"
+          >
+            {customGasUrl.trim() !== gasUrl ? "Testar, salvar e compartilhar" : "Testar URL"}
+          </button>
+        </div>
+        {urlStatusMsg && (
+          <p
+            className={`text-xs font-medium rounded-lg px-3 py-2 border ${
+              urlStatusMsg.ok
+                ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                : "bg-red-50 border-red-200 text-red-900"
+            }`}
+          >
+            {urlStatusMsg.text}
+          </p>
+        )}
+      </div>
+    </section>
+  );
+};

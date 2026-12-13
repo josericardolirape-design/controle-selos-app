@@ -72,11 +72,6 @@ import type {
   ServicoSeloItem,
 } from "../types/checklist";
 
-const AppsScriptHelperCard = lazy(() =>
-  import("./servicos/AppsScriptHelperCard").then((m) => ({
-    default: m.AppsScriptHelperCard,
-  })),
-);
 const ServicosReportTab = lazy(() =>
   import("./servicos/ServicosReportTab").then((m) => ({
     default: m.ServicosReportTab,
@@ -95,10 +90,10 @@ interface ServicosSelosViewProps {
   isConnected: boolean;
   isOnline?: boolean;
   defaultResponsavel?: string;
-  supportsServicosSelos: boolean | null;
+  supportsServicosSelos?: boolean | null;
   servicosSelosParserVersion?: number | null;
-  onMarkSupportsServicosSelos: (supported: boolean, parserVersion?: number | null) => void;
-  onUpdateGasUrl: (nextUrl: string) => Promise<void>;
+  onMarkSupportsServicosSelos?: (supported: boolean, parserVersion?: number | null) => void;
+  onOpenAppsScriptInSync?: () => void;
   onUpdateServicoSelo?: (
     item: ServicoSeloItem,
     payload: {
@@ -123,7 +118,6 @@ interface ServicosSelosViewProps {
     supressao: number;
     responsavel: string;
   }) => Promise<ServicoSeloItem>;
-  canManageScript?: boolean;
   syncVersion?: number;
   onSearchFocusChange?: (focused: boolean) => void;
   initialLookup?: {
@@ -165,13 +159,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   isConnected,
   isOnline = true,
   defaultResponsavel = "",
-  supportsServicosSelos,
   servicosSelosParserVersion,
   onMarkSupportsServicosSelos,
-  onUpdateGasUrl,
+  onOpenAppsScriptInSync,
   onUpdateServicoSelo,
   onCreateServicoSelo,
-  canManageScript = true,
   syncVersion = 0,
   onSearchFocusChange,
   initialLookup = null,
@@ -202,15 +194,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     proprietarioCol?: string;
   } | null>(null);
 
-  const scriptOutdated =
-    supportsServicosSelos === false ||
-    (supportsServicosSelos === true && (servicosSelosParserVersion ?? 0) < 4);
-  const [needsScriptUpdate, setNeedsScriptUpdate] = useState(scriptOutdated);
-  const [showScriptHelper, setShowScriptHelper] = useState(false);
-
-  useEffect(() => {
-    setNeedsScriptUpdate(scriptOutdated);
-  }, [scriptOutdated]);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [exportingSearchPdf, setExportingSearchPdf] = useState(false);
   const [exportingSearchExcel, setExportingSearchExcel] = useState(false);
@@ -328,10 +311,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   useEffect(() => {
     setStoredResponsavelLog(responsavel);
   }, [responsavel]);
-
-  useEffect(() => {
-    setNeedsScriptUpdate(scriptOutdated);
-  }, [scriptOutdated]);
 
   useEffect(() => {
     onSearchFocusChange?.(showLocSuggestions);
@@ -810,8 +789,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               gasUrl,
             );
             const parserVer = gasRes.servicosSelosParserVersion ?? servicosSelosParserVersion ?? 4;
-            onMarkSupportsServicosSelos(true, parserVer);
-            setNeedsScriptUpdate(parserVer < 4);
+            onMarkSupportsServicosSelos?.(true, parserVer);
             const byRow = new Map<number, ServicoSeloItem>();
             for (const gi of gasRes.itens) {
               if (gi.rowNumber > 0) byRow.set(gi.rowNumber, gi);
@@ -881,13 +859,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         setHasSearched(true);
 
         const parserVer = res.servicosSelosParserVersion ?? servicosSelosParserVersion ?? 4;
-        onMarkSupportsServicosSelos(true, parserVer);
-        if (parserVer < 4) {
-          setNeedsScriptUpdate(true);
-          if (parserVer < 3) setShowScriptHelper(true);
-        } else {
-          setNeedsScriptUpdate(false);
-        }
+        onMarkSupportsServicosSelos?.(true, parserVer);
       } catch (gasErr) {
         // Se a base local/Supabase já está carregada, não bloqueia a pesquisa por erro de cabeçalho no backup do Google Sheets
         if (localTableHasData) {
@@ -909,13 +881,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           setSearchError(
             "A aba 'serviços selos' ainda não existe na planilha. Crie a aba com esse nome e insira seus dados manualmente.",
           );
-          onMarkSupportsServicosSelos(true, servicosSelosParserVersion ?? 5);
+          onMarkSupportsServicosSelos?.(true, servicosSelosParserVersion ?? 5);
         } else {
-          setNeedsScriptUpdate(true);
-          setShowScriptHelper(true);
-          onMarkSupportsServicosSelos(false, null);
+          onMarkSupportsServicosSelos?.(false, null);
           setSearchError(
-            "Sua planilha ainda está com uma versão anterior do Apps Script. Copie e implante o Apps Script atualizado abaixo.",
+            "Sua planilha está com uma versão anterior do Apps Script. Abra a aba Sync > Conexão com Google Sheets para verificar ou atualizar.",
           );
         }
       } else {
@@ -1715,32 +1685,6 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         </div>
       </section>
 
-      {/* Banner de atualização do Apps Script (v2.8) — visível apenas para Administrador */}
-      {canManageScript && (needsScriptUpdate || showScriptHelper) && (
-        <Suspense
-          fallback={
-            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-900">
-              Carregando assistente do Apps Script...
-            </div>
-          }
-        >
-          <AppsScriptHelperCard
-            isDesktop={isDesktop}
-            gasUrl={gasUrl}
-            needsScriptUpdate={needsScriptUpdate}
-            onClose={() => {
-              setShowScriptHelper(false);
-              setNeedsScriptUpdate(false);
-            }}
-            onUpdateGasUrl={onUpdateGasUrl}
-            onScriptValidated={(parserVersion) => {
-              onMarkSupportsServicosSelos(true, parserVersion);
-              setNeedsScriptUpdate(false);
-            }}
-          />
-        </Suspense>
-      )}
-
       {viewTab === "pesquisa" && (
         <>
           {/* Modo de pesquisa cruzando aba Selos com aba serviços selos */}
@@ -1766,13 +1710,13 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   <Plus className="w-4 h-4" />
                   <span>Incluir novo serviço</span>
                 </button>
-                {canManageScript && !showScriptHelper && !needsScriptUpdate && (
+                {onOpenAppsScriptInSync && (
                   <button
                     type="button"
-                    onClick={() => setShowScriptHelper(true)}
+                    onClick={onOpenAppsScriptInSync}
                     className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 underline shrink-0 py-1"
                   >
-                    Apps Script
+                    Configurar no Sync
                   </button>
                 )}
               </div>

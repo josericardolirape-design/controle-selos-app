@@ -481,7 +481,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         } else if (summary.needsScriptUpdate && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
             type: "warning",
-            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Atualize o código na planilha para a versão v2.11 (aba Fila & Sync) e clique aqui novamente.`,
+            text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Verifique na aba Sync > Google Sheets & Apps Script (versão mínima v2.11+) e clique aqui novamente.`,
           });
         } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
@@ -2262,7 +2262,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           ) : orcamentoResumo.totalAuditados === 0 ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
               {orcamentoResumo.semValorFinalCount > 0
-                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.11 implantado na planilha) para carregar os valores.`
+                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.11+ implantado na planilha) para carregar os valores.`
                 : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar pendentes (Col. W)' para carregar da Google Planilha."}
             </div>
           ) : (

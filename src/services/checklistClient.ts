@@ -411,6 +411,29 @@ export async function gasPost<T>(
   return data as T;
 }
 
+export function parseAppsScriptSemver(
+  versionStr?: string | null,
+): { major: number; minor: number } | null {
+  const raw = String(versionStr || "").trim();
+  const match = raw.match(/v?(\d+)\.(\d+)/i);
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return null;
+  return { major, minor };
+}
+
+export function isAppsScriptVersionAtLeast(
+  versionStr?: string | null,
+  minMajor = 2,
+  minMinor = 11,
+): boolean {
+  const parsed = parseAppsScriptSemver(versionStr);
+  if (!parsed) return false;
+  if (parsed.major !== minMajor) return parsed.major > minMajor;
+  return parsed.minor >= minMinor;
+}
+
 export async function testGasConnection(
   gasUrl?: string,
 ): Promise<{

@@ -1692,7 +1692,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   />
                   <span>
                     Substituir arquivo com mesmo nome na pasta do Google Drive (requer Apps Script
-                    v2.11)
+                    v2.11+)
                   </span>
                 </label>
               </div>

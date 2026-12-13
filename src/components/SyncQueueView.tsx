@@ -7,7 +7,6 @@ import {
   CloudOff,
   Copy,
   Database,
-  FileDown,
   FileSpreadsheet,
   FileText,
   GitMerge,
@@ -28,7 +27,6 @@ import {
   DEFAULT_GAS_URL,
   getStoredResponsavelLog,
   isValidGasUrl,
-  testGasConnection,
 } from "../services/checklistClient";
 import {
   restoreFieldSealOps,
@@ -59,6 +57,7 @@ import type {
   UserProfile,
 } from "../types/checklist";
 import { PWAInstallButton } from "./PWAInstallButton";
+import { AppsScriptHelperCard } from "./sync/AppsScriptHelperCard";
 
 const ExcelBatchImportTab = lazy(() =>
   import("./servicos/ExcelBatchImportTab").then((m) => ({
@@ -110,10 +109,12 @@ interface SyncQueueViewProps {
   regionMaps?: RegionMapsMap;
   initialSubTab?: SyncSubTabId | null;
   initialRegionMapTarget?: { localizacao: string; poligonal: string; nonce?: number } | null;
+  initialOpenAppsScriptNonce?: number | null;
   onSyncNow: () => Promise<void>;
   onRemoveItem: (clientOpId: string) => Promise<void>;
   onOpenConflictModal: () => void;
   onUpdateGasBackupUrl: (nextUrl: string) => void;
+  onAppsScriptValidated?: (parserVersion: number) => void;
   onCreateCadastro?: (payload: {
     localizacao: string;
     poligonal: string;
@@ -136,27 +137,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   regionMaps = {},
   initialSubTab = null,
   initialRegionMapTarget = null,
+  initialOpenAppsScriptNonce = null,
   onSyncNow,
   onRemoveItem,
   onOpenConflictModal,
   onUpdateGasBackupUrl,
+  onAppsScriptValidated,
   onCreateCadastro,
   onMigrationComplete,
   onSignOut,
 }) => {
   const isDesktop = useIsDesktop();
   const [syncSubTab, setSyncSubTab] = useState<SyncSubTabId>(initialSubTab || "fila");
-  const [backupUrlInput, setBackupUrlInput] = useState(gasBackupUrl || DEFAULT_GAS_URL);
-  const [showSheetsConfig, setShowSheetsConfig] = useState(false);
-  const [copiedScript, setCopiedScript] = useState(false);
-  const [showRawScript, setShowRawScript] = useState(false);
-  const [rawScriptCode, setRawScriptCode] = useState("");
-  const [urlSavedNotice, setUrlSavedNotice] = useState<string | null>(null);
-  const [testingGas, setTestingGas] = useState(false);
-  const [gasCheckResult, setGasCheckResult] = useState<{
-    type: "ok" | "err";
-    text: string;
-  } | null>(null);
+  const [detectedAppsScriptVersion, setDetectedAppsScriptVersion] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [migrationProgress, setMigrationProgress] = useState<SheetsMigrationProgress | null>(null);
   const [migrationSummary, setMigrationSummary] = useState<SheetsMigrationSummary | null>(null);
@@ -175,7 +168,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [healthSnapshot, setHealthSnapshot] = useState<SystemUpdateHealthSnapshot | null>(null);
   const [copiedHealthSql, setCopiedHealthSql] = useState(false);
   const [showMonitorDetails, setShowMonitorDetails] = useState(false);
-  const [showSheetsSection, setShowSheetsSection] = useState(false);
+  const [showSheetsSection, setShowSheetsSection] = useState(Boolean(initialOpenAppsScriptNonce));
   const [showRecoverySection, setShowRecoverySection] = useState(false);
 
   useEffect(() => {
@@ -185,10 +178,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   }, [initialSubTab, initialRegionMapTarget?.nonce]);
 
   useEffect(() => {
-    if (gasBackupUrl && isValidGasUrl(gasBackupUrl)) {
-      setBackupUrlInput(gasBackupUrl);
+    if (initialOpenAppsScriptNonce) {
+      setSyncSubTab("fila");
+      setShowSheetsSection(true);
     }
-  }, [gasBackupUrl]);
+  }, [initialOpenAppsScriptNonce]);
 
   const supabaseReady = isSupabaseConfigured();
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
@@ -206,17 +200,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       setSyncSubTab("fila");
     }
   }, [isDesktop, isAdmin, syncSubTab]);
-
-  useEffect(() => {
-    if (!showRawScript || rawScriptCode) return;
-    let active = true;
-    void import("../data/optimizedAppsScript").then((m) => {
-      if (active) setRawScriptCode(m.OPTIMIZED_APPS_SCRIPT_CODE);
-    });
-    return () => {
-      active = false;
-    };
-  }, [showRawScript, rawScriptCode]);
 
   const handleRunHealthCheck = async () => {
     setHealthLoading(true);
@@ -265,98 +248,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     }
   };
 
-  const handleCopyScript = async () => {
-    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
-    try {
-      await navigator.clipboard.writeText(OPTIMIZED_APPS_SCRIPT_CODE);
-      setCopiedScript(true);
-      window.setTimeout(() => setCopiedScript(false), 2500);
-    } catch {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = OPTIMIZED_APPS_SCRIPT_CODE;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        const ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-        setCopiedScript(ok);
-        if (ok) window.setTimeout(() => setCopiedScript(false), 2500);
-      } catch {
-        setCopiedScript(false);
-      }
-    }
-  };
-
-  const handleDownloadScript = async () => {
-    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
-    const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "checklist-obras-apps-script-v2.11.gs";
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-  };
-
-  const handleSaveGasUrlOnly = () => {
-    setMigrationError(null);
-    setUrlSavedNotice(null);
-    const url = backupUrlInput.trim();
-    if (!isValidGasUrl(url)) {
-      setMigrationError("Informe uma URL válida do Google Apps Script terminando em /exec.");
-      return;
-    }
-    onUpdateGasBackupUrl(url);
-    setUrlSavedNotice("URL salva e compartilhada com toda a equipe via Supabase.");
-    window.setTimeout(() => setUrlSavedNotice(null), 5000);
-  };
-
-  const handleTestGasConnection = async () => {
-    setGasCheckResult(null);
-    const targetUrl = (backupUrlInput || gasBackupUrl || DEFAULT_GAS_URL).trim();
-    if (!isValidGasUrl(targetUrl)) {
-      setGasCheckResult({
-        type: "err",
-        text: "A URL /exec do Apps Script é inválida. Abra 'Configurar / Importar planilha' e cole a URL terminando em /exec.",
-      });
-      return;
-    }
-    if (!syncStatus.online) {
-      setGasCheckResult({
-        type: "err",
-        text: "Sem internet no dispositivo no momento para testar o Google Sheets.",
-      });
-      return;
-    }
-    setTestingGas(true);
-    try {
-      const res = await testGasConnection(targetUrl);
-      setGasCheckResult({
-        type: "ok",
-        text: res.supportsReconcileSupabase
-          ? `Planilha Google conectada (Apps Script ${res.version}). Autoridade do Supabase e atualização/criação automática das abas "Local - ..." ativas.`
-          : `Planilha conectada (Apps Script ${res.version}), mas em versão anterior: copie o Script v2.11 e publique em Gerenciar implantações > Editar > Nova versão para ativar a correção pela autoridade do Supabase e atualização das abas "Local - ...".`,
-      });
-    } catch (err) {
-      setGasCheckResult({
-        type: "err",
-        text:
-          err instanceof Error
-            ? err.message
-            : "Não foi possível comunicar com o Google Apps Script.",
-      });
-    } finally {
-      setTestingGas(false);
-    }
-  };
-
   const handlePushSupabaseToGoogleSheets = async () => {
     setPushSheetsError(null);
     setPushSheetsSummary(null);
@@ -367,9 +258,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       return;
     }
 
-    const url = (backupUrlInput || gasBackupUrl || DEFAULT_GAS_URL).trim();
+    const url = (gasBackupUrl || DEFAULT_GAS_URL).trim();
     if (!isValidGasUrl(url)) {
-      setPushSheetsError("Informe uma URL válida do Google Apps Script terminando em /exec.");
+      setPushSheetsError("Informe uma URL válida do Google Apps Script terminando em /exec no painel Apps Script abaixo.");
       return;
     }
 
@@ -409,9 +300,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       return;
     }
 
-    const url = backupUrlInput.trim();
+    const url = (gasBackupUrl || DEFAULT_GAS_URL).trim();
     if (!isValidGasUrl(url)) {
-      setMigrationError("Informe uma URL válida do Google Apps Script terminando em /exec.");
+      setMigrationError("Informe uma URL válida do Google Apps Script terminando em /exec no painel Apps Script abaixo.");
       return;
     }
 
@@ -439,11 +330,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       setMigrating(false);
       setMigrationProgress(null);
     }
-  };
-
-  const handleRunMigration = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await runGoogleSheetsImport(false);
   };
 
   const handleScanFieldRecovery = async () => {
@@ -1196,20 +1082,27 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         )}
       </section>
 
-      {/* Integração / Migração do Google Sheets (recolhível para manter a tela limpa; visível apenas para Administrador) */}
+      {/* Integração Google Sheets & Apps Script (centralizado no Sync; visível apenas para Administrador) */}
       {isAdmin && (
         <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">
               <FileSpreadsheet className="w-5 h-5 text-[#176b4d] shrink-0 mt-0.5" />
               <div className="space-y-0.5 min-w-0">
-                <h2 className="text-sm sm:text-base font-bold text-slate-900">
-                  Conexão com Google Sheets (Administrador)
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900">
+                    Google Sheets &amp; Apps Script (Programação)
+                  </h2>
+                  {detectedAppsScriptVersion && (
+                    <span className="text-[11px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[#176b4d]">
+                      {detectedAppsScriptVersion}
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
-                  {isValidGasUrl(gasBackupUrl)
-                    ? "Link /exec conectado e espelhando dados automaticamente."
-                    : "Configure o link /exec para espelhar dados na planilha."}
+                  {isValidGasUrl(gasBackupUrl || DEFAULT_GAS_URL)
+                    ? "URL /exec conectada. Gerencie aqui o Apps Script, Drive e espelhamento."
+                    : "Configure a URL /exec do Apps Script para espelhar na planilha e Drive."}
                 </p>
               </div>
             </div>
@@ -1218,183 +1111,92 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               onClick={() => setShowSheetsSection((prev) => !prev)}
               className="min-h-[36px] px-3.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 shrink-0"
             >
-              {showSheetsSection ? "Recolher" : "Expandir ferramentas Sheets"}
+              {showSheetsSection ? "Recolher" : "Gerenciar Apps Script & Sheets"}
             </button>
           </div>
 
           {showSheetsSection && (
-            <>
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-              <button
-                type="button"
-                disabled={testingGas || migrating || pushingToSheets || !syncStatus.online}
-                onClick={() => void handleTestGasConnection()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5"
-              >
-                <Wifi className={`w-3.5 h-3.5 ${testingGas ? "animate-pulse" : ""}`} />
-                <span>{testingGas ? "Testando..." : "Testar conexão"}</span>
-              </button>
-              <button
-                type="button"
-                disabled={pushingToSheets || migrating || !supabaseReady || !syncStatus.online}
-                onClick={() => void handlePushSupabaseToGoogleSheets()}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
-              >
-                <UploadCloud className={`w-3.5 h-3.5 shrink-0 ${pushingToSheets ? "animate-pulse" : ""}`} />
-                <span>
-                  {pushingToSheets
-                    ? "Corrigindo Planilha..."
-                    : "Corrigir Planilha Google (Supabase prevalece)"}
-                </span>
-              </button>
-              <button
-                type="button"
-                disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
-                onClick={() => void runGoogleSheetsImport(true)}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${migrating ? "animate-spin" : ""}`} />
-                <span>
-                  {migrating
-                    ? "Atualizando da planilha..."
-                    : "Atualizar App pela Planilha Google (Oficial)"}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleCopyScript()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#176b4d]/10 hover:bg-[#176b4d]/15 text-[#176b4d] text-xs font-semibold flex items-center gap-1.5"
-              >
-                {copiedScript ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedScript ? "Copiado!" : "Copiar Script v2.11"}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDownloadScript()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
-              >
-                <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-                <span>Baixar .gs (v2.11)</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSheetsConfig((prev) => !prev)}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
-              >
-                {showSheetsConfig ? "Ocultar configurações" : "Configurar / Importar planilha"}
-              </button>
-          </div>
+            <div className="space-y-4 pt-1">
+              <AppsScriptHelperCard
+                gasUrl={gasBackupUrl || DEFAULT_GAS_URL}
+                isOnline={syncStatus.online}
+                onUpdateGasUrl={(nextUrl) => onUpdateGasBackupUrl(nextUrl)}
+                onScriptValidated={(parserVersion, detectedVer) => {
+                  if (detectedVer) setDetectedAppsScriptVersion(detectedVer);
+                  onAppsScriptValidated?.(parserVersion);
+                }}
+              />
 
-          {gasCheckResult && (
-            <div
-              className={`rounded-xl px-3.5 py-2.5 text-xs font-medium flex items-start gap-2 ${
-                gasCheckResult.type === "ok"
-                  ? "bg-emerald-50 border border-emerald-200 text-emerald-900"
-                  : "bg-red-50 border border-red-200 text-red-900"
-              }`}
-            >
-              {gasCheckResult.type === "ok" ? (
-                <CheckCircle2 className="w-4 h-4 text-[#176b4d] shrink-0 mt-0.5" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              )}
-              <span>{gasCheckResult.text}</span>
-            </div>
-          )}
-
-          <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
-            <strong>Regra de autoridade:</strong> O Supabase e os uploads em Excel têm prioridade total sobre a Planilha Google. Em divergências, o <strong>Supabase prevalece</strong>; clique em <strong>Corrigir Planilha Google (Supabase prevalece)</strong> para alinhar a aba Selos/Áreas e atualizar/criar automaticamente todas as abas <strong>&quot;Local - ...&quot;</strong>.
-          </p>
-
-          {pushSheetsProgress && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin text-slate-900 shrink-0" />
-              <span>{pushSheetsProgress}</span>
-            </div>
-          )}
-
-          {pushSheetsError && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
-              {pushSheetsError}
-            </div>
-          )}
-
-          {pushSheetsSummary && (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-              <div className="font-bold">
-                Planilha Google corrigida pelo Supabase ({pushSheetsSummary.versaoScript || "v2.11"}):
-              </div>
-              <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                <div>Selos corrigidos: {pushSheetsSummary.stats.selosUpdated}</div>
-                <div>Selos criados: {pushSheetsSummary.stats.selosCreated}</div>
-                <div>Selos removidos: {pushSheetsSummary.stats.selosDeleted}</div>
-                <div>Áreas atualizadas: {pushSheetsSummary.stats.areasUpdated + pushSheetsSummary.stats.areasCreated}</div>
-                <div>Abas Local atualizadas: {pushSheetsSummary.stats.locationTabsSynced}</div>
-                <div>Novas abas Local criadas: {pushSheetsSummary.stats.locationTabsCreated}</div>
-              </div>
-            </div>
-          )}
-
-          {!showSheetsConfig && migrationProgress && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
-              <span>
-                <strong>{migrationProgress.stage}:</strong> {migrationProgress.detail}
-              </span>
-            </div>
-          )}
-
-          {!showSheetsConfig && migrationError && (
-            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
-              {migrationError}
-            </div>
-          )}
-
-          {!showSheetsConfig && migrationSummary && (
-            <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-              <div className="font-bold">Reconciliação com a Planilha Oficial concluída:</div>
-              <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
-                <div>Localizações: {migrationSummary.areasImported}</div>
-                <div>Poligonais: {migrationSummary.poligonaisImported}</div>
-                <div>Selos: {migrationSummary.selosImported}</div>
-                <div>Visitorias: {migrationSummary.visitoriasImported}</div>
-                <div>Serviços: {migrationSummary.servicosSelosImported}</div>
-              </div>
-              {migrationSummary.warnings.length > 0 && (
-                <ul className="list-disc pl-4 text-amber-900 space-y-0.5 pt-1">
-                  {migrationSummary.warnings.slice(0, 6).map((w, idx) => (
-                    <li key={idx}>{w}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          {showSheetsConfig && (
-            <form onSubmit={(e) => void handleRunMigration(e)} className="space-y-3 pt-2 border-t border-slate-100">
-              <div>
-                <label
-                  htmlFor="backup-gas-url"
-                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={pushingToSheets || migrating || !supabaseReady || !syncStatus.online}
+                  onClick={() => void handlePushSupabaseToGoogleSheets()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
                 >
-                  URL do Web App do Google Apps Script (/exec)
-                </label>
-                <input
-                  id="backup-gas-url"
-                  type="url"
-                  value={backupUrlInput}
-                  onChange={(e) => setBackupUrlInput(e.target.value)}
-                  placeholder="https://script.google.com/macros/s/.../exec"
-                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm font-mono-tabular text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Se você atualizar o código no Apps Script usando <strong>Gerenciar implantações &gt; Editar &gt; Nova versão</strong>, essa URL não muda.
-                </p>
+                  <UploadCloud className={`w-3.5 h-3.5 shrink-0 ${pushingToSheets ? "animate-pulse" : ""}`} />
+                  <span>
+                    {pushingToSheets
+                      ? "Corrigindo Planilha..."
+                      : "Corrigir Planilha Google (Supabase prevalece)"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
+                  onClick={() => void runGoogleSheetsImport(true)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${migrating ? "animate-spin" : ""}`} />
+                  <span>
+                    {migrating
+                      ? "Atualizando da planilha..."
+                      : "Atualizar App pela Planilha Google (Oficial)"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
+                  onClick={() => void runGoogleSheetsImport(false)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Database className="w-3.5 h-3.5 text-slate-600" />
+                  <span>
+                    {migrating ? "Importando..." : "Importar tudo (inclui Serviços Selos)"}
+                  </span>
+                </button>
               </div>
 
-              {urlSavedNotice && (
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs text-emerald-900 font-medium">
-                  {urlSavedNotice}
+              <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
+                <strong>Regra de autoridade:</strong> O Supabase e os uploads em Excel têm prioridade total sobre a Planilha Google. Em divergências, o <strong>Supabase prevalece</strong>; clique em <strong>Corrigir Planilha Google (Supabase prevalece)</strong> para alinhar a aba Selos/Áreas e atualizar/criar automaticamente todas as abas <strong>&quot;Local - ...&quot;</strong>.
+              </p>
+
+              {pushSheetsProgress && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 animate-spin text-slate-900 shrink-0" />
+                  <span>{pushSheetsProgress}</span>
+                </div>
+              )}
+
+              {pushSheetsError && (
+                <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+                  {pushSheetsError}
+                </div>
+              )}
+
+              {pushSheetsSummary && (
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+                  <div className="font-bold">
+                    Planilha Google corrigida pelo Supabase ({pushSheetsSummary.versaoScript || "v2.11+"}):
+                  </div>
+                  <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                    <div>Selos corrigidos: {pushSheetsSummary.stats.selosUpdated}</div>
+                    <div>Selos criados: {pushSheetsSummary.stats.selosCreated}</div>
+                    <div>Selos removidos: {pushSheetsSummary.stats.selosDeleted}</div>
+                    <div>Áreas atualizadas: {pushSheetsSummary.stats.areasUpdated + pushSheetsSummary.stats.areasCreated}</div>
+                    <div>Abas Local atualizadas: {pushSheetsSummary.stats.locationTabsSynced}</div>
+                    <div>Novas abas Local criadas: {pushSheetsSummary.stats.locationTabsCreated}</div>
+                  </div>
                 </div>
               )}
 
@@ -1415,7 +1217,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
               {migrationSummary && (
                 <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-                  <div className="font-bold">Reconciliação concluída com a planilha original intacta:</div>
+                  <div className="font-bold">Reconciliação com a Planilha Oficial concluída:</div>
                   <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-5 gap-2">
                     <div>Localizações: {migrationSummary.areasImported}</div>
                     <div>Poligonais: {migrationSummary.poligonaisImported}</div>
@@ -1432,53 +1234,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   )}
                 </div>
               )}
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={handleSaveGasUrlOnly}
-                  disabled={migrating}
-                  className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold"
-                >
-                  Salvar URL compartilhada
-                </button>
-                <button
-                  type="submit"
-                  disabled={migrating || !supabaseReady || !syncStatus.online}
-                  className="min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
-                >
-                  <Database className="w-4 h-4" />
-                  <span>
-                    {migrating ? "Importando tudo..." : "Importar tudo (inclui Serviços Selos)"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowRawScript((prev) => !prev)}
-                  className="min-h-[44px] px-3.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold"
-                >
-                  {showRawScript ? "Ocultar código v2.11" : "Ver e selecionar código v2.11"}
-                </button>
-              </div>
-
-              {showRawScript && (
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[11px] font-semibold text-slate-700">
-                    Clique dentro da caixa para selecionar tudo e copiar (Ctrl+C):
-                  </p>
-                  <textarea
-                    readOnly
-                    value={rawScriptCode || "Carregando código v2.11..."}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onClick={(e) => e.currentTarget.select()}
-                    rows={8}
-                    className="w-full rounded-xl border border-slate-300 bg-slate-50 p-3 text-[11px] font-mono text-slate-800 focus:bg-white focus:outline-none focus:border-[#176b4d]"
-                  />
-                </div>
-              )}
-            </form>
-          )}
-            </>
+            </div>
           )}
         </section>
       )}
