@@ -51,6 +51,7 @@ import type { AreaItem, MoradorCpfItem, SeloItem } from "../../types/checklist";
 import {
   type PdfBatchInputFile,
   type PdfBatchMatchResult,
+  type PdfLocationScope,
   type ServicoTitularSource,
   buildSeloTitularIndex,
   matchPdfBatchToSelos,
@@ -58,13 +59,18 @@ import {
   resolveSeloTitular,
 } from "../../utils/pdfBatchMatcher";
 import {
+  buildPdfDocumentKey,
+  comparePdfVariantsForPrimary,
+  groupPdfFilesByDocument,
+} from "../../utils/pdfDocumentVersions";
+import {
   auditUploadedSealPdfs,
   exportPdfBatchDivergencesExcel,
   exportUploadedPdfAuditExcel,
   summarizePdfBatchDivergences,
 } from "../../utils/pdfDivergenceReport";
 import { formatCpfDigits, readPdfFirstPageCpf } from "../../utils/pdfFirstPageReader";
-import { buildOptimizedPdfOpenUrl } from "../../utils/pdfLinks";
+import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../../utils/pdfLinks";
 
 const PAGE_SIZE = 25;
 const MAX_PDF_BYTES = 25 * 1024 * 1024;
@@ -199,6 +205,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     currentFile: string;
     foundCpfCount: number;
   } | null>(null);
+
+  // Núcleo/poligonal do lote escolhidos pelo usuário (identifica a localização sem CPF/OCR)
+  const [scopeLocalizacao, setScopeLocalizacao] = useState("");
+  const [scopePoligonal, setScopePoligonal] = useState("");
+  const locationScopeRef = useRef<PdfLocationScope>({});
 
   const [skipExisting, setSkipExisting] = useState(true);
   const [replaceDriveDuplicate, setReplaceDriveDuplicate] = useState(true);
@@ -479,6 +490,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             areas,
             servicos: servicosSource,
             moradoresCpf: moradoresSource,
+            locationScope: locationScopeRef.current,
           });
           setMatches(reMatched);
         }
@@ -549,6 +561,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           areas,
           servicos: currentServicos,
           moradoresCpf: currentMoradores,
+          locationScope: locationScopeRef.current,
         });
 
         setMatches(initialResults);
@@ -582,6 +595,59 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     ],
   );
 
+  const scopeLocalizacaoOptions = useMemo(
+    () =>
+      Array.from(new Set(activeSelos.map((s) => String(s.localizacao || "").trim()).filter(Boolean))).sort(
+        (a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }),
+      ),
+    [activeSelos],
+  );
+
+  const scopePoligonalOptions = useMemo(() => {
+    if (!scopeLocalizacao) return [];
+    return Array.from(
+      new Set(
+        activeSelos
+          .filter((s) => String(s.localizacao || "").trim() === scopeLocalizacao)
+          .map((s) => String(s.poligonal || "").trim())
+          .filter(Boolean),
+      ),
+    ).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }));
+  }, [activeSelos, scopeLocalizacao]);
+
+  // Reaplica o cruzamento dos PDFs já carregados quando o núcleo/poligonal do lote muda
+  const applyLocationScope = (nextLocalizacao: string, nextPoligonal: string) => {
+    setScopeLocalizacao(nextLocalizacao);
+    setScopePoligonal(nextPoligonal);
+    const scope: PdfLocationScope = {};
+    if (nextLocalizacao) scope.localizacao = nextLocalizacao;
+    if (nextPoligonal) scope.poligonal = nextPoligonal;
+    locationScopeRef.current = scope;
+    if (matches.length === 0) return;
+
+    const inputs: PdfBatchInputFile[] = matches.map((m) => ({
+      id: m.id,
+      fileName: m.fileName,
+      relativePath: m.relativePath,
+      sizeBytes: m.sizeBytes,
+      file: m.file,
+      pdfContentCpf: m.effectiveCpfOrigin === "primeira_pagina" ? m.effectiveCpfDigits : undefined,
+      pdfContentOwner: m.clues.extractedOwnerName,
+      pdfPage1Status: m.pdfPage1Status,
+    }));
+    setMatches(
+      matchPdfBatchToSelos({
+        files: inputs,
+        selos: activeSelos,
+        areas,
+        servicos: servicosSnapshot,
+        moradoresCpf: moradoresSnapshot,
+        locationScope: scope,
+      }),
+    );
+    setPage(1);
+  };
+
   const handleFileListSelected = async (fileList: FileList) => {
     const items: FileWithRelPath[] = Array.from(fileList).map((file) => ({
       file,
@@ -601,13 +667,26 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   };
 
   const resolvedRows = useMemo(() => {
-    // Recalcula colisões considerando alterações manuais
-    const targetCounts = new Map<string, number>();
+    // Recalcula colisões considerando alterações manuais.
+    // Cópias `(1)` e versões `(01)` do mesmo laudo contam como UM documento:
+    // só há conflito quando documentos diferentes apontam para o mesmo selo.
+    const docKeysBySelo = new Map<string, Set<string>>();
+    const rowsByDocKey = new Map<string, PdfBatchMatchResult[]>();
     const interim = matches.map((row) => {
       const hasOverride = Object.prototype.hasOwnProperty.call(manualOverrides, row.id);
       const effectiveSelo = hasOverride ? manualOverrides[row.id] : row.matchedSelo;
+      const documentKey = buildPdfDocumentKey({
+        fileName: row.fileName,
+        relativePath: row.relativePath,
+        targetSeloId: effectiveSelo?.id ?? null,
+      });
+      const docRows = rowsByDocKey.get(documentKey) || [];
+      docRows.push(row);
+      rowsByDocKey.set(documentKey, docRows);
       if (effectiveSelo) {
-        targetCounts.set(effectiveSelo.id, (targetCounts.get(effectiveSelo.id) || 0) + 1);
+        const keys = docKeysBySelo.get(effectiveSelo.id) || new Set<string>();
+        keys.add(documentKey);
+        docKeysBySelo.set(effectiveSelo.id, keys);
       }
       const effectiveStatus: PdfBatchMatchResult["status"] = effectiveSelo
         ? "matched"
@@ -631,15 +710,31 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         uploadState,
         oversize,
         hasOverride,
+        documentKey,
       };
     });
 
-    return interim.map((item) => ({
-      ...item,
-      duplicateTargetInBatch: Boolean(
-        item.effectiveSelo && (targetCounts.get(item.effectiveSelo.id) || 0) > 1,
-      ),
-    }));
+    const primaryRowIdByDocKey = new Map<string, string>();
+    for (const [key, docRows] of rowsByDocKey) {
+      const sorted = [...docRows].sort((a, b) =>
+        comparePdfVariantsForPrimary(a.variant, b.variant),
+      );
+      primaryRowIdByDocKey.set(key, sorted[0].id);
+    }
+
+    return interim.map((item) => {
+      const documentGroupSize = (rowsByDocKey.get(item.documentKey) || []).length;
+      return {
+        ...item,
+        documentGroupSize,
+        // Cópia/versão anterior de um laudo cujo arquivo principal já está no lote
+        isSecondaryVariant:
+          documentGroupSize > 1 && primaryRowIdByDocKey.get(item.documentKey) !== item.row.id,
+        duplicateTargetInBatch: Boolean(
+          item.effectiveSelo && (docKeysBySelo.get(item.effectiveSelo.id)?.size || 0) > 1,
+        ),
+      };
+    });
   }, [manualOverrides, matches, rowStates, titularBySeloId]);
 
   const stats = useMemo(() => {
@@ -664,6 +759,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         item.effectiveSelo &&
         item.row.file &&
         !item.oversize &&
+        !item.isSecondaryVariant &&
         (!skipExisting || !item.alreadyHasPdf) &&
         item.uploadState?.status !== "enviado"
       ) {
@@ -912,7 +1008,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const seenSeloIds = new Set<string>();
     for (const r of driveMatchResults) {
       if (r.status !== "matched" || !r.matchedSelo) continue;
+      // Documentos diferentes no mesmo selo: nunca vincula automaticamente
       if (r.duplicateTargetInBatch || seenSeloIds.has(r.matchedSelo.id)) continue;
+      // Do mesmo laudo (cópias/versões), só a variante principal é vinculada
+      if (!r.isPrimaryVariant) continue;
+      // Nunca sobrescreve um PDF já associado ao selo
       const existingUrl = String(r.matchedSelo.laudo_pdf_url || "").trim();
       if (existingUrl) continue;
       const driveFile = driveEntryById.get(r.id);
@@ -927,6 +1027,32 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     }
     return list;
   }, [driveEntryById, driveMatchResults]);
+
+  // Um item por laudo: cópias `(1)` e versões `(01)` ficam agrupadas no mesmo documento
+  const driveDocumentGroups = useMemo(
+    () =>
+      groupPdfFilesByDocument(
+        driveMatchResults,
+        (r) => r.documentKey,
+        (r) => r.variant,
+      ),
+    [driveMatchResults],
+  );
+
+  const driveDocumentStats = useMemo(() => {
+    let alreadyLinked = 0;
+    let conflicts = 0;
+    let unidentified = 0;
+    let withVersions = 0;
+    for (const g of driveDocumentGroups) {
+      if (g.items.length > 1) withVersions += 1;
+      const p = g.primary;
+      if (p.status !== "matched" || !p.matchedSelo) unidentified += 1;
+      else if (p.duplicateTargetInBatch) conflicts += 1;
+      else if (String(p.matchedSelo.laudo_pdf_url || "").trim()) alreadyLinked += 1;
+    }
+    return { alreadyLinked, conflicts, unidentified, withVersions };
+  }, [driveDocumentGroups]);
 
   const handleScanGoogleDrivePdfs = async () => {
     if (driveScanLoading) return;
@@ -1165,6 +1291,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const conflictingDuplicateSeals = new Set<string>();
     for (const item of resolvedRows) {
       if (!item.effectiveSelo || !item.row.file || item.oversize) continue;
+      // Do mesmo laudo, só o arquivo principal (versão mais recente) é enviado
+      if (item.isSecondaryVariant) continue;
       if (onlyFailedRows) {
         if (item.uploadState?.status !== "erro") continue;
       } else {
@@ -1186,14 +1314,14 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
     if (conflictingDuplicateSeals.size > 0 && queue.length === 0) {
       setUploadError(
-        `Existem 2+ PDFs apontando para o mesmo selo (${Array.from(conflictingDuplicateSeals).join(", ")}). Desvincule o arquivo excedente antes de enviar para evitar conflito.`,
+        `Existem documentos diferentes apontando para o mesmo selo (${Array.from(conflictingDuplicateSeals).join(", ")}). Desvincule o arquivo excedente antes de enviar para evitar conflito.`,
       );
       return;
     }
 
     if (conflictingDuplicateSeals.size > 0) {
       setUploadError(
-        `Atenção: ${conflictingDuplicateSeals.size} selo(s) com 2+ PDFs no mesmo lote (${Array.from(conflictingDuplicateSeals).join(", ")}) ficaram de fora até você revisar.`,
+        `Atenção: ${conflictingDuplicateSeals.size} selo(s) com documentos diferentes no mesmo lote (${Array.from(conflictingDuplicateSeals).join(", ")}) ficaram de fora até você revisar.`,
       );
     }
 
@@ -1426,6 +1554,67 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             }
           }}
         />
+
+        {/* Localização do lote: NÚCLEO + POLIGONAL (dispensa CPF/OCR para identificar o selo) */}
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-2.5">
+          <div className="space-y-0.5">
+            <p className="text-xs font-bold text-emerald-950">
+              Localização deste lote (recomendado para evitar ambíguos)
+            </p>
+            <p className="text-[11px] text-emerald-900">
+              Escolha o <strong>Núcleo</strong> e, se souber, a <strong>Poligonal</strong> dos PDFs
+              que vai enviar. O selo passa a ser identificado só pela{" "}
+              <strong>Quadra + Unidade</strong> do nome do arquivo dentro dessa localização, sem
+              depender de CPF nem da leitura do PDF.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] gap-2 items-end">
+            <label className="space-y-1 min-w-0">
+              <span className="block text-[11px] font-semibold text-slate-700">Núcleo (localização)</span>
+              <select
+                aria-label="Núcleo (localização) do lote"
+                value={scopeLocalizacao}
+                disabled={uploading || matchingBusy || page1ScanBusy}
+                onChange={(e) => applyLocationScope(e.target.value, "")}
+                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900"
+              >
+                <option value="">Todos os núcleos (identificação automática)</option>
+                {scopeLocalizacaoOptions.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {loc}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 min-w-0">
+              <span className="block text-[11px] font-semibold text-slate-700">Poligonal</span>
+              <select
+                aria-label="Poligonal do lote"
+                value={scopePoligonal}
+                disabled={!scopeLocalizacao || uploading || matchingBusy || page1ScanBusy}
+                onChange={(e) => applyLocationScope(scopeLocalizacao, e.target.value)}
+                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900 disabled:opacity-50"
+              >
+                <option value="">Todas</option>
+                {scopePoligonalOptions.map((pol) => (
+                  <option key={pol} value={pol}>
+                    {pol}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {scopeLocalizacao && (
+              <button
+                type="button"
+                disabled={uploading || matchingBusy || page1ScanBusy}
+                onClick={() => applyLocationScope("", "")}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800"
+              >
+                Limpar
+              </button>
+            )}
+          </div>
+        </div>
 
         <div
           onDragOver={(e) => {
@@ -1920,7 +2109,20 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                           )}
                           {item.duplicateTargetInBatch && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
-                              2+ PDFs no mesmo selo
+                              Documentos diferentes no mesmo selo
+                            </span>
+                          )}
+                          {(row.variant.kind !== "original" || item.documentGroupSize > 1) && (
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-bold">
+                              {row.variant.label}
+                              {item.documentGroupSize > 1
+                                ? ` · mesmo laudo (${item.documentGroupSize} arquivos)`
+                                : ""}
+                            </span>
+                          )}
+                          {item.isSecondaryVariant && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold">
+                              Não será enviado (o arquivo principal deste laudo já está no lote)
                             </span>
                           )}
                           {!item.hasOverride && row.divergence.category === "padrao_qu" && (
@@ -2363,16 +2565,14 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                 </p>
                 {!driveScanError && driveFilesFound.length > 0 && (
                   <p className="text-[11px] text-amber-900">
-                    {driveLinkableItems.length} PDF(s) do Drive pronto(s) para vincular agora a selos
-                    ainda sem OS no Supabase ·{" "}
-                    {
-                      driveMatchResults.filter(
-                        (r) => r.status === "matched" && Boolean(r.matchedSelo?.laudo_pdf_url),
-                      ).length
-                    }{" "}
-                    já vinculado(s) ·{" "}
-                    {driveMatchResults.filter((r) => r.status !== "matched").length} sem vínculo
-                    automático.
+                    {driveDocumentGroups.length} laudo(s) distinto(s)
+                    {driveDocumentStats.withVersions > 0
+                      ? ` (${driveDocumentStats.withVersions} com cópias/versões agrupadas)`
+                      : ""}{" "}
+                    · {driveLinkableItems.length} pronto(s) para vincular agora a selos ainda sem
+                    OS no Supabase · {driveDocumentStats.alreadyLinked} já vinculado(s) ·{" "}
+                    {driveDocumentStats.conflicts} com documentos diferentes no mesmo selo ·{" "}
+                    {driveDocumentStats.unidentified} sem vínculo automático.
                   </p>
                 )}
               </div>
@@ -2478,65 +2678,142 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
             {!driveScanError && driveFilesFound.length > 0 && (
               <div className="max-h-64 overflow-y-auto divide-y divide-amber-200/60 rounded-lg border border-amber-200 bg-white">
-                {driveMatchResults.slice(0, 80).map((r) => {
+                {driveDocumentGroups.slice(0, 80).map((group) => {
+                  const r = group.primary;
                   const driveEntry = driveEntryById.get(r.id);
                   const matched = r.matchedSelo;
-                  const alreadyInSupabase = Boolean(matched?.laudo_pdf_url);
+                  const linkedUrl = String(matched?.laudo_pdf_url || "").trim();
+                  const alreadyInSupabase = Boolean(linkedUrl);
+                  const linkedFileId = extractGoogleDriveFileId(linkedUrl);
+                  const hasVariants = group.items.length > 1;
+                  const isConflict = Boolean(matched && r.duplicateTargetInBatch);
                   return (
                     <div
-                      key={r.id}
-                      className="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]"
+                      key={group.key}
+                      data-testid="drive-laudo-group"
+                      className="px-3 py-2 space-y-1.5 text-[11px]"
                     >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="font-bold text-slate-900 break-all">{r.fileName}</div>
-                        <div className="text-slate-500">
-                          Pasta Drive:{" "}
-                          <strong>{driveEntry?.folderName || "(Raiz de Laudos PDF)"}</strong>
-                          {matched ? (
-                            <>
-                              {" · "}
-                              <span className="text-emerald-800 font-semibold">
-                                → Selo {matched.numero_selo} ({matched.localizacao} · Pol.{" "}
-                                {matched.poligonal})
-                                {r.matchedTitular ? ` · ${r.matchedTitular}` : ""}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-bold text-slate-900 break-all">
+                            {hasVariants ? r.variant.baseFileName : r.fileName}
+                            {hasVariants && (
+                              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[10px] font-bold whitespace-nowrap">
+                                {group.versionCount > 1
+                                  ? `${group.versionCount} versões`
+                                  : "mesmo laudo"}
+                                {group.copyCount > 0
+                                  ? ` · ${group.copyCount} cópia(s) repetida(s)`
+                                  : ""}
                               </span>
-                            </>
-                          ) : (
-                            <span className="text-rose-700 font-semibold">
-                              {" · "}Não identificado automaticamente
+                            )}
+                          </div>
+                          <div className="text-slate-500">
+                            Pasta Drive:{" "}
+                            <strong>{driveEntry?.folderName || "(Raiz de Laudos PDF)"}</strong>
+                            {matched ? (
+                              <>
+                                {" · "}
+                                <span className="text-emerald-800 font-semibold">
+                                  → Selo {matched.numero_selo} ({matched.localizacao} · Pol.{" "}
+                                  {matched.poligonal})
+                                  {r.matchedTitular ? ` · ${r.matchedTitular}` : ""}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-rose-700 font-semibold">
+                                {" · "}Não identificado automaticamente
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isConflict ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 font-bold">
+                              Outro documento no mesmo selo — revisar
                             </span>
+                          ) : alreadyInSupabase ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
+                              Já no Supabase
+                            </span>
+                          ) : matched ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
+                              Pronto p/ vincular
+                            </span>
+                          ) : null}
+                          {!hasVariants && driveEntry?.fileUrl && (
+                            <a
+                              href={driveEntry.fileUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              referrerPolicy="no-referrer"
+                              className="min-h-[28px] px-2 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold inline-flex items-center gap-1"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Drive</span>
+                            </a>
                           )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {alreadyInSupabase ? (
-                          <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold">
-                            Já no Supabase
-                          </span>
-                        ) : matched ? (
-                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 font-bold">
-                            Pronto p/ vincular
-                          </span>
-                        ) : null}
-                        {driveEntry?.fileUrl && (
-                          <a
-                            href={driveEntry.fileUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            referrerPolicy="no-referrer"
-                            className="min-h-[28px] px-2 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold inline-flex items-center gap-1"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Drive</span>
-                          </a>
-                        )}
-                      </div>
+
+                      {hasVariants && (
+                        <ul className="rounded-lg border border-indigo-100 bg-indigo-50/50 divide-y divide-indigo-100">
+                          {group.items.map((v) => {
+                            const vEntry = driveEntryById.get(v.id);
+                            const isLinkedHere = Boolean(linkedFileId && linkedFileId === v.id);
+                            const willBeLinked =
+                              !alreadyInSupabase && !isConflict && Boolean(matched) && v.id === r.id;
+                            return (
+                              <li
+                                key={v.id}
+                                className="px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2"
+                              >
+                                <div className="min-w-0 flex flex-wrap items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-bold whitespace-nowrap ${
+                                      v.variant.kind === "copia"
+                                        ? "bg-slate-200 text-slate-700"
+                                        : "bg-indigo-100 text-indigo-900"
+                                    }`}
+                                  >
+                                    {v.variant.label}
+                                  </span>
+                                  <span className="text-slate-700 break-all">{v.fileName}</span>
+                                  {isLinkedHere && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold whitespace-nowrap">
+                                      Vinculada ao selo
+                                    </span>
+                                  )}
+                                  {willBeLinked && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold whitespace-nowrap">
+                                      Será vinculada
+                                    </span>
+                                  )}
+                                </div>
+                                {vEntry?.fileUrl && (
+                                  <a
+                                    href={vEntry.fileUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    referrerPolicy="no-referrer"
+                                    aria-label={`Abrir ${v.fileName} no Drive`}
+                                    className="min-h-[26px] px-2 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-800 font-bold inline-flex items-center gap-1 shrink-0"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>Abrir</span>
+                                  </a>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
                     </div>
                   );
                 })}
-                {driveMatchResults.length > 80 && (
+                {driveDocumentGroups.length > 80 && (
                   <div className="p-2 text-center text-[11px] text-slate-500 bg-slate-50">
-                    Exibindo 80 de {driveMatchResults.length} PDFs encontrados no Google Drive.
+                    Exibindo 80 de {driveDocumentGroups.length} laudos encontrados no Google Drive.
                   </div>
                 )}
               </div>

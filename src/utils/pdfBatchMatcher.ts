@@ -6,6 +6,14 @@ import {
   normalizeCpfDigitsWithPad,
   type PdfFirstPageReadStatus,
 } from "./pdfFirstPageReader";
+import {
+  buildPdfDocumentKey,
+  comparePdfVariantsForPrimary,
+  parsePdfFileVariant,
+  stripPdfVariantSuffix,
+  stripPdfVariantSuffixFromPath,
+  type PdfFileVariantInfo,
+} from "./pdfDocumentVersions";
 
 export interface PdfBatchInputFile {
   id: string;
@@ -94,8 +102,24 @@ export interface PdfBatchMatchResult {
   score: number;
   matchReasons: string[];
   alreadyHasPdf: boolean;
+  /** true somente quando DOCUMENTOS DIFERENTES do lote apontam para o mesmo selo. */
   duplicateTargetInBatch: boolean;
   divergence: PdfCodeDivergenceInfo;
+  /** Cópia automática `(1)`, versão real `(01)` ou original, lido do nome do arquivo. */
+  variant: PdfFileVariantInfo;
+  /** Arquivos com a mesma chave são o mesmo laudo (cópias/versões). */
+  documentKey: string;
+  /** Quantos arquivos do lote pertencem a este mesmo laudo. */
+  documentGroupSize: number;
+  /** true na variante que representa o laudo (versão mais recente, sem sufixo de cópia). */
+  isPrimaryVariant: boolean;
+}
+
+export interface PdfLocationScope {
+  /** NÚCLEO / localização do lote (nome como cadastrado nos selos). */
+  localizacao?: string;
+  /** POLIGONAL do lote. */
+  poligonal?: string;
 }
 
 export type ServicoTitularSource = Pick<
@@ -404,8 +428,12 @@ export function parsePdfFilenameClues(
   fileName: string,
   relativePath = "",
 ): ParsedPdfFilenameClues {
-  const baseName = stripPdfExtension(fileName);
-  const fullDisplay = relativePath ? stripPdfExtension(relativePath) : baseName;
+  // Sufixos de cópia `(1)` e de versão `(01)` não fazem parte da identificação do selo:
+  // são removidos antes da leitura para não virarem um falso "número de selo".
+  const baseName = stripPdfExtension(stripPdfVariantSuffix(fileName));
+  const fullDisplay = relativePath
+    ? stripPdfExtension(stripPdfVariantSuffixFromPath(relativePath))
+    : baseName;
   const normBase = normalizeArea(baseName);
   const normFull = normalizeArea(fullDisplay);
 
@@ -905,6 +933,10 @@ function scoreSeloForPdf(
     effectiveOwnerName?: string;
     effectiveOwnerTokens?: string[];
     totalSelosWithSameCode?: number;
+    /** O usuário escolheu o NÚCLEO (localização) do lote e este selo pertence a ele. */
+    scopeLocationConfirmed?: boolean;
+    /** O usuário escolheu a POLIGONAL do lote e este selo pertence a ela. */
+    scopePoligonalConfirmed?: boolean;
   },
 ): PdfMatchCandidate | null {
   const seloNorm = normalizeSeal(selo.numero_selo);
@@ -974,6 +1006,14 @@ function scoreSeloForPdf(
         }
       }
     }
+  }
+
+  // Núcleo informado pelo usuário para o lote: a localização fica confirmada sem depender
+  // de CPF, titular ou do nome da pasta.
+  if (extra?.scopeLocationConfirmed && !areaConfirmed) {
+    score += 45;
+    areaConfirmed = true;
+    reasons.push(`Núcleo selecionado: ${selo.localizacao}`);
   }
 
   // Cruzamento de titular/proprietário (prioriza o trecho após o 4º separador ou extraído da 1ª página)
@@ -1117,6 +1157,9 @@ function scoreSeloForPdf(
   if (clues.polyCoreHint && seloPolyCore && clues.polyCoreHint === seloPolyCore) {
     score += 25;
     reasons.push(`Poligonal ${selo.poligonal}`);
+  } else if (extra?.scopePoligonalConfirmed) {
+    score += 25;
+    reasons.push(`Poligonal selecionada: ${selo.poligonal}`);
   }
 
   // Permite que candidatos de mesmo código sem titular (score 62) apareçam na lista de revisão quando não houver titular confirmado
@@ -1142,8 +1185,21 @@ export function matchPdfBatchToSelos(params: {
   areas?: AreaItem[];
   servicos?: ServicoTitularSource[];
   moradoresCpf?: MoradorCpfSource[];
+  /**
+   * Localização do lote informada pelo usuário. Quando presente, só os selos desse
+   * NÚCLEO (e dessa POLIGONAL, se informada) são considerados, e QUADRA + UNIDADE
+   * basta para identificar o selo — sem exigir CPF, titular ou leitura do PDF.
+   */
+  locationScope?: PdfLocationScope;
 }): PdfBatchMatchResult[] {
-  const activeSelos = params.selos.filter((s) => !s.deleted_at);
+  const scopeLocNorm = normalizeArea(params.locationScope?.localizacao || "");
+  const scopePolyCore = extractPolyCore(params.locationScope?.poligonal || "");
+  const activeSelos = params.selos.filter((s) => {
+    if (s.deleted_at) return false;
+    if (scopeLocNorm && normalizeArea(s.localizacao) !== scopeLocNorm) return false;
+    if (scopePolyCore && extractPolyCore(s.poligonal) !== scopePolyCore) return false;
+    return true;
+  });
   const titularIndex = buildSeloTitularIndex(
     params.servicos || [],
     params.moradoresCpf || [],
@@ -1187,7 +1243,12 @@ export function matchPdfBatchToSelos(params: {
     }
   }
 
-  const initialResults: PdfBatchMatchResult[] = params.files.map((input) => {
+  type MatchResultBase = Omit<
+    PdfBatchMatchResult,
+    "variant" | "documentKey" | "documentGroupSize" | "isPrimaryVariant"
+  >;
+
+  const initialResults: MatchResultBase[] = params.files.map((input) => {
     const relativePath = input.relativePath || input.fileName;
     const baseClues = parsePdfFilenameClues(input.fileName, relativePath);
 
@@ -1298,6 +1359,8 @@ export function matchPdfBatchToSelos(params: {
         effectiveOwnerName,
         effectiveOwnerTokens,
         totalSelosWithSameCode: sNorm ? (selosByNorm.get(sNorm) || []).length : 0,
+        scopeLocationConfirmed: Boolean(scopeLocNorm),
+        scopePoligonalConfirmed: Boolean(scopePolyCore),
       });
       if (cand) scored.push(cand);
     }
@@ -1467,17 +1530,46 @@ export function matchPdfBatchToSelos(params: {
     };
   });
 
-  // Marca colisões dentro do próprio lote (dois PDFs apontando para o mesmo selo.id)
-  const targetCounts = new Map<string, number>();
-  for (const r of initialResults) {
-    if (r.matchedSelo) {
-      targetCounts.set(r.matchedSelo.id, (targetCounts.get(r.matchedSelo.id) || 0) + 1);
+  // Agrupa cópias `(1)` e versões `(01)` do mesmo laudo e marca colisão somente quando
+  // DOCUMENTOS DIFERENTES do lote apontam para o mesmo selo.id.
+  const withDocs = initialResults.map((r) => ({
+    result: r,
+    variant: parsePdfFileVariant(r.fileName),
+    documentKey: buildPdfDocumentKey({
+      fileName: r.fileName,
+      relativePath: r.relativePath,
+      targetSeloId: r.matchedSelo?.id ?? null,
+    }),
+  }));
+
+  const docKeysBySelo = new Map<string, Set<string>>();
+  const membersByDoc = new Map<string, typeof withDocs>();
+  for (const entry of withDocs) {
+    const members = membersByDoc.get(entry.documentKey) || [];
+    members.push(entry);
+    membersByDoc.set(entry.documentKey, members);
+    const seloId = entry.result.matchedSelo?.id;
+    if (seloId) {
+      const keys = docKeysBySelo.get(seloId) || new Set<string>();
+      keys.add(entry.documentKey);
+      docKeysBySelo.set(seloId, keys);
     }
   }
 
-  return initialResults.map((r) =>
-    r.matchedSelo && (targetCounts.get(r.matchedSelo.id) || 0) > 1
-      ? { ...r, duplicateTargetInBatch: true }
-      : r,
-  );
+  const primaryIdByDoc = new Map<string, string>();
+  for (const [key, members] of membersByDoc) {
+    const sorted = [...members].sort((a, b) => comparePdfVariantsForPrimary(a.variant, b.variant));
+    primaryIdByDoc.set(key, sorted[0].result.id);
+  }
+
+  return withDocs.map(({ result, variant, documentKey }) => ({
+    ...result,
+    duplicateTargetInBatch: Boolean(
+      result.matchedSelo && (docKeysBySelo.get(result.matchedSelo.id)?.size || 0) > 1,
+    ),
+    variant,
+    documentKey,
+    documentGroupSize: (membersByDoc.get(documentKey) || []).length,
+    isPrimaryVariant: primaryIdByDoc.get(documentKey) === result.id,
+  }));
 }
