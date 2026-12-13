@@ -1,9 +1,13 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { db } from "../db/dexieDb";
 import type { SeloItem } from "../types/checklist";
+import { buildExcelSealMatchKey } from "../utils/excelServicosBatch";
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 import { uploadSeloPdfToDrive } from "./checklistClient";
-import { catalogPdfTitleInMoradoresCpf } from "./moradoresCpfSync";
+import {
+  catalogPdfTitleInMoradoresCpf,
+  ensureChecklistSelosExist,
+} from "./moradoresCpfSync";
 
 export interface PdfBatchUploadItem {
   id: string;
@@ -32,6 +36,7 @@ export interface PdfBatchUploadSummary {
   total: number;
   uploadedCount: number;
   skippedExistingCount: number;
+  createdSelosCount?: number;
   errorCount: number;
   aborted: boolean;
   needsDriveAuth: boolean;
@@ -85,10 +90,12 @@ export async function executeSequentialPdfBatchUpload(params: {
 
   let uploadedCount = 0;
   let skippedExistingCount = 0;
+  let createdSelosCount = 0;
   let errorCount = 0;
   let aborted = false;
   let needsDriveAuth = false;
   const processedTargetSeloIds = new Set<string>();
+  const resolvedSeloByTempId = new Map<string, SeloItem>();
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
@@ -98,13 +105,69 @@ export async function executeSequentialPdfBatchUpload(params: {
       continue;
     }
 
-    if (processedTargetSeloIds.has(item.targetSelo.id)) {
+    let resolvedSelo = item.targetSelo;
+    if (resolvedSelo.id.startsWith("pending-excel::")) {
+      const cached = resolvedSeloByTempId.get(resolvedSelo.id);
+      if (cached) {
+        resolvedSelo = cached;
+      } else {
+        onProgress?.({ id: item.id, status: "enviando" }, i, items.length);
+        try {
+          const tempKey =
+            resolvedSelo.id.replace(/^pending-excel::/, "") ||
+            buildExcelSealMatchKey(
+              resolvedSelo.localizacao,
+              resolvedSelo.poligonal || "1",
+              resolvedSelo.numero_selo,
+            );
+          const seedRes = await ensureChecklistSelosExist({
+            supabase,
+            items: [
+              {
+                localizacao: resolvedSelo.localizacao,
+                poligonal: resolvedSelo.poligonal || "1",
+                numero_selo: resolvedSelo.numero_selo,
+                chave_unica: tempKey,
+                cpf_digits: item.cpfDigits,
+              },
+            ],
+          });
+          createdSelosCount += seedRes.createdSelosCount;
+          const createdOrFound =
+            seedRes.resolvedByChave.get(tempKey) ||
+            Array.from(seedRes.resolvedByChave.values())[0];
+          if (!createdOrFound) {
+            throw new Error(
+              seedRes.errorMessage ||
+                `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}) na página inicial.`,
+            );
+          }
+          resolvedSeloByTempId.set(item.targetSelo.id, createdOrFound);
+          resolvedSelo = createdOrFound;
+        } catch (err) {
+          errorCount += 1;
+          onProgress?.(
+            {
+              id: item.id,
+              status: "erro",
+              errorMessage:
+                err instanceof Error ? err.message : "Erro ao criar selo no Checklist.",
+            },
+            i,
+            items.length,
+          );
+          continue;
+        }
+      }
+    }
+
+    if (processedTargetSeloIds.has(resolvedSelo.id)) {
       errorCount += 1;
       onProgress?.(
         {
           id: item.id,
           status: "erro",
-          errorMessage: `Conflito no lote: outro PDF já foi vinculado ao selo ${item.targetSelo.numero_selo} (${item.targetSelo.localizacao}) nesta execução.`,
+          errorMessage: `Conflito no lote: outro PDF já foi vinculado ao selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}) nesta execução.`,
         },
         i,
         items.length,
@@ -112,7 +175,7 @@ export async function executeSequentialPdfBatchUpload(params: {
       continue;
     }
 
-    const existingUrl = String(item.targetSelo.laudo_pdf_url || "").trim();
+    const existingUrl = String(resolvedSelo.laudo_pdf_url || "").trim();
     if (skipExisting && existingUrl) {
       skippedExistingCount += 1;
       onProgress?.(
@@ -127,16 +190,16 @@ export async function executeSequentialPdfBatchUpload(params: {
       continue;
     }
 
-    processedTargetSeloIds.add(item.targetSelo.id);
+    processedTargetSeloIds.add(resolvedSelo.id);
     onProgress?.({ id: item.id, status: "enviando" }, i, items.length);
 
     try {
       const uploaded = await uploadSeloPdfToDrive(
         {
           file: item.file,
-          localizacao: item.targetSelo.localizacao,
-          poligonal: item.targetSelo.poligonal,
-          numeroSelo: item.targetSelo.numero_selo,
+          localizacao: resolvedSelo.localizacao,
+          poligonal: resolvedSelo.poligonal,
+          numeroSelo: resolvedSelo.numero_selo,
           replaceExisting: replaceDriveDuplicate,
         },
         gasUrl,
@@ -145,14 +208,14 @@ export async function executeSequentialPdfBatchUpload(params: {
       const optimizedUrl =
         buildOptimizedPdfOpenUrl(uploaded.fileUrl) || uploaded.fileUrl;
 
-      let updatedVersion = (item.targetSelo.version ?? 1) + 1;
+      let updatedVersion = (resolvedSelo.version ?? 1) + 1;
       let updatedAt = new Date().toISOString();
 
       if (supabase) {
         const { data: updatedRow, error: supErr } = await supabase
           .from("selos")
           .update({ laudo_pdf_url: optimizedUrl })
-          .eq("id", item.targetSelo.id)
+          .eq("id", resolvedSelo.id)
           .select("id, laudo_pdf_url, version, updated_at")
           .single();
 
@@ -174,7 +237,7 @@ export async function executeSequentialPdfBatchUpload(params: {
         }
       }
 
-      await db.selos.update(item.targetSelo.id, {
+      await db.selos.update(resolvedSelo.id, {
         laudo_pdf_url: optimizedUrl,
         version: updatedVersion,
         updated_at: updatedAt,
@@ -182,7 +245,7 @@ export async function executeSequentialPdfBatchUpload(params: {
 
       await catalogPdfTitleInMoradoresCpf({
         supabase,
-        selo: item.targetSelo,
+        selo: resolvedSelo,
         fileName: item.file.name,
         fileUrl: optimizedUrl,
         cpfDigits: item.cpfDigits,
@@ -221,6 +284,7 @@ export async function executeSequentialPdfBatchUpload(params: {
     total: items.length,
     uploadedCount,
     skippedExistingCount,
+    createdSelosCount,
     errorCount,
     aborted,
     needsDriveAuth,
@@ -440,28 +504,76 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
     proprietario?: string;
   }>;
   supabase: SupabaseClient | null;
-}): Promise<{ updatedCount: number; errorCount: number; errors: string[] }> {
+}): Promise<{
+  updatedCount: number;
+  createdSelosCount: number;
+  errorCount: number;
+  errors: string[];
+}> {
   const { items, supabase } = params;
   let updatedCount = 0;
+  let createdSelosCount = 0;
   let errorCount = 0;
   const errors: string[] = [];
   const seenSeloIds = new Set<string>();
+  const resolvedSeloByTempId = new Map<string, SeloItem>();
 
   for (const { selo, fileUrl, fileName, cpfDigits, proprietario } of items) {
-    if (seenSeloIds.has(selo.id)) continue;
     const optimizedUrl = buildOptimizedPdfOpenUrl(fileUrl) || String(fileUrl || "").trim();
     if (!optimizedUrl) continue;
-    seenSeloIds.add(selo.id);
-
-    let updatedVersion = (selo.version ?? 1) + 1;
-    let updatedAt = new Date().toISOString();
 
     try {
+      let resolvedSelo = selo;
+      if (resolvedSelo.id.startsWith("pending-excel::")) {
+        const cached = resolvedSeloByTempId.get(resolvedSelo.id);
+        if (cached) {
+          resolvedSelo = cached;
+        } else {
+          const tempKey =
+            resolvedSelo.id.replace(/^pending-excel::/, "") ||
+            buildExcelSealMatchKey(
+              resolvedSelo.localizacao,
+              resolvedSelo.poligonal || "1",
+              resolvedSelo.numero_selo,
+            );
+          const seedRes = await ensureChecklistSelosExist({
+            supabase,
+            items: [
+              {
+                localizacao: resolvedSelo.localizacao,
+                poligonal: resolvedSelo.poligonal || "1",
+                numero_selo: resolvedSelo.numero_selo,
+                chave_unica: tempKey,
+                cpf_digits: cpfDigits,
+              },
+            ],
+          });
+          createdSelosCount += seedRes.createdSelosCount;
+          const createdOrFound =
+            seedRes.resolvedByChave.get(tempKey) ||
+            Array.from(seedRes.resolvedByChave.values())[0];
+          if (!createdOrFound) {
+            throw new Error(
+              seedRes.errorMessage ||
+                `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}).`,
+            );
+          }
+          resolvedSeloByTempId.set(selo.id, createdOrFound);
+          resolvedSelo = createdOrFound;
+        }
+      }
+
+      if (seenSeloIds.has(resolvedSelo.id)) continue;
+      seenSeloIds.add(resolvedSelo.id);
+
+      let updatedVersion = (resolvedSelo.version ?? 1) + 1;
+      let updatedAt = new Date().toISOString();
+
       if (supabase) {
         const { data, error } = await supabase
           .from("selos")
           .update({ laudo_pdf_url: optimizedUrl })
-          .eq("id", selo.id)
+          .eq("id", resolvedSelo.id)
           .select("id, version, updated_at")
           .single();
 
@@ -478,7 +590,7 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
         }
       }
 
-      await db.selos.update(selo.id, {
+      await db.selos.update(resolvedSelo.id, {
         laudo_pdf_url: optimizedUrl,
         version: updatedVersion,
         updated_at: updatedAt,
@@ -487,7 +599,7 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
       if (fileName) {
         await catalogPdfTitleInMoradoresCpf({
           supabase,
-          selo,
+          selo: resolvedSelo,
           fileName,
           fileUrl: optimizedUrl,
           cpfDigits,
@@ -506,6 +618,6 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
     }
   }
 
-  return { updatedCount, errorCount, errors };
+  return { updatedCount, createdSelosCount, errorCount, errors };
 }
 

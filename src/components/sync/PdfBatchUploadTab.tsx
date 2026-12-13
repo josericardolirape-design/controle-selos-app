@@ -21,7 +21,6 @@ import {
   Trash2,
   Unlink,
   UploadCloud,
-  UserCheck,
   X,
 } from "lucide-react";
 import { db } from "../../db/dexieDb";
@@ -68,7 +67,7 @@ import {
   exportUploadedPdfAuditExcel,
   summarizePdfBatchDivergences,
 } from "../../utils/pdfDivergenceReport";
-import { formatCpfDigits, readPdfFirstPageCpf } from "../../utils/pdfFirstPageReader";
+import { formatCpfDigits } from "../../utils/pdfFirstPageReader";
 import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../../utils/pdfLinks";
 
 const PAGE_SIZE = 25;
@@ -179,7 +178,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef(false);
-  const page1AbortRef = useRef(false);
 
   const [isDragging, setIsDragging] = useState(false);
   const [matchingBusy, setMatchingBusy] = useState(false);
@@ -199,15 +197,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [manualOverrides, setManualOverrides] = useState<Record<string, SeloItem | null>>({});
   const [rowStates, setRowStates] = useState<Record<string, RowUploadState>>({});
 
-  const [autoReadPage1Cpf, setAutoReadPage1Cpf] = useState(true);
-  const [page1ScanBusy, setPage1ScanBusy] = useState(false);
-  const [page1ScanProgress, setPage1ScanProgress] = useState<{
-    done: number;
-    total: number;
-    currentFile: string;
-    foundCpfCount: number;
-  } | null>(null);
-
+  const [autoUploadExactMatches, setAutoUploadExactMatches] = useState(true);
   const [skipExisting, setSkipExisting] = useState(true);
   const [replaceDriveDuplicate, setReplaceDriveDuplicate] = useState(true);
   const [listFilter, setListFilter] = useState<ListFilter>("todos");
@@ -228,8 +218,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [showDivergencePanel, setShowDivergencePanel] = useState(false);
   const [exportingDivergences, setExportingDivergences] = useState(false);
 
-  // Auditoria de PDFs já enviados (base atual no Supabase/Dexie)
-  const [showUploadedAudit, setShowUploadedAudit] = useState(true);
+  // Auditoria de PDFs já enviados (recolhida por padrão para manter a tela limpa)
+  const [showUploadedAudit, setShowUploadedAudit] = useState(false);
   const [auditFilter, setAuditFilter] = useState<UploadedAuditFilter>("problemas");
   const [auditAreaFilter, setAuditAreaFilter] = useState("");
   const [auditSearch, setAuditSearch] = useState("");
@@ -400,105 +390,74 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     return { titularBySeloId: tMap, cpfBySeloId: cMap };
   }, [activeSelos, moradoresSnapshot, servicosSnapshot]);
 
-  const runSequentialPage1CpfScan = useCallback(
-    async (
-      currentMatches: PdfBatchMatchResult[],
-      servicosSource: ServicoTitularSource[],
-      moradoresSource: MoradorCpfItem[],
-      mode: "unresolved_or_missing_cpf" | "all",
-    ) => {
-      const targets = currentMatches.filter((m) => {
-        if (!m.file) return false;
-        if (mode === "all") return true;
-        return m.status !== "matched" || !m.effectiveCpfDigits;
-      });
-      if (targets.length === 0) return;
+  const executeUploadQueue = useCallback(
+    async (queue: PdfBatchUploadItem[], onlyFailedRows: boolean) => {
+      const targetGasUrl = (gasUrl || DEFAULT_GAS_URL).trim();
+      if (!isValidGasUrl(targetGasUrl)) {
+        setUploadError(
+          "URL do Google Apps Script (/exec) inválida. Configure na aba 'Fila & Saúde'.",
+        );
+        return;
+      }
 
-      page1AbortRef.current = false;
-      setPage1ScanBusy(true);
-      let foundCpfCount = 0;
-      setPage1ScanProgress({
+      if (!isOnline) {
+        setUploadError(
+          "Conecte-se à internet para enviar os PDFs ao Google Drive e gravar os links no Supabase.",
+        );
+        return;
+      }
+
+      abortRef.current = false;
+      setUploading(true);
+      setUploadProgress({
         done: 0,
-        total: targets.length,
-        currentFile: targets[0].fileName,
-        foundCpfCount: 0,
+        total: queue.length,
+        currentFile: queue[0].file.name,
       });
-
-      const extractedById = new Map<
-        string,
-        {
-          cpf?: string;
-          owner?: string;
-          status: PdfBatchMatchResult["pdfPage1Status"];
-        }
-      >();
 
       try {
-        for (let i = 0; i < targets.length; i += 1) {
-          if (page1AbortRef.current) break;
-          const item = targets[i];
-          setPage1ScanProgress({
-            done: i,
-            total: targets.length,
-            currentFile: item.fileName,
-            foundCpfCount,
-          });
-
-          if (item.file) {
-            const readRes = await readPdfFirstPageCpf(item.file);
-            if (readRes.cpfDigits) {
-              foundCpfCount += 1;
-            }
-            extractedById.set(item.id, {
-              cpf: readRes.cpfDigits,
-              owner: readRes.ownerName,
-              status: readRes.status,
+        const supabase = getSupabaseClient();
+        const summary = await executeSequentialPdfBatchUpload({
+          items: queue,
+          gasUrl: targetGasUrl,
+          supabase,
+          skipExisting: onlyFailedRows ? false : skipExisting,
+          replaceDriveDuplicate,
+          shouldAbort: () => abortRef.current,
+          onProgress: (progress, index, total) => {
+            setRowStates((prev) => ({
+              ...prev,
+              [progress.id]: {
+                status: progress.status,
+                fileUrl: progress.fileUrl,
+                errorMessage: progress.errorMessage,
+              },
+            }));
+            const itemName = queue[index]?.file.name || "";
+            const completed =
+              progress.status === "enviando" ? index : Math.min(total, index + 1);
+            setUploadProgress({
+              done: completed,
+              total,
+              currentFile: itemName,
             });
-          }
+          },
+        });
 
-          setPage1ScanProgress({
-            done: i + 1,
-            total: targets.length,
-            currentFile: item.fileName,
-            foundCpfCount,
-          });
-
-          // Libera a thread principal para manter o navegador fluido e o GC limpar a página anterior
-          await new Promise((resolve) => window.setTimeout(resolve, 0));
+        setUploadSummary(summary);
+        if (summary.uploadedCount > 0 || (summary.createdSelosCount || 0) > 0) {
+          await onRefreshData();
         }
-
-        if (extractedById.size > 0) {
-          const updatedInputs: PdfBatchInputFile[] = currentMatches.map((m) => {
-            const ext = extractedById.get(m.id);
-            return {
-              id: m.id,
-              fileName: m.fileName,
-              relativePath: m.relativePath,
-              sizeBytes: m.sizeBytes,
-              file: m.file,
-              pdfContentCpf:
-                ext?.cpf ||
-                (m.effectiveCpfOrigin === "primeira_pagina" ? m.effectiveCpfDigits : undefined),
-              pdfContentOwner: ext?.owner || m.clues.extractedOwnerName,
-              pdfPage1Status: ext?.status || m.pdfPage1Status,
-            };
-          });
-
-          const reMatched = matchPdfBatchToSelos({
-            files: updatedInputs,
-            selos: activeSelos,
-            areas,
-            servicos: servicosSource,
-            moradoresCpf: moradoresSource,
-          });
-          setMatches(reMatched);
-        }
+      } catch (err) {
+        setUploadError(
+          err instanceof Error ? err.message : "Falha inesperada durante o envio em lote.",
+        );
       } finally {
-        setPage1ScanBusy(false);
-        setPage1ScanProgress(null);
+        setUploading(false);
+        setUploadProgress(null);
       }
     },
-    [activeSelos, areas],
+    [gasUrl, isOnline, onRefreshData, replaceDriveDuplicate, skipExisting],
   );
 
   const processIncomingFiles = useCallback(
@@ -572,25 +531,51 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         setMatchingBusy(false);
       }
 
-      if (autoReadPage1Cpf && initialResults.length > 0) {
-        await runSequentialPage1CpfScan(
-          initialResults,
-          currentServicos,
-          currentMoradores,
-          "unresolved_or_missing_cpf",
-        );
+      const targetGasUrl = (gasUrl || DEFAULT_GAS_URL).trim();
+      if (
+        autoUploadExactMatches &&
+        isOnline &&
+        isValidGasUrl(targetGasUrl) &&
+        initialResults.length > 0
+      ) {
+        const autoQueue: PdfBatchUploadItem[] = [];
+        for (const row of initialResults) {
+          if (
+            !row.isAutoMatch100 ||
+            !row.matchedSelo ||
+            !row.file ||
+            row.sizeBytes > MAX_PDF_BYTES ||
+            !row.isPrimaryVariant ||
+            row.duplicateTargetInBatch
+          ) {
+            continue;
+          }
+          if (skipExisting && row.alreadyHasPdf) continue;
+          autoQueue.push({
+            id: row.id,
+            file: row.file,
+            targetSelo: row.matchedSelo,
+            cpfDigits: row.effectiveCpfDigits || row.matchedCpf?.replace(/\D/g, ""),
+            proprietario: row.matchedTitular || row.clues.extractedOwnerName,
+          });
+        }
+        if (autoQueue.length > 0) {
+          await executeUploadQueue(autoQueue, false);
+        }
       }
     },
     [
       activeSelos,
       areas,
-      autoReadPage1Cpf,
+      autoUploadExactMatches,
+      executeUploadQueue,
+      gasUrl,
       isOnline,
       loadTitularIndexRows,
       moradoresOriginSupabase,
       moradoresSnapshot,
-      runSequentialPage1CpfScan,
       servicosSnapshot,
+      skipExisting,
       titularOrigin,
     ],
   );
@@ -1153,7 +1138,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         text:
           res.errorCount > 0
             ? `${res.updatedCount} PDF(s) vinculado(s), ${res.errorCount} erro(s): ${res.errors[0] || ""}`
-            : `${res.updatedCount} PDF(s) encontrado(s) no Google Drive vinculado(s) aos selos no Supabase com sucesso.`,
+            : `${res.updatedCount} PDF(s) do Drive vinculado(s) com sucesso${
+                res.createdSelosCount > 0
+                  ? ` (${res.createdSelosCount} novo(s) selo(s) incluído(s) no Checklist)`
+                  : ""
+              }.`,
       });
     } catch (err) {
       setAuditMessage({
@@ -1237,21 +1226,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     setUploadError(null);
     setUploadSummary(null);
 
-    const targetGasUrl = (gasUrl || DEFAULT_GAS_URL).trim();
-    if (!isValidGasUrl(targetGasUrl)) {
-      setUploadError(
-        "URL do Google Apps Script (/exec) inválida. Configure na aba 'Fila & Conexões'.",
-      );
-      return;
-    }
-
-    if (!isOnline) {
-      setUploadError(
-        "Conecte-se à internet para enviar os PDFs ao Google Drive e gravar os links no Supabase.",
-      );
-      return;
-    }
-
     const queue: PdfBatchUploadItem[] = [];
     const conflictingDuplicateSeals = new Set<string>();
     for (const item of resolvedRows) {
@@ -1301,55 +1275,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       return;
     }
 
-    abortRef.current = false;
-    setUploading(true);
-    setUploadProgress({
-      done: 0,
-      total: queue.length,
-      currentFile: queue[0].file.name,
-    });
-
-    try {
-      const supabase = getSupabaseClient();
-      const summary = await executeSequentialPdfBatchUpload({
-        items: queue,
-        gasUrl: targetGasUrl,
-        supabase,
-        skipExisting: onlyFailedRows ? false : skipExisting,
-        replaceDriveDuplicate,
-        shouldAbort: () => abortRef.current,
-        onProgress: (progress, index, total) => {
-          setRowStates((prev) => ({
-            ...prev,
-            [progress.id]: {
-              status: progress.status,
-              fileUrl: progress.fileUrl,
-              errorMessage: progress.errorMessage,
-            },
-          }));
-          const itemName = queue[index]?.file.name || "";
-          const completed =
-            progress.status === "enviando" ? index : Math.min(total, index + 1);
-          setUploadProgress({
-            done: completed,
-            total,
-            currentFile: itemName,
-          });
-        },
-      });
-
-      setUploadSummary(summary);
-      if (summary.uploadedCount > 0) {
-        await onRefreshData();
-      }
-    } catch (err) {
-      setUploadError(
-        err instanceof Error ? err.message : "Falha inesperada durante o envio em lote.",
-      );
-    } finally {
-      setUploading(false);
-      setUploadProgress(null);
-    }
+    await executeUploadQueue(queue, onlyFailedRows);
   };
 
   return (
@@ -1359,70 +1285,64 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           <div>
             <h2 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
               <FileText className="w-5 h-5 text-red-600 shrink-0" />
-              <span>Upload em Lote de Laudos PDF (PC · Administrador)</span>
+              <span>Passo 2 · Enviar Todas as OS (PDFs)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Envie arquivos soltos ou pastas misturadas de várias regiões de uma vez (sem precisar separar localização). Para arquivos no padrão{" "}
-              <code className="bg-slate-100 px-1 rounded">
-                QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda
-              </code>
-              , o motor prioriza o <strong>CPF único</strong> (lido no nome ou na 1ª página) cruzado com a base{" "}
-              <code className="bg-slate-100 px-1 rounded">moradores_cpf</code> (alimentada pelo Excel), grava o{" "}
-              <strong>título do PDF</strong> para evitar duplicidade em cópias <code className="bg-slate-100 px-1 rounded">(1)</code> e controla revisões <code className="bg-slate-100 px-1 rounded">(01)/(02)</code>.
+              Arraste todos os PDFs de uma só vez (sem separar pastas). O sistema lê o CPF e selo no nome do arquivo, envia automaticamente os <strong>100% confirmados</strong> e cria na página inicial do Checklist os selos novos vindos do Excel.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
               <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
                 {titularesLoading
-                  ? "Carregando titulares e CPFs do Supabase..."
-                  : `${titularBySeloId.size} selo(s) com titular · ${cpfBySeloId.size} com CPF · ${moradoresWithPdfTitleCount} PDF(s) catalogado(s) (${
-                      moradoresOriginSupabase || titularOrigin === "supabase"
-                        ? "Supabase + local"
-                        : "cache local"
-                    })`}
+                  ? "Carregando base de CPFs e titulares..."
+                  : `${titularBySeloId.size} selo(s) com titular · ${cpfBySeloId.size} com CPF · ${moradoresWithPdfTitleCount} OS catalogada(s)`}
               </span>
               {isOnline && (
                 <button
                   type="button"
-                  disabled={titularesLoading || uploading || page1ScanBusy}
+                  disabled={titularesLoading || uploading}
                   onClick={() => void loadTitularIndexRows(true)}
                   className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 font-semibold text-slate-700 inline-flex items-center gap-1"
                 >
                   <RefreshCw className={`w-3 h-3 ${titularesLoading ? "animate-spin" : ""}`} />
-                  <span>Atualizar titulares e CPFs</span>
+                  <span>Atualizar base</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
-                    setCopiedMoradoresSql(true);
-                    window.setTimeout(() => setCopiedMoradoresSql(false), 3000);
-                  } catch {
-                    setShowMoradoresSqlPreview(true);
-                  }
-                }}
-                className="px-2 py-0.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 font-semibold text-amber-900 inline-flex items-center gap-1"
-              >
-                {copiedMoradoresSql ? (
-                  <Check className="w-3 h-3 text-emerald-700" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>
-                  {copiedMoradoresSql
-                    ? "SQL completo copiado!"
-                    : "Copiar SQL completo (Supabase)"}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowMoradoresSqlPreview((v) => !v)}
-                className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 inline-flex items-center gap-1"
-              >
-                <Database className="w-3 h-3 text-slate-600" />
-                <span>{showMoradoresSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
-              </button>
+              {(missingMoradoresTable || missingMoradoresPdfCols) && (
+                <>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
+                        setCopiedMoradoresSql(true);
+                        window.setTimeout(() => setCopiedMoradoresSql(false), 3000);
+                      } catch {
+                        setShowMoradoresSqlPreview(true);
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 font-semibold text-amber-900 inline-flex items-center gap-1"
+                  >
+                    {copiedMoradoresSql ? (
+                      <Check className="w-3 h-3 text-emerald-700" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>
+                      {copiedMoradoresSql
+                        ? "SQL copiado!"
+                        : "Copiar SQL pendente (Supabase)"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowMoradoresSqlPreview((v) => !v)}
+                    className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 font-semibold text-slate-700 inline-flex items-center gap-1"
+                  >
+                    <Database className="w-3 h-3 text-slate-600" />
+                    <span>{showMoradoresSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
+                  </button>
+                </>
+              )}
             </div>
             {moradoresErrorMsg && (
               <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-900">
@@ -1431,12 +1351,12 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             )}
             {!titularesLoading && !missingMoradoresTable && missingMoradoresPdfCols && (
               <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
-                <strong>Atualização pendente no Supabase:</strong> as colunas <code className="bg-amber-100 px-1 rounded">pdf_titulo</code>, <code className="bg-amber-100 px-1 rounded">pdf_titulo_base</code> e <code className="bg-amber-100 px-1 rounded">pdf_url</code> ainda não existem em <code className="bg-amber-100 px-1 rounded">moradores_cpf</code>. Clique em <strong>Copiar SQL completo (Supabase)</strong> acima e rode no SQL Editor.
+                <strong>Atualização pendente no Supabase:</strong> rode o SQL acima no SQL Editor para ativar as colunas de catálogo de PDFs.
               </div>
             )}
-            {!titularesLoading && !missingMoradoresTable && cpfBySeloId.size === 0 && (
+            {!titularesLoading && !missingMoradoresTable && cpfBySeloId.size === 0 && moradoresSnapshot.length === 0 && (
               <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-950">
-                <strong>0 selos com CPF cadastrado no banco:</strong> a planilha <em>RNL2 Lotes</em> traz apenas selos, poligonais e datas (sem CPF nem titular). Para eliminar os ambíguos pelo CPF único, carregue as planilhas Excel na aba <strong>Importar Excel</strong> para gravar proprietário + CPF + selo automaticamente em <code className="bg-sky-100 px-1 rounded">moradores_cpf</code>.
+                <strong>Dica:</strong> passe suas planilhas Excel no <strong>Passo 1 (Planilhas Excel)</strong> primeiro para preencher os CPFs e eliminar ambíguos automaticamente.
               </div>
             )}
             {missingMoradoresTable && (
@@ -1499,7 +1419,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             <button
               type="button"
               onClick={handleClearBatch}
-              disabled={uploading || page1ScanBusy}
+              disabled={uploading}
               className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -1554,14 +1474,13 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               Arraste aqui sua pasta de laudos PDF ou clique para selecionar
             </p>
             <p className="text-xs text-slate-500">
-              Aceita múltiplos arquivos <code>.pdf</code> ou pastas inteiras (incluindo subpastas por
-              obra/poligonal). Limite individual de 25 MB por PDF (Apps Script).
+              Aceita múltiplos arquivos <code>.pdf</code> ou pastas misturadas. Limite individual de 25 MB.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
             <button
               type="button"
-              disabled={uploading || matchingBusy || page1ScanBusy}
+              disabled={uploading || matchingBusy}
               onClick={() => fileInputRef.current?.click()}
               className="min-h-[42px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs"
             >
@@ -1570,7 +1489,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             </button>
             <button
               type="button"
-              disabled={uploading || matchingBusy || page1ScanBusy}
+              disabled={uploading || matchingBusy}
               onClick={() => folderInputRef.current?.click()}
               className="min-h-[42px] px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold inline-flex items-center gap-2"
             >
@@ -1582,13 +1501,13 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           <label className="inline-flex items-center justify-center gap-2 pt-1 text-xs text-slate-700 cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={autoReadPage1Cpf}
-              disabled={uploading || page1ScanBusy}
-              onChange={(e) => setAutoReadPage1Cpf(e.target.checked)}
+              checked={autoUploadExactMatches}
+              disabled={uploading}
+              onChange={(e) => setAutoUploadExactMatches(e.target.checked)}
               className="rounded border-slate-300 text-[#176b4d] focus:ring-[#176b4d]"
             />
             <span>
-              Ler <strong>CPF na 1ª página do PDF</strong> automaticamente quando não houver vínculo seguro ou CPF no nome (1 por vez, baixo uso de memória)
+              Enviar automaticamente todos os PDFs <strong>100% confirmados</strong> assim que selecionar
             </span>
           </label>
         </div>
@@ -1602,48 +1521,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         {matchingBusy && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700 flex items-center gap-2">
             <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d]" />
-            <span>Cruzando PDFs com {activeSelos.length} selos cadastrados...</span>
-          </div>
-        )}
-
-        {page1ScanBusy && page1ScanProgress && (
-          <div className="rounded-xl border border-sky-200 bg-sky-50/80 p-3.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-sky-950">
-              <span className="truncate flex items-center gap-2">
-                <UserCheck className="w-4 h-4 text-sky-700 shrink-0 animate-pulse" />
-                <span>
-                  Lendo CPF na 1ª página (1 por vez): {page1ScanProgress.currentFile}
-                </span>
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="font-mono-tabular">
-                  {page1ScanProgress.done}/{page1ScanProgress.total} ({page1ScanProgress.foundCpfCount} CPF(s))
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    page1AbortRef.current = true;
-                  }}
-                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
-                >
-                  Parar leitura
-                </button>
-              </div>
-            </div>
-            <div className="h-2 w-full rounded-full bg-sky-200 overflow-hidden">
-              <div
-                className="h-full rounded-full bg-sky-700 transition-all duration-200"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.max(
-                      4,
-                      Math.round((page1ScanProgress.done / Math.max(1, page1ScanProgress.total)) * 100),
-                    ),
-                  )}%`,
-                }}
-              />
-            </div>
+            <span>Cruzando PDFs pelo CPF e selo com {activeSelos.length} selos cadastrados...</span>
           </div>
         )}
       </section>
@@ -1833,27 +1711,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   </button>
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      disabled={page1ScanBusy || matches.every((m) => !m.file)}
-                      onClick={() =>
-                        void runSequentialPage1CpfScan(
-                          matches,
-                          servicosSnapshot,
-                          moradoresSnapshot,
-                          "all",
-                        )
-                      }
-                      className="min-h-[42px] px-3.5 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-950 text-xs font-bold inline-flex items-center gap-2"
-                    >
-                      <UserCheck className="w-4 h-4 text-sky-700" />
-                      <span>Conferir CPF na 1ª pág. de todos</span>
-                    </button>
                     {stats.errorCount > 0 && (
                       <button
                         type="button"
                         onClick={() => void runBatchUpload(true)}
-                        disabled={!isOnline || page1ScanBusy}
+                        disabled={!isOnline}
                         className="min-h-[42px] px-4 rounded-xl border border-red-300 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-800 text-xs font-bold inline-flex items-center gap-2"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
@@ -1863,11 +1725,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     <button
                       type="button"
                       onClick={() => void runBatchUpload(false)}
-                      disabled={!isOnline || stats.readyToUploadCount === 0 || page1ScanBusy}
+                      disabled={!isOnline || stats.readyToUploadCount === 0}
                       className="min-h-[42px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs"
                     >
                       <UploadCloud className="w-4 h-4" />
-                      <span>Enviar {stats.readyToUploadCount} PDF(s) e vincular selos</span>
+                      <span>Enviar {stats.readyToUploadCount} PDF(s) pendentes</span>
                     </button>
                   </>
                 )}
@@ -1911,6 +1773,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   <span>
                     Lote concluído{uploadSummary.aborted ? " (interrompido pelo administrador)" : ""}:{" "}
                     {uploadSummary.uploadedCount} enviado(s) e vinculado(s),{" "}
+                    {(uploadSummary.createdSelosCount || 0) > 0
+                      ? `${uploadSummary.createdSelosCount} selo(s) incluído(s) na página inicial, `
+                      : ""}
                     {uploadSummary.skippedExistingCount} já tinham PDF, {uploadSummary.errorCount}{" "}
                     erro(s).
                   </span>
@@ -2052,16 +1917,19 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                               row.divergence.category === "somente_titular") && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
                                 {row.divergence.category === "somente_titular"
-                                  ? row.effectiveCpfOrigin === "primeira_pagina"
-                                    ? "Cruzado p/ CPF (1ª pág.)"
-                                    : "Cruzado p/ titular"
+                                  ? "Cruzado p/ CPF/titular"
                                   : `Cód. PDF: ${row.divergence.pdfCode}`}
                               </span>
                             )}
                           {row.effectiveCpfDigits && (
                             <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-bold font-mono-tabular">
-                              {row.effectiveCpfOrigin === "primeira_pagina" ? "CPF 1ª pág:" : "CPF:"}{" "}
-                              {formatCpfDigits(row.effectiveCpfDigits)}
+                              CPF: {formatCpfDigits(row.effectiveCpfDigits)}
+                            </span>
+                          )}
+                          {(row.willCreateSeloInChecklist ||
+                            effectiveSelo?.id.startsWith("pending-excel::")) && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
+                              Novo selo p/ Checklist
                             </span>
                           )}
                           {row.catalogMatch && (
@@ -2084,17 +1952,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                                     : `Catálogo atual: ${row.catalogMatch.catalogedFileName}`}
                             </span>
                           )}
-                          {!row.effectiveCpfDigits && row.pdfPage1Status === "sem_texto_imagem" && (
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">
-                              PDF escaneado (sem texto na 1ª pág.)
-                            </span>
-                          )}
                         </div>
-                        {row.relativePath !== row.fileName && (
-                          <p className="text-[11px] text-slate-500 truncate pl-6">
-                            Pasta: {row.relativePath}
-                          </p>
-                        )}
                         {row.clues.extractedOwnerName && (
                           <p className="text-[11px] text-emerald-800 font-medium pl-6">
                             Proprietário extraído: {row.clues.extractedOwnerName}
@@ -2339,149 +2197,139 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
       {/* Auditoria dos PDFs já enviados na base atual */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
-              <span>Auditoria dos PDFs Já Enviados (OS)</span>
+              <span>
+                Auditoria dos PDFs e Google Drive ({uploadedAuditReport.totalComPdf} OS vinculadas)
+              </span>
             </h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Confere todos os selos que já têm PDF salvo no Supabase/app, detecta o mesmo arquivo
-              repetido em mais de um selo, links antigos para otimizar e selos sem titular
-              cadastrado para validação.
+              Ferramenta opcional para buscar PDFs antigos no Drive ou revisar conflitos.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={!isOnline || diagLoading}
-              onClick={() => void handleRunSupabaseDiagnostic()}
-              className="min-h-[36px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
-            >
-              <Database className={`w-3.5 h-3.5 ${diagLoading ? "animate-pulse" : ""}`} />
-              <span>{diagLoading ? "Verificando..." : "Verificar no Supabase"}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!isOnline || driveScanLoading}
-              onClick={() => void handleScanGoogleDrivePdfs()}
-              className="min-h-[36px] px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-950 text-xs font-bold inline-flex items-center gap-1.5"
-            >
-              <FolderSearch className={`w-3.5 h-3.5 ${driveScanLoading ? "animate-spin" : ""}`} />
-              <span>
-                {driveScanLoading ? "Buscando no Drive..." : "Buscar PDFs no Google Drive"}
-              </span>
-            </button>
-            {uploadedAuditReport.totalLinksNaoOtimizados > 0 && (
-              <button
-                type="button"
-                disabled={!isOnline || optimizingLinksBusy}
-                onClick={() => void handleOptimizeAllDriveLinks()}
-                className="min-h-[36px] px-3 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>
-                  {optimizingLinksBusy
-                    ? "Otimizando..."
-                    : `Otimizar ${uploadedAuditReport.totalLinksNaoOtimizados} link(s) Drive`}
-                </span>
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={exportingAudit}
-              onClick={() => void handleExportUploadedAuditExcel()}
-              className="min-h-[36px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>{exportingAudit ? "Exportando..." : "Exportar Auditoria (.xlsx)"}</span>
-            </button>
-            <button
-              type="button"
               onClick={() => setShowUploadedAudit((prev) => !prev)}
-              className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              className="min-h-[36px] px-3.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800"
             >
-              {showUploadedAudit ? "Recolher" : "Expandir"}
+              {showUploadedAudit ? "Recolher auditoria / Drive" : "Ver auditoria / Drive"}
             </button>
           </div>
         </div>
 
-        {/* Diagnóstico do Supabase / Localização física dos uploads */}
-        {(supabaseDiag || uploadedAuditReport.totalComPdf === 0) && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 text-xs space-y-2.5">
-            {supabaseDiag && !supabaseDiag.hasLaudoPdfColumn && supabaseDiag.supabaseConfigured ? (
-              <div className="space-y-2 text-rose-900">
-                <div className="font-bold flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
-                  <span>
-                    Atenção: falta criar a coluna <code className="bg-rose-100 px-1 rounded">laudo_pdf_url</code> no seu Supabase!
-                  </span>
-                </div>
-                <p className="text-[11px] text-rose-800">
-                  Sem essa coluna na tabela <code className="bg-rose-100 px-1 rounded">public.selos</code>, os uploads feitos em outro PC não ficam salvos no banco nem aparecem aqui. Execute este comando no <strong>SQL Editor</strong> do Supabase e depois clique em <strong>Buscar PDFs no Google Drive</strong> para revincular os arquivos sem reenviar:
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-900 whitespace-pre-wrap">
-                    {SQL_ADD_LAUDO_PDF_COL}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopySqlSnippet()}
-                    className="min-h-[32px] px-2.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
-                  >
-                    {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    <span>{copiedSql ? "SQL copiado!" : "Copiar comando SQL"}</span>
-                  </button>
-                </div>
-              </div>
-            ) : supabaseDiag &&
-              supabaseDiag.hasLaudoPdfColumn &&
-              supabaseDiag.remoteWithPdfCount > 0 &&
-              supabaseDiag.localWithPdfCount === 0 ? (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-amber-950">
-                <div className="space-y-0.5">
-                  <p className="font-bold flex items-center gap-1.5">
-                    <Database className="w-4 h-4 text-amber-700 shrink-0" />
-                    <span>
-                      O Supabase já tem {supabaseDiag.remoteWithPdfCount} selo(s) com PDF salvo, mas o cache local deste PC está com 0!
-                    </span>
-                  </p>
-                  <p className="text-[11px] text-amber-900">
-                    Clique no botão ao lado para baixar os links de OS do Supabase para este PC agora.
-                  </p>
-                </div>
+        {(showUploadedAudit ||
+          (supabaseDiag && !supabaseDiag.hasLaudoPdfColumn && supabaseDiag.supabaseConfigured) ||
+          (supabaseDiag &&
+            supabaseDiag.hasLaudoPdfColumn &&
+            supabaseDiag.remoteWithPdfCount > 0 &&
+            supabaseDiag.localWithPdfCount === 0)) && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!isOnline || diagLoading}
+                onClick={() => void handleRunSupabaseDiagnostic()}
+                className="min-h-[36px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Database className={`w-3.5 h-3.5 ${diagLoading ? "animate-pulse" : ""}`} />
+                <span>{diagLoading ? "Verificando..." : "Verificar no Supabase"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!isOnline || driveScanLoading}
+                onClick={() => void handleScanGoogleDrivePdfs()}
+                className="min-h-[36px] px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 disabled:opacity-50 text-amber-950 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <FolderSearch className={`w-3.5 h-3.5 ${driveScanLoading ? "animate-spin" : ""}`} />
+                <span>
+                  {driveScanLoading ? "Buscando no Drive..." : "Buscar PDFs no Google Drive"}
+                </span>
+              </button>
+              {uploadedAuditReport.totalLinksNaoOtimizados > 0 && (
                 <button
                   type="button"
-                  disabled={!isOnline || syncingFromSupabaseBusy}
-                  onClick={() => void handleSyncLinksFromSupabase()}
-                  className="min-h-[34px] px-3 rounded-lg bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  disabled={!isOnline || optimizingLinksBusy}
+                  onClick={() => void handleOptimizeAllDriveLinks()}
+                  className="min-h-[36px] px-3 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 disabled:opacity-50 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${syncingFromSupabaseBusy ? "animate-spin" : ""}`} />
+                  <Sparkles className="w-3.5 h-3.5" />
                   <span>
-                    {syncingFromSupabaseBusy
-                      ? "Sincronizando..."
-                      : `Sincronizar ${supabaseDiag.remoteWithPdfCount} link(s) do Supabase`}
+                    {optimizingLinksBusy
+                      ? "Otimizando..."
+                      : `Otimizar ${uploadedAuditReport.totalLinksNaoOtimizados} link(s) Drive`}
                   </span>
                 </button>
-              </div>
-            ) : (
-              <div className="space-y-1 text-slate-700">
-                <p className="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Database className="w-4 h-4 text-slate-600 shrink-0" />
-                  <span>
-                    {supabaseDiag
-                      ? `Supabase verificado: ${supabaseDiag.remoteWithPdfCount} selo(s) com PDF vinculado (de ${supabaseDiag.totalSelosRemote} selos ativos no banco).`
-                      : "Onde ficam seus uploads e por que aparece tudo zerado?"}
-                  </span>
-                </p>
-                <p className="text-[11px] text-slate-600">
-                  Os arquivos PDF físicos ficam guardados no <strong>Google Drive</strong> na pasta{" "}
-                  <code className="bg-white border border-slate-200 px-1.5 py-0.5 rounded font-semibold">
-                    Checklist de Obras - Laudos PDF
-                  </code>{" "}
-                  (subpastas por localização). Se você enviou os PDFs em outro PC diretamente no Drive ou antes da gravação no Supabase, clique em{" "}
-                  <strong>Buscar PDFs no Google Drive</strong> acima para visualizar todos eles e vincular automaticamente aos selos sem reenviar.
-                </p>
+              )}
+              <button
+                type="button"
+                disabled={exportingAudit}
+                onClick={() => void handleExportUploadedAuditExcel()}
+                className="min-h-[36px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                <span>{exportingAudit ? "Exportando..." : "Exportar Auditoria (.xlsx)"}</span>
+              </button>
+            </div>
+
+            {supabaseDiag && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/90 p-3.5 text-xs space-y-2.5">
+                {!supabaseDiag.hasLaudoPdfColumn && supabaseDiag.supabaseConfigured ? (
+                  <div className="space-y-2 text-rose-900">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+                      <span>
+                        Atenção: falta criar a coluna <code className="bg-rose-100 px-1 rounded">laudo_pdf_url</code> no seu Supabase!
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <code className="bg-white border border-rose-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-900 whitespace-pre-wrap">
+                        {SQL_ADD_LAUDO_PDF_COL}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopySqlSnippet()}
+                        className="min-h-[32px] px-2.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                      >
+                        {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedSql ? "SQL copiado!" : "Copiar comando SQL"}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : supabaseDiag.hasLaudoPdfColumn &&
+                  supabaseDiag.remoteWithPdfCount > 0 &&
+                  supabaseDiag.localWithPdfCount === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-amber-950">
+                    <p className="font-bold flex items-center gap-1.5">
+                      <Database className="w-4 h-4 text-amber-700 shrink-0" />
+                      <span>
+                        O Supabase já tem {supabaseDiag.remoteWithPdfCount} selo(s) com PDF salvo, mas o cache local deste PC está com 0.
+                      </span>
+                    </p>
+                    <button
+                      type="button"
+                      disabled={!isOnline || syncingFromSupabaseBusy}
+                      onClick={() => void handleSyncLinksFromSupabase()}
+                      className="min-h-[34px] px-3 rounded-lg bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingFromSupabaseBusy ? "animate-spin" : ""}`} />
+                      <span>
+                        {syncingFromSupabaseBusy
+                          ? "Sincronizando..."
+                          : `Sincronizar ${supabaseDiag.remoteWithPdfCount} link(s) do Supabase`}
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <p className="font-bold text-slate-900 flex items-center gap-1.5">
+                    <Database className="w-4 h-4 text-slate-600 shrink-0" />
+                    <span>
+                      Supabase verificado: {supabaseDiag.remoteWithPdfCount} selo(s) com PDF vinculado (de {supabaseDiag.totalSelosRemote} selos ativos no banco).
+                    </span>
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -2758,57 +2606,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           </div>
         )}
 
-        {/* KPIs da Auditoria */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <p className="text-[11px] font-semibold text-slate-500 uppercase">Com OS (PDF)</p>
-            <p className="text-lg font-bold font-mono-tabular text-slate-900">
-              {uploadedAuditReport.totalComPdf}{" "}
-              <span className="text-xs font-normal text-slate-500">
-                / {uploadedAuditReport.totalSelosAtivos}
-              </span>
-            </p>
-          </div>
-          <div
-            className={`rounded-xl border p-3 ${
-              uploadedAuditReport.totalDuplicados + uploadedAuditReport.totalDivergentesLote > 0
-                ? "border-rose-300 bg-rose-50"
-                : "border-emerald-200 bg-emerald-50/70"
-            }`}
-          >
-            <p className="text-[11px] font-semibold uppercase text-rose-900">
-              PDFs Duplicados/Conflito
-            </p>
-            <p className="text-lg font-bold font-mono-tabular text-rose-900">
-              {uploadedAuditReport.totalDuplicados +
-                uploadedAuditReport.totalDivergentesLote +
-                uploadedAuditReport.totalLinksInvalidos}
-            </p>
-          </div>
-          <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3">
-            <p className="text-[11px] font-semibold text-amber-900 uppercase">
-              Sem Titular p/ Conferir
-            </p>
-            <p className="text-lg font-bold font-mono-tabular text-amber-900">
-              {uploadedAuditReport.totalSemTitular}
-            </p>
-          </div>
-          <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
-            <p className="text-[11px] font-semibold text-sky-900 uppercase">
-              Links p/ Otimizar
-            </p>
-            <p className="text-lg font-bold font-mono-tabular text-sky-900">
-              {uploadedAuditReport.totalLinksNaoOtimizados}
-            </p>
-          </div>
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 col-span-2 sm:col-span-1">
-            <p className="text-[11px] font-semibold text-emerald-800 uppercase">Conformes</p>
-            <p className="text-lg font-bold font-mono-tabular text-emerald-900">
-              {uploadedAuditReport.totalConformes}
-            </p>
-          </div>
-        </div>
-
         {auditMessage && (
           <div
             className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
@@ -2823,6 +2620,56 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
         {showUploadedAudit && (
           <div className="space-y-3 pt-1">
+            {/* KPIs da Auditoria */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <p className="text-[11px] font-semibold text-slate-500 uppercase">Com OS (PDF)</p>
+                <p className="text-lg font-bold font-mono-tabular text-slate-900">
+                  {uploadedAuditReport.totalComPdf}{" "}
+                  <span className="text-xs font-normal text-slate-500">
+                    / {uploadedAuditReport.totalSelosAtivos}
+                  </span>
+                </p>
+              </div>
+              <div
+                className={`rounded-xl border p-3 ${
+                  uploadedAuditReport.totalDuplicados + uploadedAuditReport.totalDivergentesLote > 0
+                    ? "border-rose-300 bg-rose-50"
+                    : "border-emerald-200 bg-emerald-50/70"
+                }`}
+              >
+                <p className="text-[11px] font-semibold uppercase text-rose-900">
+                  PDFs Duplicados/Conflito
+                </p>
+                <p className="text-lg font-bold font-mono-tabular text-rose-900">
+                  {uploadedAuditReport.totalDuplicados +
+                    uploadedAuditReport.totalDivergentesLote +
+                    uploadedAuditReport.totalLinksInvalidos}
+                </p>
+              </div>
+              <div className="rounded-xl border border-amber-200 bg-amber-50/80 p-3">
+                <p className="text-[11px] font-semibold text-amber-900 uppercase">
+                  Sem Titular p/ Conferir
+                </p>
+                <p className="text-lg font-bold font-mono-tabular text-amber-900">
+                  {uploadedAuditReport.totalSemTitular}
+                </p>
+              </div>
+              <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-3">
+                <p className="text-[11px] font-semibold text-sky-900 uppercase">
+                  Links p/ Otimizar
+                </p>
+                <p className="text-lg font-bold font-mono-tabular text-sky-900">
+                  {uploadedAuditReport.totalLinksNaoOtimizados}
+                </p>
+              </div>
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 col-span-2 sm:col-span-1">
+                <p className="text-[11px] font-semibold text-emerald-800 uppercase">Conformes</p>
+                <p className="text-lg font-bold font-mono-tabular text-emerald-900">
+                  {uploadedAuditReport.totalConformes}
+                </p>
+              </div>
+            </div>
             {/* Cobertura por Área */}
             {uploadedAuditReport.byArea.length > 0 && (
               <div className="overflow-x-auto rounded-xl border border-slate-200">

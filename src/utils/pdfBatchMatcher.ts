@@ -3,6 +3,7 @@ import type { AreaItem, MoradorCpfItem, SeloItem, ServicoSeloItem } from "../typ
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
 import {
   formatCpfDigits,
+  isValidCpfDigits,
   normalizeCpfDigitsWithPad,
   type PdfFirstPageReadStatus,
 } from "./pdfFirstPageReader";
@@ -116,6 +117,10 @@ export interface PdfBatchMatchResult {
   divergence: PdfCodeDivergenceInfo;
   /** Cópia automática `(1)`, versão real `(01)` ou original, lido do nome do arquivo. */
   variant: PdfFileVariantInfo;
+  /** true quando o selo veio da planilha Excel e ainda não está cadastrado na página inicial (public.selos). */
+  willCreateSeloInChecklist?: boolean;
+  /** true quando o cruzamento tem 100% de confiança (CPF exato ou Selo+Titular forte) para envio automático. */
+  isAutoMatch100?: boolean;
   /** Arquivos com a mesma chave são o mesmo laudo (cópias/versões). */
   documentKey: string;
   /** Quantos arquivos do lote pertencem a este mesmo laudo. */
@@ -159,7 +164,7 @@ export type MoradorCpfSource = Pick<
   | "cpf"
   | "cpf_digits"
 > &
-  Partial<Pick<MoradorCpfItem, "pdf_titulo" | "pdf_titulo_base" | "pdf_url">>;
+  Partial<Pick<MoradorCpfItem, "chave_unica" | "pdf_titulo" | "pdf_titulo_base" | "pdf_url">>;
 
 const STOPWORDS = new Set([
   "qc",
@@ -522,6 +527,18 @@ export function parsePdfFilenameClues(
             extractedOwnerName = ownerCandidate;
           }
         }
+      }
+    }
+  }
+
+  // Fallback para CPF em qualquer parte do nome do arquivo (com ou sem pontuação), sem abrir o PDF
+  if (!extractedCpf) {
+    const cpfRegex = /(?:^|[_\-\s])(\d{3}\.?\d{3}\.?\d{3}-?\d{2})(?=[_\-\s.]|$)/g;
+    for (const m of baseName.matchAll(cpfRegex)) {
+      const digits = m[1].replace(/\D/g, "");
+      if (isValidCpfDigits(digits)) {
+        extractedCpf = digits;
+        break;
       }
     }
   }
@@ -1224,16 +1241,91 @@ export function matchPdfBatchToSelos(params: {
 }): PdfBatchMatchResult[] {
   const scopeLocNorm = normalizeArea(params.locationScope?.localizacao || "");
   const scopePolyCore = extractPolyCore(params.locationScope?.poligonal || "");
-  const activeSelos = params.selos.filter((s) => {
-    if (s.deleted_at) return false;
-    if (scopeLocNorm && normalizeArea(s.localizacao) !== scopeLocNorm) return false;
-    if (scopePolyCore && extractPolyCore(s.poligonal) !== scopePolyCore) return false;
-    return true;
-  });
+  const baseActiveSelos = params.selos.filter((s) => !s.deleted_at);
   const titularIndex = buildSeloTitularIndex(
     params.servicos || [],
     params.moradoresCpf || [],
   );
+
+  // Inclui selos vindos das planilhas Excel (moradores_cpf / servicos_selos) que ainda não foram
+  // cadastrados na página inicial do checklist (public.selos), evitando "Nenhum selo encontrado".
+  const areaByNorm = new Map<string, AreaItem>();
+  for (const a of params.areas || []) {
+    const k = normalizeArea(a.nome);
+    if (k && !areaByNorm.has(k)) areaByNorm.set(k, a);
+  }
+
+  const pendingExcelSeloIds = new Set<string>();
+  const virtualExcelSelos: SeloItem[] = [];
+  const virtualKeySet = new Set<string>();
+
+  const existsInBaseSelos = (loc: string, poly: string, numeroSelo: string): boolean => {
+    const sNorm = normalizeSeal(numeroSelo);
+    if (!sNorm) return false;
+    const pCore = extractPolyCore(poly || "");
+    return baseActiveSelos.some((s) => {
+      if (normalizeSeal(s.numero_selo) !== sNorm) return false;
+      if (!locationsLooselyMatch(s.localizacao, loc)) return false;
+      const sPoly = extractPolyCore(s.poligonal || "");
+      if (pCore && sPoly && pCore !== sPoly) return false;
+      return true;
+    });
+  };
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const addPendingExcelSeal = (loc: string, poly: string, numeroSelo: string, keyHint?: string) => {
+    const cleanLoc = String(loc || "").trim();
+    const cleanSeal = String(numeroSelo || "").trim();
+    if (!cleanLoc || !cleanSeal) return;
+    const sNorm = normalizeSeal(cleanSeal);
+    const pCore = extractPolyCore(poly || "") || "";
+    const lNorm = normalizeArea(cleanLoc);
+    if (!sNorm || !lNorm) return;
+    if (existsInBaseSelos(cleanLoc, poly, cleanSeal)) return;
+    const vKey = `${lNorm}::${pCore}::${sNorm}`;
+    if (virtualKeySet.has(vKey)) return;
+    virtualKeySet.add(vKey);
+
+    const matchedArea = areaByNorm.get(lNorm);
+    const id = `pending-excel::${keyHint || vKey}`;
+    pendingExcelSeloIds.add(id);
+    virtualExcelSelos.push({
+      id,
+      area_id: matchedArea?.id || null,
+      numero_selo: cleanSeal.toUpperCase(),
+      localizacao: matchedArea?.nome || cleanLoc,
+      poligonal: String(poly || "").trim() || "1",
+      data_inicio: todayIso,
+      data_fim: null,
+      status: "em_andamento",
+      pendencia: "",
+      laudo_pdf_url: null,
+      deleted_at: null,
+    });
+  };
+
+  for (const m of params.moradoresCpf || []) {
+    if (m.selo_id && baseActiveSelos.some((s) => s.id === m.selo_id)) continue;
+    addPendingExcelSeal(m.localizacao, m.poligonal || "", m.numero_selo, m.chave_unica);
+  }
+
+  for (const row of params.servicos || []) {
+    if (row.selo_id && baseActiveSelos.some((s) => s.id === row.selo_id)) continue;
+    const seloCode =
+      String(row.seloConcatenado || "").trim() ||
+      `${String(row.colunaI || "").trim()}${String(row.colunaJ || "").trim()}`.trim();
+    const loc = String(row.localizacaoTratada || row.colunaG || "").trim();
+    const poly = String(row.poligonalTratada || "").trim();
+    if (loc && seloCode) {
+      addPendingExcelSeal(loc, poly, seloCode);
+    }
+  }
+
+  const activeSelos = [...baseActiveSelos, ...virtualExcelSelos].filter((s) => {
+    if (scopeLocNorm && normalizeArea(s.localizacao) !== scopeLocNorm) return false;
+    if (scopePolyCore && extractPolyCore(s.poligonal) !== scopePolyCore) return false;
+    return true;
+  });
 
   // Pré-computa titular, CPF e índices invertidos uma única vez
   const titularBySeloId = new Map<string, string | undefined>();
@@ -1570,6 +1662,13 @@ export function matchPdfBatchToSelos(params: {
               catalogMatch.relation === "versao_mais_antiga")),
       );
 
+      const isPendingChecklistSeal = pendingExcelSeloIds.has(top.selo.id);
+      const isUniqueSealMatch = top.reasons.some((r) => r.startsWith("Selo único no app"));
+      const isAutoMatch100 =
+        top.score >= 260 ||
+        top.score >= 175 ||
+        (isUniqueSealMatch && top.score >= 92);
+
       return {
         id: input.id,
         fileName: input.fileName,
@@ -1592,6 +1691,8 @@ export function matchPdfBatchToSelos(params: {
         catalogMatch,
         duplicateTargetInBatch: false,
         divergence,
+        willCreateSeloInChecklist: isPendingChecklistSeal,
+        isAutoMatch100,
       };
     }
 
@@ -1661,14 +1762,21 @@ export function matchPdfBatchToSelos(params: {
     primaryIdByDoc.set(key, sorted[0].result.id);
   }
 
-  return withDocs.map(({ result, variant, documentKey }) => ({
-    ...result,
-    duplicateTargetInBatch: Boolean(
+  return withDocs.map(({ result, variant, documentKey }) => {
+    const duplicateTargetInBatch = Boolean(
       result.matchedSelo && (docKeysBySelo.get(result.matchedSelo.id)?.size || 0) > 1,
-    ),
-    variant,
-    documentKey,
-    documentGroupSize: (membersByDoc.get(documentKey) || []).length,
-    isPrimaryVariant: primaryIdByDoc.get(documentKey) === result.id,
-  }));
+    );
+    const isPrimaryVariant = primaryIdByDoc.get(documentKey) === result.id;
+    return {
+      ...result,
+      duplicateTargetInBatch,
+      isAutoMatch100: Boolean(
+        result.isAutoMatch100 && !duplicateTargetInBatch && isPrimaryVariant,
+      ),
+      variant,
+      documentKey,
+      documentGroupSize: (membersByDoc.get(documentKey) || []).length,
+      isPrimaryVariant,
+    };
+  });
 }

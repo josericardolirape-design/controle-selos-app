@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -29,6 +30,7 @@ import {
   MORADORES_CPF_SCHEMA_SQL,
   type MoradoresCpfSyncResult,
   buildMoradoresCpfFromExcelRows,
+  ensureChecklistSelosExist,
   syncMoradoresCpfRegistry,
 } from "../../services/moradoresCpfSync";
 import {
@@ -63,6 +65,7 @@ interface ExcelBatchImportTabProps {
   areas?: AreaItem[];
   poligonaisPorArea?: Record<string, string[]>;
   onBatchSyncComplete?: () => Promise<void> | void;
+  onGoToPdfUpload?: () => void;
 }
 
 export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
@@ -72,6 +75,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   areas = [],
   poligonaisPorArea = {},
   onBatchSyncComplete,
+  onGoToPdfUpload,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -119,6 +123,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [cpfSyncResult, setCpfSyncResult] = useState<MoradoresCpfSyncResult | null>(null);
   const [copiedCpfSql, setCopiedCpfSql] = useState(false);
   const [showCpfSqlPreview, setShowCpfSqlPreview] = useState(false);
+  const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(true);
+  const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   useEffect(() => {
     if (rawParsedRows.length === 0) {
@@ -185,6 +191,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setSyncError(null);
       setSyncResult(null);
       setCpfSyncResult(null);
+      setCreatedChecklistSelosCount(0);
       setVerifyWarning(null);
       setShowErrorsList(false);
       setPreviewPage(1);
@@ -195,7 +202,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       const parsed = await parseExcelFilesBatch(
         excelFiles,
         ({ current, total, fileName }) => {
-          const pct = Math.min(65, Math.round((current / Math.max(1, total)) * 65));
+          const pct = Math.min(55, Math.round((current / Math.max(1, total)) * 55));
           setProgressPct(pct);
           setProgressText(`Lendo arquivo ${current} de ${total}: ${fileName}`);
         },
@@ -216,7 +223,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       }
 
       setPhase("verifying");
-      setProgressPct(70);
+      setProgressPct(60);
       setProgressText("Verificando registros já ativos no aplicativo e no Supabase...");
 
       const existing = await loadExistingActiveFingerprints(supabase, (loaded) => {
@@ -236,10 +243,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         selosReferencia,
         "excel",
       );
+      let shouldRefreshApp = false;
+
       if (builtMoradores.length > 0) {
-        setProgressPct(90);
+        setProgressPct(72);
         setProgressText(
-          `Salvando ${builtMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com PDF...`,
+          `Salvando ${builtMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com OS...`,
         );
         try {
           const autoCpfRes = await syncMoradoresCpfRegistry({
@@ -247,6 +256,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             items: builtMoradores,
           });
           setCpfSyncResult(autoCpfRes);
+          if (autoCpfRes.remoteSavedCount > 0) shouldRefreshApp = true;
         } catch (err) {
           setCpfSyncResult({
             totalPrepared: builtMoradores.length,
@@ -263,11 +273,94 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         }
       }
 
-      setPhase("ready");
+      let finishedAutoSync = false;
+      if (autoSyncOnDrop) {
+        const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
+          ignoreLegacySheetRows: priorizarExcel,
+          replaceExistingExcelOnUploadedSeals: substituirExcelAnterior,
+        });
+
+        if (isOnline && supabase && classified.novos.length > 0) {
+          setPhase("syncing");
+          setProgressPct(78);
+          setProgressText(
+            `Sincronizando automaticamente ${classified.novos.length.toLocaleString("pt-BR")} serviços novos no Supabase...`,
+          );
+          try {
+            const autoSyncRes = await syncVerifiedExcelRowsToSupabase({
+              supabase,
+              rows: classified.novos,
+              responsavel,
+              selosReferencia,
+              replaceLegacySheetRowsForUploadedSeals: priorizarExcel,
+              replaceExistingExcelRowsForUploadedSeals: substituirExcelAnterior,
+              existingSourcesSnapshot: existing.sources,
+              onProgress: ({ sent, total }) => {
+                const pct = 78 + Math.round((sent / Math.max(1, total)) * 14);
+                setProgressPct(Math.min(92, pct));
+                setProgressText(
+                  `Sincronizando ${sent.toLocaleString("pt-BR")} de ${total.toLocaleString("pt-BR")} serviços no Supabase...`,
+                );
+              },
+            });
+            setSyncResult(autoSyncRes);
+            if (autoSyncRes.failedChunks > 0 && autoSyncRes.errorMessage) {
+              setSyncError(`Alguns lotes falharam: ${autoSyncRes.errorMessage}`);
+            } else {
+              finishedAutoSync = true;
+            }
+            if (autoSyncRes.insertedCount > 0) shouldRefreshApp = true;
+          } catch (err) {
+            setSyncError(
+              err instanceof Error ? err.message : "Falha ao enviar serviços automaticamente.",
+            );
+          }
+        }
+
+        if (builtMoradores.length > 0) {
+          setProgressPct(95);
+          setProgressText("Incluindo selos novos na página inicial do Checklist...");
+          try {
+            const seedRes = await ensureChecklistSelosExist({
+              supabase: isOnline ? supabase : null,
+              items: builtMoradores.map((m) => ({
+                localizacao: m.localizacao,
+                poligonal: m.poligonal,
+                numero_selo: m.numero_selo,
+                chave_unica: m.chave_unica,
+                cpf_digits: m.cpf_digits,
+              })),
+            });
+            setCreatedChecklistSelosCount(seedRes.createdSelosCount);
+            if (seedRes.createdSelosCount > 0) {
+              shouldRefreshApp = true;
+            }
+          } catch {
+            // Selos serão garantidos no upload dos PDFs
+          }
+        }
+      }
+
+      if (shouldRefreshApp) {
+        await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+      }
+
+      setPhase(finishedAutoSync ? "done" : "ready");
       setProgressPct(100);
       setProgressText("");
     },
-    [areas, isOnline, selosReferencia, supabase],
+    [
+      areas,
+      autoSyncOnDrop,
+      isOnline,
+      onBatchSyncComplete,
+      priorizarExcel,
+      refreshStorageCapacity,
+      responsavel,
+      selosReferencia,
+      substituirExcelAnterior,
+      supabase,
+    ],
   );
 
   const handleReset = () => {
@@ -283,6 +376,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setFilesWithRows(0);
     setSyncResult(null);
     setCpfSyncResult(null);
+    setCreatedChecklistSelosCount(0);
     setSyncError(null);
     setVerifyWarning(null);
     setProgressText("");
@@ -392,15 +486,27 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       });
 
       if (moradoresCpfItems.length > 0) {
-        setProgressPct(97);
+        setProgressPct(96);
         setProgressText(
-          `Gravando cadastro de ${moradoresCpfItems.length} morador(es) e CPF para cruzamento com PDF...`,
+          `Gravando cadastro de ${moradoresCpfItems.length} morador(es) e CPF para cruzamento com OS...`,
         );
         const cpfRes = await syncMoradoresCpfRegistry({
           supabase,
           items: moradoresCpfItems,
         });
         setCpfSyncResult(cpfRes);
+
+        const seedRes = await ensureChecklistSelosExist({
+          supabase,
+          items: moradoresCpfItems.map((m) => ({
+            localizacao: m.localizacao,
+            poligonal: m.poligonal,
+            numero_selo: m.numero_selo,
+            chave_unica: m.chave_unica,
+            cpf_digits: m.cpf_digits,
+          })),
+        });
+        setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
       }
 
       setSyncResult(res);
@@ -466,116 +572,63 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* 1. Sinalizador de capacidade de armazenamento do Supabase */}
-      <section className={`rounded-2xl border p-4 shadow-sm space-y-3 ${capacityBoxStyle}`}>
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2.5">
-            <span
-              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                storageInfo?.status === "critico"
-                  ? "bg-red-600 text-white"
-                  : storageInfo?.status === "atencao"
-                    ? "bg-amber-500 text-white"
-                    : "bg-emerald-50 text-[#176b4d]"
-              }`}
-            >
-              <HardDrive className="w-4 h-4" />
+      {/* 1. Barra compacta de capacidade do Supabase */}
+      <section className={`rounded-2xl border px-4 py-3 shadow-xs space-y-2 ${capacityBoxStyle}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs text-slate-700">
+            <HardDrive className="w-4 h-4 text-[#176b4d] shrink-0" />
+            <span>
+              <strong>Banco Supabase:</strong>{" "}
+              {storageInfo
+                ? `${storageInfo.usedMb.toFixed(1).replace(".", ",")} / ${storageInfo.limitMb} MB (${storageInfo.percentUsed.toFixed(1).replace(".", ",")}%) · ${storageInfo.counts.servicos_selos.toLocaleString("pt-BR")} serviços`
+                : isOnline
+                  ? "Verificando armazenamento..."
+                  : "Offline"}
             </span>
-            <div>
-              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 flex-wrap">
-                <span>Capacidade do Banco Supabase (Limite 500 MB)</span>
-                {storageInfo && (
-                  <span
-                    className={`text-[11px] font-bold px-2 py-0.5 rounded-md ${
-                      storageInfo.status === "critico"
-                        ? "bg-red-600 text-white"
-                        : storageInfo.status === "atencao"
-                          ? "bg-amber-600 text-white"
-                          : "bg-emerald-100 text-emerald-800"
-                    }`}
-                  >
-                    {storageInfo.status === "critico"
-                      ? "Limite próximo!"
-                      : storageInfo.status === "atencao"
-                        ? "Atenção ao espaço"
-                        : "Capacidade normal"}
-                  </span>
-                )}
-              </h2>
-              <p className="text-xs text-slate-600">
-                {storageInfo
-                  ? `${storageInfo.usedMb.toFixed(1).replace(".", ",")} MB usados de ${storageInfo.limitMb} MB (${storageInfo.percentUsed.toFixed(1).replace(".", ",")}%) · ${storageInfo.counts.servicos_selos.toLocaleString("pt-BR")} serviços gravados · ~${storageInfo.estimatedRemainingServicosRows.toLocaleString("pt-BR")} linhas livres estimadas`
-                  : isOnline
-                    ? "Verificando armazenamento disponível no Supabase..."
-                    : "Conecte-se à internet para consultar a capacidade do Supabase."}
-              </p>
-            </div>
           </div>
-
           <button
             type="button"
             onClick={() => void refreshStorageCapacity()}
             disabled={storageLoading || !isOnline || !supabase}
-            className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
+            className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-[11px] font-semibold text-slate-700 flex items-center gap-1"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${storageLoading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3 h-3 ${storageLoading ? "animate-spin" : ""}`} />
             <span>Atualizar</span>
           </button>
         </div>
 
-        {storageInfo && (
-          <>
-            <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ${capacityBarColor}`}
-                style={{ width: `${Math.min(100, Math.max(2, storageInfo.percentUsed))}%` }}
-              />
-            </div>
-
-            {storageInfo.status !== "ok" && (
-              <div
-                className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-start gap-2 ${
-                  storageInfo.status === "critico"
-                    ? "bg-red-100/80 border-red-300 text-red-950"
-                    : "bg-amber-100/80 border-amber-300 text-amber-950"
-                }`}
-              >
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  {storageInfo.status === "critico"
-                    ? "Seu plano gratuito do Supabase (500 MB) está muito próximo do limite. Avalie arquivar registros antigos ou fazer upgrade antes de grandes importações."
-                    : "Seu banco Supabase ultrapassou 75% do limite de 500 MB. Acompanhe o espaço restante antes de enviar novos grandes lotes."}
-                </span>
-              </div>
-            )}
-
-            {projectedCapacity && projectedCapacity.status !== "ok" && (
-              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2">
-                <Database className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
-                <span>
-                  Projeção após este lote ({novosRows.length.toLocaleString("pt-BR")} linhas):{" "}
-                  <strong>
-                    ~{projectedCapacity.usedMb.toFixed(1).replace(".", ",")} MB (
-                    {projectedCapacity.percentUsed.toFixed(1).replace(".", ",")}%)
-                  </strong>
-                  .
-                </span>
-              </div>
-            )}
-
-            {storageInfo.source === "estimated_counts" && (
-              <p className="text-[11px] text-slate-500">
-                Medição estimada pela quantidade de registros. Para medição exata do Postgres em
-                bytes, aplique a atualização do arquivo <code>supabase/schema.sql</code> no SQL
-                Editor do Supabase.
-              </p>
-            )}
-          </>
+        {storageInfo && storageInfo.status !== "ok" && (
+          <div
+            className={`rounded-xl border px-3 py-2 text-xs font-medium flex items-start gap-2 ${
+              storageInfo.status === "critico"
+                ? "bg-red-100/80 border-red-300 text-red-950"
+                : "bg-amber-100/80 border-amber-300 text-amber-950"
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {storageInfo.status === "critico"
+                ? "Seu plano gratuito do Supabase (500 MB) está muito próximo do limite."
+                : "Seu banco Supabase ultrapassou 75% do limite de 500 MB."}
+            </span>
+          </div>
         )}
 
-        {storageError && (
-          <p className="text-xs text-red-700 font-medium">{storageError}</p>
+        {projectedCapacity && projectedCapacity.status !== "ok" && (
+          <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2">
+            <Database className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+            <span>
+              Projeção após este lote ({novosRows.length.toLocaleString("pt-BR")} linhas):{" "}
+              <strong>
+                ~{projectedCapacity.usedMb.toFixed(1).replace(".", ",")} MB (
+                {projectedCapacity.percentUsed.toFixed(1).replace(".", ",")}%)
+              </strong>
+              .
+            </span>
+          </div>
         )}
+
+        {storageError && <p className="text-xs text-red-700 font-medium">{storageError}</p>}
       </section>
 
       {/* Seletor do modelo de planilha Excel para importação no PC */}
@@ -590,7 +643,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           }`}
         >
           <FileSpreadsheet className="w-4 h-4 shrink-0" />
-          <span className="truncate">Serviços por Laudo (Cols T–X)</span>
+          <span className="truncate">Passo 1 · Planilhas Excel (Serviços &amp; CPF)</span>
         </button>
         <button
           type="button"
@@ -602,7 +655,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           }`}
         >
           <GitCompareArrows className="w-4 h-4 shrink-0" />
-          <span className="truncate">Acompanhamento de Selos (R2 LOTE)</span>
+          <span className="truncate">Referência RNL2 Lotes (Datas / Poligonais)</span>
         </button>
       </div>
 
@@ -632,41 +685,39 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           <div>
             <h1 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-[#5b21b6] shrink-0" />
-              <span>Upload em Lote de Planilhas Excel (PC)</span>
+              <span>Passo 1 · Inserir Planilhas Excel</span>
             </h1>
             <p className="text-xs text-slate-600 mt-1">
-              Converta múltiplos arquivos (ou uma pasta inteira) para o padrão{" "}
-              <strong>serviços selos</strong> adicionando automaticamente as colunas{" "}
-              <strong>T (Adição), U (Supressão), V (Saldo = Q+T-U), W (Valor final = V*R)</strong>{" "}
-              e <strong>X (Log)</strong>, verifique duplicidades contra o aplicativo e sincronize no
-              Supabase. Operação exclusiva para Administrador no PC (via Fila &amp; Sync).
+              O sistema extrai automaticamente <strong>Titular + CPF + Selo (Coluna I + J)</strong> e os serviços, grava tudo sem duplicidade e inclui os selos novos na página inicial do Checklist.
             </p>
-            <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                onClick={() => void handleCopyMoradoresCpfSql()}
-                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold inline-flex items-center gap-1"
-              >
-                {copiedCpfSql ? (
-                  <Check className="w-3 h-3 text-emerald-700" />
-                ) : (
-                  <Copy className="w-3 h-3" />
-                )}
-                <span>
-                  {copiedCpfSql
-                    ? "SQL moradores_cpf copiado!"
-                    : "Copiar SQL moradores_cpf (Supabase)"}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowCpfSqlPreview((v) => !v)}
-                className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1"
-              >
-                <Database className="w-3 h-3 text-slate-600" />
-                <span>{showCpfSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
-              </button>
-            </div>
+            {(cpfSyncResult?.missingTable || cpfSyncResult?.missingPdfTitleColumns) && (
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyMoradoresCpfSql()}
+                  className="px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-bold inline-flex items-center gap-1"
+                >
+                  {copiedCpfSql ? (
+                    <Check className="w-3 h-3 text-emerald-700" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>
+                    {copiedCpfSql
+                      ? "SQL moradores_cpf copiado!"
+                      : "Copiar SQL pendente (Supabase)"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCpfSqlPreview((v) => !v)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold inline-flex items-center gap-1"
+                >
+                  <Database className="w-3 h-3 text-slate-600" />
+                  <span>{showCpfSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
+                </button>
+              </div>
+            )}
           </div>
           {allRows.length > 0 && (
             <button
@@ -685,7 +736,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           <div className="rounded-xl border border-slate-200 bg-slate-900 text-slate-100 p-3 space-y-2">
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <span className="font-bold text-amber-300">
-                Cole no SQL Editor do Supabase para criar a tabela moradores_cpf:
+                Cole no SQL Editor do Supabase para atualizar moradores_cpf:
               </span>
               <button
                 type="button"
@@ -751,10 +802,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           </div>
           <div className="space-y-1">
             <p className="text-sm font-bold text-slate-900">
-              Arraste centenas ou milhares de arquivos .xlsx / .xls aqui
+              Arraste aqui suas planilhas .xlsx / .xls ou selecione a pasta inteira
             </p>
             <p className="text-xs text-slate-500">
-              Ou selecione os arquivos manualmente ou uma pasta completa do seu computador.
+              Pode enviar arquivos de várias obras juntos; o sistema organiza e evita duplicidades sozinho.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
@@ -777,6 +828,19 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <span>Selecionar pasta inteira</span>
             </button>
           </div>
+
+          <label className="inline-flex items-center justify-center gap-2 pt-1 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoSyncOnDrop}
+              disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+              onChange={(e) => setAutoSyncOnDrop(e.target.checked)}
+              className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+            />
+            <span>
+              Sincronizar automaticamente serviços novos, CPFs e selos do Checklist ao carregar
+            </span>
+          </label>
         </div>
 
         {(phase === "parsing" || phase === "verifying" || phase === "syncing") && (
@@ -806,61 +870,55 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           </div>
         )}
 
-        {syncResult && (
-          <div className="rounded-2xl border border-emerald-300 bg-emerald-50/85 p-4 flex items-start gap-3">
-            <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-emerald-950 space-y-1">
-              <p className="font-bold text-sm">
-                Sincronização concluída no Supabase!
-              </p>
-              <p>
-                <strong>{syncResult.insertedCount.toLocaleString("pt-BR")}</strong> serviços do Excel
-                gravados no Supabase e atualizados no aplicativo.
-                {syncResult.replacedLegacyCount > 0 && (
-                  <>
-                    {" "}
-                    (<strong>{syncResult.replacedLegacyCount.toLocaleString("pt-BR")}</strong> itens
-                    antigos substituídos por prioridade do Excel
-                    {syncResult.preservedMeasurementsCount > 0
-                      ? `, com ${syncResult.preservedMeasurementsCount} medições de adição/supressão preservadas`
-                      : ""}
-                    .)
-                  </>
-                )}
-                {syncResult.skippedByConstraintCount > 0 && (
-                  <>
-                    {" "}
-                    ({syncResult.skippedByConstraintCount.toLocaleString("pt-BR")} já existentes
-                    foram ignorados pelo banco.)
-                  </>
-                )}
-              </p>
+        {(syncResult || createdChecklistSelosCount > 0 || (cpfSyncResult && cpfSyncResult.remoteSavedCount > 0)) && (
+          <div className="rounded-2xl border border-emerald-300 bg-emerald-50/85 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="text-xs text-emerald-950 space-y-1">
+                <p className="font-bold text-sm">
+                  Passo 1 concluído no Supabase e Checklist!
+                </p>
+                <p>
+                  {syncResult && (
+                    <>
+                      <strong>{syncResult.insertedCount.toLocaleString("pt-BR")}</strong> serviços novos gravados ·{" "}
+                    </>
+                  )}
+                  {cpfSyncResult && (
+                    <>
+                      <strong>{cpfSyncResult.withCpfCount.toLocaleString("pt-BR")}</strong> morador(es) com CPF salvo(s) ·{" "}
+                    </>
+                  )}
+                  <strong>{createdChecklistSelosCount}</strong> selo(s) novo(s) incluído(s) na página inicial do Checklist.
+                </p>
+              </div>
             </div>
+            {onGoToPdfUpload && (
+              <button
+                type="button"
+                onClick={onGoToPdfUpload}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0 shadow-xs"
+              >
+                <span>Passo 2: Enviar OS (PDFs)</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            )}
           </div>
         )}
 
-        {cpfSyncResult && (
-          <div
-            className={`rounded-2xl border p-4 flex items-start gap-3 ${
-              cpfSyncResult.missingTable || cpfSyncResult.warning
-                ? "border-amber-300 bg-amber-50/90 text-amber-950"
-                : "border-sky-300 bg-sky-50/85 text-sky-950"
-            }`}
-          >
+        {cpfSyncResult && (cpfSyncResult.missingTable || cpfSyncResult.warning) && (
+          <div className="rounded-2xl border border-amber-300 bg-amber-50/90 text-amber-950 p-4 flex items-start gap-3">
             <UserCheck className="w-5 h-5 shrink-0 mt-0.5" />
             <div className="text-xs space-y-2 flex-1">
               <p className="font-bold text-sm">
-                Banco de Moradores &amp; CPF:{" "}
+                Moradores &amp; CPF:{" "}
                 {cpfSyncResult.remoteSavedCount > 0
-                  ? `${cpfSyncResult.remoteSavedCount} selo(s) gravado(s) no Supabase (${cpfSyncResult.withCpfCount} com CPF)!`
-                  : `${cpfSyncResult.localSavedCount} selo(s) salvo(s) localmente (${cpfSyncResult.withCpfCount} com CPF)`}
+                  ? `${cpfSyncResult.remoteSavedCount} registro(s) no Supabase (${cpfSyncResult.withCpfCount} com CPF)`
+                  : `${cpfSyncResult.localSavedCount} registro(s) salvos localmente (${cpfSyncResult.withCpfCount} com CPF)`}
               </p>
               {cpfSyncResult.warning && <p>{cpfSyncResult.warning}</p>}
               {cpfSyncResult.missingTable && (
                 <div className="space-y-2 pt-1">
-                  <p className="text-[11px] font-medium">
-                    Para compartilhar a tabela <code className="bg-amber-100 px-1 rounded">public.moradores_cpf</code> com outros computadores no Supabase, execute o SQL abaixo no <strong>SQL Editor</strong> e clique em <strong>Salvar Moradores &amp; CPF</strong> novamente:
-                  </p>
                   <button
                     type="button"
                     onClick={() => void handleCopyMoradoresCpfSql()}

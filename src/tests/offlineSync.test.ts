@@ -10,6 +10,8 @@ import {
   queryOfflineServicosAlterados,
   queryOfflineServicosSelos,
   toAreaRecord,
+  toMoradorCpfRecord,
+  toPoligonalRecord,
   toSeloRecord,
   toServicoSeloRecord,
 } from "../db/dexieDb";
@@ -111,6 +113,7 @@ import {
 import {
   buildMoradoresCpfFromExcelRows,
   catalogPdfTitleInMoradoresCpf,
+  ensureChecklistSelosExist,
   syncMoradoresCpfRegistry,
 } from "../services/moradoresCpfSync";
 import {
@@ -4552,5 +4555,139 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     );
     expect(afterExcelSync[0].pdf_url).toBe("https://drive.google.com/file/d/v02link/view");
   });
+
+  it("extrai CPF do nome sem abrir PDF, reconhece selos exclusivos do Excel (pending-excel) para envio 100% automático e cria apenas selos ausentes sem duplicar áreas", async () => {
+    await db.areas.clear();
+    await db.poligonais.clear();
+    await db.selos.clear();
+    await db.moradores_cpf.clear();
+
+    // Área/Poligonal/Selo já existente com escrita romana ("Dois unidos I")
+    const areaExistente = {
+      id: "area-dois-unidos",
+      nome: "Dois unidos I",
+      construtora: "Construtora Teste",
+      link_localizacao: "",
+    };
+    const polyExistente = {
+      id: "poly-dois-unidos-1",
+      area_id: "area-dois-unidos",
+      localizacao: "Dois unidos I",
+      poligonal: "Poligonal 1",
+    };
+    const seloExistente = {
+      id: "selo-b6-existente",
+      area_id: "area-dois-unidos",
+      numero_selo: "B6",
+      localizacao: "Dois unidos I",
+      poligonal: "Poligonal 1",
+      data_inicio: "2026-01-10",
+      data_fim: null,
+      status: "em_andamento" as const,
+      pendencia: "",
+      laudo_pdf_url: null,
+      deleted_at: null,
+    };
+
+    await db.areas.put(toAreaRecord(areaExistente));
+    await db.poligonais.put(toPoligonalRecord(polyExistente));
+    await db.selos.put(toSeloRecord(seloExistente));
+
+    // Registro vindo do Excel com selo A52 ainda não cadastrado na página inicial (public.selos)
+    const moradorExcelNovo = {
+      id: "morador-jaqueline-a52",
+      selo_id: null,
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      numero_selo: "A52",
+      proprietario: "Jaqueline Walmeri Pereira da Silva",
+      cpf: "098.937.084-43",
+      cpf_digits: "09893708443",
+      chave_unica: "mustardinha::1::a52",
+      origem: "excel",
+    };
+    await db.moradores_cpf.put(toMoradorCpfRecord(moradorExcelNovo));
+
+    // 1. Leitura instantânea apenas pelo nome do arquivo (sem abrir PDF binário)
+    const clues = parsePdfFilenameClues(
+      "QA_U52_LE_09893708443_Jaqueline_Walmeri_Pereira_da_Silva.pdf",
+    );
+    expect(clues.extractedCpf).toBe("09893708443");
+    expect(clues.quadraUnidadeTag?.combinedNorm).toBe("a52");
+
+    // 2. Cruzamento gera candidato virtual pending-excel:: e marca isAutoMatch100 + willCreateSeloInChecklist
+    const matchRes = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-jaqueline",
+          fileName: "QA_U52_LE_09893708443_Jaqueline_Walmeri_Pereira_da_Silva.pdf",
+        },
+        {
+          id: "pdf-rita",
+          fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf",
+        },
+      ],
+      selos: [seloExistente],
+      moradoresCpf: [
+        moradorExcelNovo,
+        {
+          selo_id: "selo-b6-existente",
+          localizacao: "Dois unidos I",
+          poligonal: "Poligonal 1",
+          numero_selo: "B6",
+          proprietario: "Rita de Cassia Silva de Arruda",
+          cpf: "093.869.674-21",
+          cpf_digits: "09386967421",
+        },
+      ],
+    });
+
+    expect(matchRes).toHaveLength(2);
+    expect(matchRes[0].status).toBe("matched");
+    expect(matchRes[0].matchedSelo?.id).toBe("pending-excel::mustardinha::1::a52");
+    expect(matchRes[0].willCreateSeloInChecklist).toBe(true);
+    expect(matchRes[0].isAutoMatch100).toBe(true);
+
+    expect(matchRes[1].status).toBe("matched");
+    expect(matchRes[1].matchedSelo?.id).toBe("selo-b6-existente");
+    expect(matchRes[1].willCreateSeloInChecklist).toBeFalsy();
+    expect(matchRes[1].isAutoMatch100).toBe(true);
+
+    // 3. ensureChecklistSelosExist cria A52 + área Mustardinha, reutiliza B6 com "Dois Unidos 1" (romano vs arábico) e atualiza selo_id no moradores_cpf
+    const seedRes = await ensureChecklistSelosExist({
+      supabase: null,
+      items: [
+        {
+          localizacao: "Dois Unidos 1",
+          poligonal: "Pol. 1",
+          numero_selo: "B6",
+          chave_unica: "dois unidos 1::1::b6",
+        },
+        {
+          localizacao: "Mustardinha",
+          poligonal: "1",
+          numero_selo: "A52",
+          chave_unica: "mustardinha::1::a52",
+          cpf_digits: "09893708443",
+        },
+      ],
+    });
+
+    expect(seedRes.reusedSelosCount).toBe(1);
+    expect(seedRes.createdSelosCount).toBe(1);
+    expect(seedRes.resolvedByChave.get("dois unidos 1::1::b6")?.id).toBe("selo-b6-existente");
+    const createdA52 = seedRes.resolvedByChave.get("mustardinha::1::a52");
+    expect(createdA52).toBeDefined();
+    expect(createdA52?.numero_selo).toBe("A52");
+
+    const allAreas = await db.areas.toArray();
+    const allSelos = await db.selos.toArray();
+    expect(allAreas).toHaveLength(2); // "Dois unidos I" + "Mustardinha" (não duplicou "Dois Unidos 1")
+    expect(allSelos).toHaveLength(2); // "B6" + "A52"
+
+    const updatedMorador = await db.moradores_cpf.get("morador-jaqueline-a52");
+    expect(updatedMorador?.selo_id).toBe(createdA52?.id);
+  });
 });
+
 
