@@ -6,7 +6,32 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const pkgPath = path.resolve(__dirname, 'package.json');
+  let appVersion = '0.0.0';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as {version?: string};
+    if (pkg.version) appVersion = String(pkg.version);
+  } catch {
+    appVersion = '0.0.0';
+  }
+  const buildTimestamp = new Date().toISOString();
+  const commitSha = String(process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 7);
+  const versionPayload = JSON.stringify(
+    {
+      builtAt: buildTimestamp,
+      version: appVersion,
+      commitSha,
+    },
+    null,
+    2,
+  );
+
   return {
+    define: {
+      __APP_BUILD_TIME__: JSON.stringify(buildTimestamp),
+      __APP_VERSION__: JSON.stringify(appVersion),
+      __APP_COMMIT_SHA__: JSON.stringify(commitSha),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -52,7 +77,7 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/version\.json$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -89,6 +114,25 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
+      {
+        name: 'app-version-manifest',
+        configureServer(server) {
+          server.middlewares.use('/version.json', (_req, res) => {
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.end(versionPayload);
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          if (fs.existsSync(distDir)) {
+            fs.writeFileSync(path.join(distDir, 'version.json'), versionPayload, 'utf-8');
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

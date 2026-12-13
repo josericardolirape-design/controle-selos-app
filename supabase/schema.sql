@@ -374,7 +374,7 @@ CREATE TRIGGER trg_servicos_selos_audit
   BEFORE INSERT OR UPDATE ON public.servicos_selos
   FOR EACH ROW EXECUTE FUNCTION public.bump_version_and_audit();
 
--- Cadastro enxuto de Morador + CPF por selo (alimentado pelo upload de Excel e cruzado com PDFs)
+-- Cadastro enxuto de Morador + CPF + Título do PDF por selo (alimentado pelo upload de Excel e catalogação de PDFs)
 CREATE TABLE IF NOT EXISTS public.moradores_cpf (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   selo_id uuid REFERENCES public.selos(id) ON DELETE SET NULL,
@@ -388,6 +388,9 @@ CREATE TABLE IF NOT EXISTS public.moradores_cpf (
   cpf text NOT NULL DEFAULT '',
   cpf_digits text NOT NULL DEFAULT '',
   chave_unica text NOT NULL UNIQUE,
+  pdf_titulo text NOT NULL DEFAULT '',
+  pdf_titulo_base text NOT NULL DEFAULT '',
+  pdf_url text NOT NULL DEFAULT '',
   origem text NOT NULL DEFAULT 'excel',
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -395,11 +398,18 @@ CREATE TABLE IF NOT EXISTS public.moradores_cpf (
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
 
+ALTER TABLE public.moradores_cpf ADD COLUMN IF NOT EXISTS pdf_titulo text NOT NULL DEFAULT '';
+ALTER TABLE public.moradores_cpf ADD COLUMN IF NOT EXISTS pdf_titulo_base text NOT NULL DEFAULT '';
+ALTER TABLE public.moradores_cpf ADD COLUMN IF NOT EXISTS pdf_url text NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_moradores_cpf_digits
   ON public.moradores_cpf (cpf_digits) WHERE cpf_digits <> '';
 
 CREATE INDEX IF NOT EXISTS idx_moradores_cpf_busca
   ON public.moradores_cpf (localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado);
+
+CREATE INDEX IF NOT EXISTS idx_moradores_cpf_pdf_titulo_base
+  ON public.moradores_cpf (pdf_titulo_base) WHERE pdf_titulo_base <> '';
 
 DROP TRIGGER IF EXISTS trg_moradores_cpf_audit ON public.moradores_cpf;
 CREATE TRIGGER trg_moradores_cpf_audit
@@ -577,13 +587,15 @@ CREATE POLICY moradores_cpf_select_operator ON public.moradores_cpf
   FOR SELECT USING (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_insert_admin ON public.moradores_cpf;
-CREATE POLICY moradores_cpf_insert_admin ON public.moradores_cpf
-  FOR INSERT WITH CHECK (public.is_admin());
+DROP POLICY IF EXISTS moradores_cpf_insert_operator ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_insert_operator ON public.moradores_cpf
+  FOR INSERT WITH CHECK (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_update_admin ON public.moradores_cpf;
-CREATE POLICY moradores_cpf_update_admin ON public.moradores_cpf
-  FOR UPDATE USING (public.is_admin())
-  WITH CHECK (public.is_admin());
+DROP POLICY IF EXISTS moradores_cpf_update_operator ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_update_operator ON public.moradores_cpf
+  FOR UPDATE USING (public.is_active_operator())
+  WITH CHECK (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_delete_admin ON public.moradores_cpf;
 CREATE POLICY moradores_cpf_delete_admin ON public.moradores_cpf

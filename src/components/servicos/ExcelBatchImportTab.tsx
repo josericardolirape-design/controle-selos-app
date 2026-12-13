@@ -247,8 +247,19 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             items: builtMoradores,
           });
           setCpfSyncResult(autoCpfRes);
-        } catch {
-          // Mantém botão manual "Salvar Moradores & CPF" disponível
+        } catch (err) {
+          setCpfSyncResult({
+            totalPrepared: builtMoradores.length,
+            withCpfCount: builtMoradores.filter((m) => m.cpf_digits.length >= 11).length,
+            withPdfTitleCount: 0,
+            localSavedCount: 0,
+            remoteSavedCount: 0,
+            missingTable: false,
+            warning:
+              err instanceof Error
+                ? `Falha na gravação automática de moradores_cpf: ${err.message}`
+                : "Falha ao gravar moradores_cpf automaticamente.",
+          });
         }
       }
 

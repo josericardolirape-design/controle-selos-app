@@ -172,6 +172,9 @@ export interface MoradorCpfItem {
   cpf: string;
   cpf_digits: string;
   chave_unica: string;
+  pdf_titulo?: string;
+  pdf_titulo_base?: string;
+  pdf_url?: string;
   origem?: string;
   updated_at?: string;
 }

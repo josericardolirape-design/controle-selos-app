@@ -3,11 +3,14 @@ import { db } from "../db/dexieDb";
 import type { SeloItem } from "../types/checklist";
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 import { uploadSeloPdfToDrive } from "./checklistClient";
+import { catalogPdfTitleInMoradoresCpf } from "./moradoresCpfSync";
 
 export interface PdfBatchUploadItem {
   id: string;
   file: File;
   targetSelo: SeloItem;
+  cpfDigits?: string;
+  proprietario?: string;
 }
 
 export type PdfBatchUploadItemStatus =
@@ -176,6 +179,15 @@ export async function executeSequentialPdfBatchUpload(params: {
         version: updatedVersion,
         updated_at: updatedAt,
       });
+
+      await catalogPdfTitleInMoradoresCpf({
+        supabase,
+        selo: item.targetSelo,
+        fileName: item.file.name,
+        fileUrl: optimizedUrl,
+        cpfDigits: item.cpfDigits,
+        proprietario: item.proprietario,
+      }).catch(() => {});
 
       uploadedCount += 1;
       onProgress?.(
@@ -420,7 +432,13 @@ export async function diagnoseSupabaseSeloPdfLinks(params: {
  * enviados ao Google Drive em outra sessão/PC, sem precisar reenviar o arquivo.
  */
 export async function linkExistingDrivePdfsToSelosBatch(params: {
-  items: Array<{ selo: SeloItem; fileUrl: string }>;
+  items: Array<{
+    selo: SeloItem;
+    fileUrl: string;
+    fileName?: string;
+    cpfDigits?: string;
+    proprietario?: string;
+  }>;
   supabase: SupabaseClient | null;
 }): Promise<{ updatedCount: number; errorCount: number; errors: string[] }> {
   const { items, supabase } = params;
@@ -429,7 +447,7 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
   const errors: string[] = [];
   const seenSeloIds = new Set<string>();
 
-  for (const { selo, fileUrl } of items) {
+  for (const { selo, fileUrl, fileName, cpfDigits, proprietario } of items) {
     if (seenSeloIds.has(selo.id)) continue;
     const optimizedUrl = buildOptimizedPdfOpenUrl(fileUrl) || String(fileUrl || "").trim();
     if (!optimizedUrl) continue;
@@ -465,6 +483,18 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
         version: updatedVersion,
         updated_at: updatedAt,
       });
+
+      if (fileName) {
+        await catalogPdfTitleInMoradoresCpf({
+          supabase,
+          selo,
+          fileName,
+          fileUrl: optimizedUrl,
+          cpfDigits,
+          proprietario,
+        }).catch(() => {});
+      }
+
       updatedCount += 1;
     } catch (err) {
       errorCount += 1;

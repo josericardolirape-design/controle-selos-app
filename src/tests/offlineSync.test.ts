@@ -4,6 +4,7 @@ import {
   ChecklistDexieDB,
   computeOfflineResumo,
   createChecklistDb,
+  db,
   getMetaValue,
   loadLocalSnapshot,
   queryOfflineServicosAlterados,
@@ -107,7 +108,11 @@ import {
   auditUploadedSealPdfs,
   summarizePdfBatchDivergences,
 } from "../utils/pdfDivergenceReport";
-import { buildMoradoresCpfFromExcelRows } from "../services/moradoresCpfSync";
+import {
+  buildMoradoresCpfFromExcelRows,
+  catalogPdfTitleInMoradoresCpf,
+  syncMoradoresCpfRegistry,
+} from "../services/moradoresCpfSync";
 import {
   extractCpfAndOwnerFromFirstPageText,
   formatCpfDigits,
@@ -4402,6 +4407,150 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(resUnicoEFuzzy[1].status).toBe("matched");
     expect(resUnicoEFuzzy[1].matchedSelo?.id).toBe("selo-b06-dois-unidos");
     expect(resUnicoEFuzzy[1].matchedCpf).toBe("093.869.674-21");
+  });
+
+  it("prioriza motor de CPF sem seletor de localização e evita duplicidade pelo pdf_titulo em moradores_cpf", async () => {
+    const selos: SeloItem[] = [
+      {
+        id: "selo-b6-dois-unidos",
+        numero_selo: "B06",
+        localizacao: "Dois unidos I",
+        poligonal: "1",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-b6-eucalipto",
+        numero_selo: "B06",
+        localizacao: "Rua alto do eucalipto",
+        poligonal: "1",
+        data_inicio: "2026-10-10",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const catalogTitle = "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf";
+    const moradoresCatalogados: MoradorCpfItem[] = [
+      {
+        id: "morador-rita-catalogado",
+        selo_id: "selo-b6-dois-unidos",
+        localizacao: "Dois unidos I",
+        poligonal: "1",
+        numero_selo: "B06",
+        proprietario: "Rita de Cassia Silva de Arruda",
+        cpf: "093.869.674-21",
+        cpf_digits: "09386967421",
+        chave_unica: "dois unidos i::1::b6",
+        pdf_titulo: catalogTitle,
+        pdf_titulo_base: catalogTitle,
+        pdf_url: "https://drive.google.com/file/d/abc123/view",
+      },
+    ];
+
+    // 1. Cópia "(1)" do mesmo arquivo já catalogado é identificada como duplicada e marcada para pular
+    const copyVsVersionRes = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "f-copia",
+          fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda (1).pdf",
+        },
+        {
+          id: "f-v02",
+          fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda (02).pdf",
+        },
+      ],
+      selos,
+      moradoresCpf: moradoresCatalogados,
+    });
+
+    expect(copyVsVersionRes[0].status).toBe("matched");
+    expect(copyVsVersionRes[0].matchedSelo?.id).toBe("selo-b6-dois-unidos");
+    expect(copyVsVersionRes[0].catalogMatch?.relation).toBe("mesma_versao_ou_copia");
+    expect(copyVsVersionRes[0].alreadyHasPdf).toBe(true);
+
+    // 2. Versão real "(02)" é detectada como nova versão e liberada para atualizar selo e catálogo
+    expect(copyVsVersionRes[1].status).toBe("matched");
+    expect(copyVsVersionRes[1].matchedSelo?.id).toBe("selo-b6-dois-unidos");
+    expect(copyVsVersionRes[1].catalogMatch?.relation).toBe("nova_versao");
+    expect(copyVsVersionRes[1].alreadyHasPdf).toBe(false);
+
+    // 3. Reimportar Excel em syncMoradoresCpfRegistry preserva pdf_titulo e pdf_url já catalogados no banco CPF
+    await db.moradores_cpf.clear();
+    await catalogPdfTitleInMoradoresCpf({
+      supabase: null,
+      selo: selos[0],
+      fileName: "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda (02).pdf",
+      fileUrl: "https://drive.google.com/file/d/v02link/view",
+      cpfDigits: "09386967421",
+      proprietario: "Rita de Cassia Silva de Arruda",
+    });
+
+    const beforeExcelSync = await db.moradores_cpf.toArray();
+    expect(beforeExcelSync).toHaveLength(1);
+    expect(beforeExcelSync[0].pdf_titulo).toBe(
+      "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda (02).pdf",
+    );
+    expect(beforeExcelSync[0].pdf_titulo_base).toBe(
+      "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda.pdf",
+    );
+
+    const reimportedFromExcel = buildMoradoresCpfFromExcelRows(
+      [
+        {
+          sourceFile: "Planilha_Dois_Unidos.xlsx",
+          sourceRow: 12,
+          laudo: "LAUDO 01",
+          dataVisita: "10/10/2026",
+          titular: "Rita de Cassia Silva de Arruda",
+          cpf: "09386967421",
+          municipio: "Recife",
+          nucleo: "Dois unidos I",
+          colunaG: "Dois unidos I",
+          poligonalTratada: "1",
+          localizacaoTratada: "Dois unidos I",
+          setor: "1",
+          quadra: "B",
+          unidade: "6",
+          seloConcatenado: "B6",
+          lote: "06",
+          itemNumero: "1",
+          tipoServico: "Piso",
+          codigoSinapi: "1001",
+          servico: "Regularizacao",
+          unidadeMedida: "m2",
+          quantidade: 10,
+          precoUnitario: 20,
+          valorTotal: 200,
+          adicao: 0,
+          supressao: 0,
+          saldo: 200,
+          valorFinal: 200,
+          logAlteracao: "",
+          baseKey: "dois unidos i::1::b6::1001",
+          fileOccurrenceIndex: 0,
+          importHash: "hash-test-rita",
+          duplicateStatus: "novo",
+        },
+      ],
+      selos,
+    );
+
+    const syncRes = await syncMoradoresCpfRegistry({
+      supabase: null,
+      items: reimportedFromExcel,
+    });
+    expect(syncRes.withPdfTitleCount).toBe(1);
+
+    const afterExcelSync = await db.moradores_cpf.toArray();
+    expect(afterExcelSync).toHaveLength(1);
+    expect(afterExcelSync[0].pdf_titulo).toBe(
+      "QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda (02).pdf",
+    );
+    expect(afterExcelSync[0].pdf_url).toBe("https://drive.google.com/file/d/v02link/view");
   });
 });
 

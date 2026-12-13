@@ -3,6 +3,7 @@ import { db, generateUuid, toMoradorCpfRecord } from "../db/dexieDb";
 import type { MoradorCpfItem, SeloItem } from "../types/checklist";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import { type ExcelParsedServicoRow, buildExcelSealMatchKey } from "../utils/excelServicosBatch";
+import { parsePdfFileVariant } from "../utils/pdfDocumentVersions";
 import {
   formatCpfDigits,
   isValidCpfDigits,
@@ -10,7 +11,11 @@ import {
 } from "../utils/pdfFirstPageReader";
 import { normalizeArea, normalizeSeal } from "./checklistClient";
 
-export const MORADORES_CPF_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS public.moradores_cpf (
+export const MORADORES_CPF_SCHEMA_SQL = `-- Script idempotente para atualizar Selos + Moradores/CPF + Catálogo de Títulos PDF
+ALTER TABLE public.selos
+  ADD COLUMN IF NOT EXISTS laudo_pdf_url text;
+
+CREATE TABLE IF NOT EXISTS public.moradores_cpf (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   selo_id uuid REFERENCES public.selos(id) ON DELETE SET NULL,
   localizacao text NOT NULL,
@@ -23,6 +28,9 @@ export const MORADORES_CPF_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS public.morad
   cpf text NOT NULL DEFAULT '',
   cpf_digits text NOT NULL DEFAULT '',
   chave_unica text NOT NULL UNIQUE,
+  pdf_titulo text NOT NULL DEFAULT '',
+  pdf_titulo_base text NOT NULL DEFAULT '',
+  pdf_url text NOT NULL DEFAULT '',
   origem text NOT NULL DEFAULT 'excel',
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -30,11 +38,21 @@ export const MORADORES_CPF_SCHEMA_SQL = `CREATE TABLE IF NOT EXISTS public.morad
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
 
+ALTER TABLE public.moradores_cpf
+  ADD COLUMN IF NOT EXISTS pdf_titulo text NOT NULL DEFAULT '';
+ALTER TABLE public.moradores_cpf
+  ADD COLUMN IF NOT EXISTS pdf_titulo_base text NOT NULL DEFAULT '';
+ALTER TABLE public.moradores_cpf
+  ADD COLUMN IF NOT EXISTS pdf_url text NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_moradores_cpf_digits
   ON public.moradores_cpf (cpf_digits) WHERE cpf_digits <> '';
 
 CREATE INDEX IF NOT EXISTS idx_moradores_cpf_busca
   ON public.moradores_cpf (localizacao_normalizada, poligonal_normalizada, numero_selo_normalizado);
+
+CREATE INDEX IF NOT EXISTS idx_moradores_cpf_pdf_titulo_base
+  ON public.moradores_cpf (pdf_titulo_base) WHERE pdf_titulo_base <> '';
 
 ALTER TABLE public.moradores_cpf ENABLE ROW LEVEL SECURITY;
 
@@ -43,26 +61,32 @@ CREATE POLICY moradores_cpf_select_operator ON public.moradores_cpf
   FOR SELECT USING (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_insert_admin ON public.moradores_cpf;
-CREATE POLICY moradores_cpf_insert_admin ON public.moradores_cpf
-  FOR INSERT WITH CHECK (public.is_admin());
+DROP POLICY IF EXISTS moradores_cpf_insert_operator ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_insert_operator ON public.moradores_cpf
+  FOR INSERT WITH CHECK (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_update_admin ON public.moradores_cpf;
-CREATE POLICY moradores_cpf_update_admin ON public.moradores_cpf
-  FOR UPDATE USING (public.is_admin())
-  WITH CHECK (public.is_admin());
+DROP POLICY IF EXISTS moradores_cpf_update_operator ON public.moradores_cpf;
+CREATE POLICY moradores_cpf_update_operator ON public.moradores_cpf
+  FOR UPDATE USING (public.is_active_operator())
+  WITH CHECK (public.is_active_operator());
 
 DROP POLICY IF EXISTS moradores_cpf_delete_admin ON public.moradores_cpf;
 CREATE POLICY moradores_cpf_delete_admin ON public.moradores_cpf
   FOR DELETE USING (public.is_admin());
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.moradores_cpf TO authenticated;`;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.moradores_cpf TO authenticated;
+
+NOTIFY pgrst, 'reload schema';`;
 
 export interface MoradoresCpfSyncResult {
   totalPrepared: number;
   withCpfCount: number;
+  withPdfTitleCount: number;
   localSavedCount: number;
   remoteSavedCount: number;
   missingTable: boolean;
+  missingPdfTitleColumns?: boolean;
   warning?: string;
 }
 
@@ -70,6 +94,8 @@ export interface MoradoresCpfLoadResult {
   items: MoradorCpfItem[];
   origin: "supabase" | "local";
   missingTable: boolean;
+  missingPdfTitleColumns?: boolean;
+  errorMessage?: string;
 }
 
 function matchLocFlexible(locA: string, locB: string): boolean {
@@ -125,6 +151,36 @@ function isMissingMoradoresCpfTableError(errMsg: string, errCode?: string): bool
       lower.includes("schema cache") ||
       lower.includes("could not find the table"))
   );
+}
+
+function isMissingPdfTitleColumnsError(errMsg: string, errCode?: string): boolean {
+  const lower = errMsg.toLowerCase();
+  const mentionsCol =
+    lower.includes("pdf_titulo") ||
+    lower.includes("pdf_titulo_base") ||
+    lower.includes("pdf_url");
+  if (!mentionsCol) return false;
+  const code = String(errCode || "").toUpperCase();
+  return (
+    code === "42703" ||
+    code === "PGRST204" ||
+    lower.includes("does not exist") ||
+    lower.includes("não existe") ||
+    lower.includes("schema cache") ||
+    lower.includes("could not find")
+  );
+}
+
+function formatSupabaseWriteWarning(errMsg: string, errCode?: string): string {
+  const lower = errMsg.toLowerCase();
+  if (
+    String(errCode || "") === "42501" ||
+    lower.includes("row-level security") ||
+    lower.includes("permission denied")
+  ) {
+    return "Permissão RLS bloqueou gravação em moradores_cpf no Supabase. Execute o SQL atualizado (libera operadores ativos) no SQL Editor do Supabase.";
+  }
+  return `CPFs salvos localmente, mas houve erro ao enviar para o Supabase: ${errMsg}`;
 }
 
 /**
@@ -198,7 +254,8 @@ export function buildMoradoresCpfFromExcelRows(
 
 /**
  * Grava o cadastro de Moradores + CPF no cache local (Dexie) e sincroniza na tabela
- * `public.moradores_cpf` do Supabase usando upsert por `chave_unica`.
+ * `public.moradores_cpf` do Supabase usando upsert por `chave_unica`, preservando
+ * títulos de PDF já catalogados (`pdf_titulo`, `pdf_titulo_base`, `pdf_url`).
  */
 export async function syncMoradoresCpfRegistry(params: {
   supabase: SupabaseClient | null;
@@ -209,29 +266,94 @@ export async function syncMoradoresCpfRegistry(params: {
     return {
       totalPrepared: 0,
       withCpfCount: 0,
+      withPdfTitleCount: 0,
       localSavedCount: 0,
       remoteSavedCount: 0,
       missingTable: false,
     };
   }
 
-  // Reaproveita UUIDs locais existentes para evitar troca de IDs em uploads sucessivos
+  // Reaproveita UUIDs e títulos PDF locais existentes para nunca apagar títulos catalogados ao reimportar Excel
   const existingLocal = await db.moradores_cpf.toArray().catch(() => []);
-  const idByKey = new Map(existingLocal.map((r) => [r.chave_unica, r.id]));
+  const localByKey = new Map(existingLocal.map((r) => [r.chave_unica, r]));
 
-  const normalizedItems: MoradorCpfItem[] = items.map((item) => ({
-    ...item,
-    id: idByKey.get(item.chave_unica) || item.id || generateUuid(),
-    updated_at: item.updated_at || new Date().toISOString(),
-  }));
+  // Se estiver conectado ao Supabase, também consulta os títulos PDF já catalogados no servidor
+  const remoteMetaByKey = new Map<
+    string,
+    { id: string; pdf_titulo?: string; pdf_titulo_base?: string; pdf_url?: string }
+  >();
+  let includePdfTitleColumns = true;
+
+  if (supabase) {
+    const uniqueKeys = Array.from(new Set(items.map((i) => i.chave_unica).filter(Boolean)));
+    for (let start = 0; start < uniqueKeys.length; start += 200) {
+      const keyChunk = uniqueKeys.slice(start, start + 200);
+      const { data, error } = await supabase
+        .from("moradores_cpf")
+        .select("id, chave_unica, pdf_titulo, pdf_titulo_base, pdf_url")
+        .in("chave_unica", keyChunk);
+
+      if (error) {
+        if (isMissingPdfTitleColumnsError(error.message, error.code)) {
+          includePdfTitleColumns = false;
+        }
+        break;
+      }
+
+      for (const r of Array.isArray(data) ? data : []) {
+        const k = String(r.chave_unica || "");
+        if (!k) continue;
+        remoteMetaByKey.set(k, {
+          id: String(r.id),
+          pdf_titulo: r.pdf_titulo ? String(r.pdf_titulo) : undefined,
+          pdf_titulo_base: r.pdf_titulo_base ? String(r.pdf_titulo_base) : undefined,
+          pdf_url: r.pdf_url ? String(r.pdf_url) : undefined,
+        });
+      }
+    }
+  }
+
+  const normalizedItems: MoradorCpfItem[] = items.map((item) => {
+    const localPrev = localByKey.get(item.chave_unica);
+    const remotePrev = remoteMetaByKey.get(item.chave_unica);
+    const pdfTitulo =
+      item.pdf_titulo?.trim() ||
+      remotePrev?.pdf_titulo?.trim() ||
+      localPrev?.pdf_titulo?.trim() ||
+      "";
+    const pdfTituloBase =
+      item.pdf_titulo_base?.trim() ||
+      remotePrev?.pdf_titulo_base?.trim() ||
+      localPrev?.pdf_titulo_base?.trim() ||
+      (pdfTitulo ? parsePdfFileVariant(pdfTitulo).baseFileName : "");
+    const pdfUrl =
+      item.pdf_url?.trim() ||
+      remotePrev?.pdf_url?.trim() ||
+      localPrev?.pdf_url?.trim() ||
+      "";
+
+    return {
+      ...item,
+      id: remotePrev?.id || localPrev?.id || item.id || generateUuid(),
+      pdf_titulo: pdfTitulo,
+      pdf_titulo_base: pdfTituloBase,
+      pdf_url: pdfUrl,
+      updated_at: item.updated_at || new Date().toISOString(),
+    };
+  });
 
   await db.moradores_cpf.bulkPut(normalizedItems.map(toMoradorCpfRecord));
 
   const withCpfCount = normalizedItems.filter((i) => i.cpf_digits.length >= 11).length;
+  const withPdfTitleCount = normalizedItems.filter((i) =>
+    Boolean((i.pdf_titulo || "").trim()),
+  ).length;
+
   if (!supabase) {
     return {
       totalPrepared: normalizedItems.length,
       withCpfCount,
+      withPdfTitleCount,
       localSavedCount: normalizedItems.length,
       remoteSavedCount: 0,
       missingTable: false,
@@ -241,32 +363,57 @@ export async function syncMoradoresCpfRegistry(params: {
 
   const chunkSize = 200;
   let remoteSavedCount = 0;
+  let missingPdfTitleColumns = !includePdfTitleColumns;
 
   for (let start = 0; start < normalizedItems.length; start += chunkSize) {
     const chunk = normalizedItems.slice(start, start + chunkSize);
-    const payload = chunk.map((item) => ({
-      id: item.id,
-      selo_id: item.selo_id ?? null,
-      localizacao: item.localizacao,
-      poligonal: item.poligonal,
-      numero_selo: item.numero_selo,
-      proprietario: item.proprietario,
-      cpf: item.cpf,
-      cpf_digits: item.cpf_digits,
-      chave_unica: item.chave_unica,
-      origem: item.origem || "excel",
-    }));
+    const buildPayload = (withPdfCols: boolean) =>
+      chunk.map((item) => ({
+        id: item.id,
+        selo_id: item.selo_id ?? null,
+        localizacao: item.localizacao,
+        poligonal: item.poligonal,
+        numero_selo: item.numero_selo,
+        proprietario: item.proprietario,
+        cpf: item.cpf,
+        cpf_digits: item.cpf_digits,
+        chave_unica: item.chave_unica,
+        ...(withPdfCols
+          ? {
+              pdf_titulo: item.pdf_titulo || "",
+              pdf_titulo_base: item.pdf_titulo_base || "",
+              pdf_url: item.pdf_url || "",
+            }
+          : {}),
+        origem: item.origem || "excel",
+      }));
 
-    const { data, error } = await supabase
+    let { data, error } = await supabase
       .from("moradores_cpf")
-      .upsert(payload, { onConflict: "chave_unica" })
+      .upsert(buildPayload(includePdfTitleColumns), { onConflict: "chave_unica" })
       .select("id, chave_unica");
+
+    if (
+      error &&
+      includePdfTitleColumns &&
+      isMissingPdfTitleColumnsError(error.message, error.code)
+    ) {
+      includePdfTitleColumns = false;
+      missingPdfTitleColumns = true;
+      const retry = await supabase
+        .from("moradores_cpf")
+        .upsert(buildPayload(false), { onConflict: "chave_unica" })
+        .select("id, chave_unica");
+      data = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       if (isMissingMoradoresCpfTableError(error.message, error.code)) {
         return {
           totalPrepared: normalizedItems.length,
           withCpfCount,
+          withPdfTitleCount,
           localSavedCount: normalizedItems.length,
           remoteSavedCount: 0,
           missingTable: true,
@@ -277,10 +424,12 @@ export async function syncMoradoresCpfRegistry(params: {
       return {
         totalPrepared: normalizedItems.length,
         withCpfCount,
+        withPdfTitleCount,
         localSavedCount: normalizedItems.length,
         remoteSavedCount,
         missingTable: false,
-        warning: `CPFs salvos localmente, mas houve erro ao enviar para o Supabase: ${error.message}`,
+        missingPdfTitleColumns,
+        warning: formatSupabaseWriteWarning(error.message, error.code),
       };
     }
 
@@ -305,15 +454,159 @@ export async function syncMoradoresCpfRegistry(params: {
   return {
     totalPrepared: normalizedItems.length,
     withCpfCount,
+    withPdfTitleCount,
     localSavedCount: normalizedItems.length,
     remoteSavedCount,
     missingTable: false,
+    missingPdfTitleColumns,
+    ...(missingPdfTitleColumns
+      ? {
+          warning:
+            "CPFs sincronizados com sucesso, mas a coluna pdf_titulo ainda não existe no Supabase. Rode o SQL atualizado para armazenar os títulos dos PDFs na nuvem.",
+        }
+      : {}),
   };
 }
 
 /**
- * Carrega o cadastro de Moradores + CPF (Supabase + fallback local Dexie)
- * para cruzamento rápido no Upload de PDFs em lote.
+ * Grava/atualiza o título do PDF enviado (`pdf_titulo` e `pdf_titulo_base`) e o link (`pdf_url`)
+ * no catálogo `moradores_cpf` (Dexie local + Supabase) vinculado ao CPF/selo.
+ */
+export async function catalogPdfTitleInMoradoresCpf(params: {
+  supabase: SupabaseClient | null;
+  selo: SeloItem;
+  fileName: string;
+  fileUrl: string;
+  cpfDigits?: string;
+  proprietario?: string;
+}): Promise<{ savedLocal: boolean; savedRemote: boolean; warning?: string }> {
+  const { supabase, selo, fileName, fileUrl } = params;
+  const cleanName = String(fileName || "").trim();
+  const cleanUrl = String(fileUrl || "").trim();
+  if (!cleanName) {
+    return { savedLocal: false, savedRemote: false };
+  }
+
+  const variant = parsePdfFileVariant(cleanName);
+  const baseName = variant.baseFileName || cleanName;
+  const normalizedCpf = normalizeCpfDigitsWithPad(params.cpfDigits || "");
+  const formattedCpf = normalizedCpf ? formatCpfDigits(normalizedCpf) : "";
+  const cleanOwner = String(params.proprietario || "").replace(/\s+/g, " ").trim();
+  const fallbackKey =
+    buildExcelSealMatchKey(selo.localizacao, selo.poligonal, selo.numero_selo) ||
+    `selo::${selo.id}`;
+  const nowIso = new Date().toISOString();
+
+  const localAll = await db.moradores_cpf.toArray().catch(() => []);
+  const localMatch =
+    localAll.find((r) => r.selo_id === selo.id) ||
+    (normalizedCpf.length === 11
+      ? localAll.find((r) => r.cpf_digits === normalizedCpf)
+      : undefined) ||
+    localAll.find((r) => r.chave_unica === fallbackKey);
+
+  let recordToSave: MoradorCpfItem = {
+    id: localMatch?.id || generateUuid(),
+    selo_id: selo.id,
+    localizacao: localMatch?.localizacao || selo.localizacao,
+    poligonal: localMatch?.poligonal || selo.poligonal || "",
+    numero_selo: localMatch?.numero_selo || selo.numero_selo,
+    proprietario: localMatch?.proprietario || cleanOwner,
+    cpf: localMatch?.cpf || formattedCpf,
+    cpf_digits: localMatch?.cpf_digits || normalizedCpf,
+    chave_unica: localMatch?.chave_unica || fallbackKey,
+    pdf_titulo: cleanName,
+    pdf_titulo_base: baseName,
+    pdf_url: cleanUrl || localMatch?.pdf_url || "",
+    origem: localMatch?.origem || "pdf_upload",
+    updated_at: nowIso,
+  };
+
+  await db.moradores_cpf.put(toMoradorCpfRecord(recordToSave)).catch(() => {});
+
+  if (!supabase) {
+    return { savedLocal: true, savedRemote: false };
+  }
+
+  try {
+    // Tenta localizar no Supabase caso o registro exista na nuvem mas não no cache local
+    if (!localMatch) {
+      const { data: existingRemote } = await supabase
+        .from("moradores_cpf")
+        .select("id, chave_unica, proprietario, cpf, cpf_digits, localizacao, poligonal, numero_selo, origem")
+        .or(
+          [
+            `selo_id.eq.${selo.id}`,
+            normalizedCpf.length === 11 ? `cpf_digits.eq.${normalizedCpf}` : "",
+            `chave_unica.eq.${fallbackKey}`,
+          ]
+            .filter(Boolean)
+            .join(","),
+        )
+        .limit(1);
+
+      const srv = Array.isArray(existingRemote) ? existingRemote[0] : null;
+      if (srv) {
+        recordToSave = {
+          ...recordToSave,
+          id: String(srv.id),
+          chave_unica: String(srv.chave_unica || recordToSave.chave_unica),
+          proprietario: String(srv.proprietario || recordToSave.proprietario),
+          cpf: String(srv.cpf || recordToSave.cpf),
+          cpf_digits: String(srv.cpf_digits || recordToSave.cpf_digits),
+          localizacao: String(srv.localizacao || recordToSave.localizacao),
+          poligonal: String(srv.poligonal || recordToSave.poligonal),
+          numero_selo: String(srv.numero_selo || recordToSave.numero_selo),
+          origem: String(srv.origem || recordToSave.origem),
+        };
+      }
+    }
+
+    const { error } = await supabase.from("moradores_cpf").upsert(
+      {
+        id: recordToSave.id,
+        selo_id: recordToSave.selo_id,
+        localizacao: recordToSave.localizacao,
+        poligonal: recordToSave.poligonal,
+        numero_selo: recordToSave.numero_selo,
+        proprietario: recordToSave.proprietario,
+        cpf: recordToSave.cpf,
+        cpf_digits: recordToSave.cpf_digits,
+        chave_unica: recordToSave.chave_unica,
+        pdf_titulo: recordToSave.pdf_titulo || "",
+        pdf_titulo_base: recordToSave.pdf_titulo_base || "",
+        pdf_url: recordToSave.pdf_url || "",
+        origem: recordToSave.origem || "pdf_upload",
+      },
+      { onConflict: "chave_unica" },
+    );
+
+    if (error) {
+      return {
+        savedLocal: true,
+        savedRemote: false,
+        warning: isMissingPdfTitleColumnsError(error.message, error.code)
+          ? "Título do PDF salvo localmente, mas falta executar o SQL para criar a coluna pdf_titulo em moradores_cpf no Supabase."
+          : isMissingMoradoresCpfTableError(error.message, error.code)
+            ? "Tabela moradores_cpf ainda não criada no Supabase."
+            : error.message,
+      };
+    }
+
+    await db.moradores_cpf.put(toMoradorCpfRecord(recordToSave)).catch(() => {});
+    return { savedLocal: true, savedRemote: true };
+  } catch (err) {
+    return {
+      savedLocal: true,
+      savedRemote: false,
+      warning: err instanceof Error ? err.message : "Falha ao catalogar título do PDF.",
+    };
+  }
+}
+
+/**
+ * Carrega o cadastro de Moradores + CPF + Títulos PDF (Supabase + fallback local Dexie)
+ * para cruzamento rápido e antiduplicidade no Upload de PDFs em lote.
  */
 export async function loadMoradoresCpfRegistry(params: {
   supabase: SupabaseClient | null;
@@ -325,31 +618,47 @@ export async function loadMoradoresCpfRegistry(params: {
 
   let origin: "supabase" | "local" = "local";
   let missingTable = false;
+  let missingPdfTitleColumns = false;
+  let errorMessage: string | undefined;
 
   if (supabase && preferRemote) {
     try {
       const pageSize = 1000;
       const remoteCollected: MoradorCpfItem[] = [];
+      let selectPdfCols = true;
+
       for (let pageIdx = 0; pageIdx < 30; pageIdx += 1) {
         const from = pageIdx * pageSize;
         const to = from + pageSize - 1;
+        const selectStr = selectPdfCols
+          ? "id, selo_id, localizacao, poligonal, numero_selo, proprietario, cpf, cpf_digits, chave_unica, pdf_titulo, pdf_titulo_base, pdf_url, origem, updated_at"
+          : "id, selo_id, localizacao, poligonal, numero_selo, proprietario, cpf, cpf_digits, chave_unica, origem, updated_at";
+
         const { data, error } = await supabase
           .from("moradores_cpf")
-          .select(
-            "id, selo_id, localizacao, poligonal, numero_selo, proprietario, cpf, cpf_digits, chave_unica, origem, updated_at",
-          )
+          .select(selectStr)
           .order("id", { ascending: true })
           .range(from, to);
 
         if (error) {
+          if (selectPdfCols && isMissingPdfTitleColumnsError(error.message, error.code)) {
+            selectPdfCols = false;
+            missingPdfTitleColumns = true;
+            pageIdx -= 1;
+            continue;
+          }
           if (isMissingMoradoresCpfTableError(error.message, error.code)) {
             missingTable = true;
+          } else {
+            errorMessage = error.message;
           }
           break;
         }
 
         origin = "supabase";
-        const rows = Array.isArray(data) ? data : [];
+        const rows = (Array.isArray(data) ? data : []) as unknown as Array<
+          Record<string, unknown>
+        >;
         for (const r of rows) {
           const item: MoradorCpfItem = {
             id: String(r.id),
@@ -361,6 +670,9 @@ export async function loadMoradoresCpfRegistry(params: {
             cpf: String(r.cpf || ""),
             cpf_digits: String(r.cpf_digits || ""),
             chave_unica: String(r.chave_unica || ""),
+            pdf_titulo: r.pdf_titulo ? String(r.pdf_titulo) : "",
+            pdf_titulo_base: r.pdf_titulo_base ? String(r.pdf_titulo_base) : "",
+            pdf_url: r.pdf_url ? String(r.pdf_url) : "",
             origem: r.origem ? String(r.origem) : "excel",
             updated_at: r.updated_at ? String(r.updated_at) : undefined,
           };
@@ -373,10 +685,26 @@ export async function loadMoradoresCpfRegistry(params: {
       }
 
       if (remoteCollected.length > 0) {
-        await db.moradores_cpf.bulkPut(remoteCollected.map(toMoradorCpfRecord)).catch(() => {});
+        // Preserva títulos locais se o servidor ainda não tem as colunas pdf_titulo
+        const localByKey = new Map(localRows.map((l) => [l.chave_unica, l]));
+        const mergedForDexie = remoteCollected.map((rem) => {
+          const loc = localByKey.get(rem.chave_unica);
+          if (!rem.pdf_titulo && loc?.pdf_titulo) {
+            const mergedItem: MoradorCpfItem = {
+              ...rem,
+              pdf_titulo: loc.pdf_titulo,
+              pdf_titulo_base: loc.pdf_titulo_base || rem.pdf_titulo_base,
+              pdf_url: loc.pdf_url || rem.pdf_url,
+            };
+            byKey.set(rem.chave_unica, mergedItem);
+            return mergedItem;
+          }
+          return rem;
+        });
+        await db.moradores_cpf.bulkPut(mergedForDexie.map(toMoradorCpfRecord)).catch(() => {});
       }
-    } catch {
-      // mantém fallback Dexie
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : "Erro ao consultar moradores_cpf.";
     }
   }
 
@@ -390,5 +718,7 @@ export async function loadMoradoresCpfRegistry(params: {
     items: Array.from(byKey.values()),
     origin,
     missingTable,
+    missingPdfTitleColumns,
+    errorMessage,
   };
 }

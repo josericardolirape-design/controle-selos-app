@@ -43,6 +43,11 @@ import {
   type SheetsMigrationProgress,
   type SheetsMigrationSummary,
 } from "../services/sheetsImporter";
+import { MORADORES_CPF_SCHEMA_SQL } from "../services/moradoresCpfSync";
+import {
+  runSystemUpdateHealthCheck,
+  type SystemUpdateHealthSnapshot,
+} from "../services/systemUpdateMonitor";
 import type { ReconcileSupabaseResponse } from "../services/checklistClient";
 import type {
   AreaItem,
@@ -166,6 +171,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [recoveryRestoreSummary, setRecoveryRestoreSummary] =
     useState<FieldRecoveryRestoreSummary | null>(null);
+  const [healthLoading, setHealthLoading] = useState(false);
+  const [healthSnapshot, setHealthSnapshot] = useState<SystemUpdateHealthSnapshot | null>(null);
+  const [copiedHealthSql, setCopiedHealthSql] = useState(false);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -206,6 +214,53 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       active = false;
     };
   }, [showRawScript, rawScriptCode]);
+
+  const handleRunHealthCheck = async () => {
+    setHealthLoading(true);
+    try {
+      const supabase = syncStatus.online ? getSupabaseClient() : null;
+      const snap = await runSystemUpdateHealthCheck(supabase);
+      setHealthSnapshot(snap);
+    } finally {
+      setHealthLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (syncSubTab !== "fila") return;
+    void handleRunHealthCheck();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSubTab, syncStatus.online]);
+
+  const handleApplyVercelUpdate = async () => {
+    try {
+      if ("serviceWorker" in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(
+          regs.map(async (r) => {
+            await r.update().catch(() => {});
+            r.waiting?.postMessage({ type: "SKIP_WAITING" });
+          }),
+        );
+      }
+      if ("caches" in window) {
+        const names = await caches.keys();
+        await Promise.all(names.map((n) => caches.delete(n)));
+      }
+    } finally {
+      window.location.reload();
+    }
+  };
+
+  const handleCopyHealthSql = async () => {
+    try {
+      await navigator.clipboard.writeText(MORADORES_CPF_SCHEMA_SQL);
+      setCopiedHealthSql(true);
+      window.setTimeout(() => setCopiedHealthSql(false), 3000);
+    } catch {
+      setCopiedHealthSql(false);
+    }
+  };
 
   const handleCopyScript = async () => {
     const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
@@ -727,6 +782,190 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Monitor em tempo real: Atualizações Vercel + Saúde do Supabase */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-[#176b4d] shrink-0" />
+              <span>Monitor de Atualizações (Vercel + Supabase)</span>
+            </h2>
+            <p className="text-xs text-slate-500">
+              Verifica se este navegador está rodando a versão mais recente publicada no Vercel e se todas as tabelas/colunas do Supabase estão ativas.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={healthLoading}
+            onClick={() => void handleRunHealthCheck()}
+            className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${healthLoading ? "animate-spin" : ""}`} />
+            <span>{healthLoading ? "Verificando..." : "Verificar agora"}</span>
+          </button>
+        </div>
+
+        {healthSnapshot && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+            {/* Cartão Vercel / Build */}
+            <div
+              className={`rounded-xl border p-3.5 space-y-2 ${
+                healthSnapshot.vercel.status === "desatualizado"
+                  ? "border-amber-300 bg-amber-50/80"
+                  : healthSnapshot.vercel.status === "erro_verificacao"
+                    ? "border-slate-200 bg-slate-50"
+                    : "border-emerald-200 bg-emerald-50/60"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-900">Frontend / Vercel (PWA)</span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                    healthSnapshot.vercel.status === "desatualizado"
+                      ? "bg-amber-200 text-amber-950"
+                      : healthSnapshot.vercel.status === "erro_verificacao"
+                        ? "bg-slate-200 text-slate-700"
+                        : "bg-emerald-200 text-emerald-950"
+                  }`}
+                >
+                  {healthSnapshot.vercel.status === "desatualizado"
+                    ? "Nova versão disponível!"
+                    : healthSnapshot.vercel.status === "erro_verificacao"
+                      ? "Não verificado"
+                      : "Atualizado"}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-700 space-y-0.5 font-mono-tabular">
+                <div>
+                  Build em uso:{" "}
+                  <strong>
+                    {healthSnapshot.vercel.currentBuiltAt
+                      ? new Date(healthSnapshot.vercel.currentBuiltAt).toLocaleString("pt-BR")
+                      : "—"}
+                  </strong>
+                  {healthSnapshot.vercel.currentCommitSha
+                    ? ` (${healthSnapshot.vercel.currentCommitSha})`
+                    : ""}
+                </div>
+                {healthSnapshot.vercel.remoteBuiltAt && (
+                  <div>
+                    Build no servidor:{" "}
+                    <strong>
+                      {new Date(healthSnapshot.vercel.remoteBuiltAt).toLocaleString("pt-BR")}
+                    </strong>
+                    {healthSnapshot.vercel.remoteCommitSha
+                      ? ` (${healthSnapshot.vercel.remoteCommitSha})`
+                      : ""}
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600">
+                Para conferir a conexão GitHub ↔ Vercel: acesse{" "}
+                <strong>Vercel Dashboard &gt; Projeto &gt; Settings &gt; Git</strong> (deve mostrar o repositório e branch <code>main</code> conectados com Auto-Deploy).
+              </p>
+              {healthSnapshot.vercel.status === "desatualizado" && (
+                <button
+                  type="button"
+                  onClick={() => void handleApplyVercelUpdate()}
+                  className="min-h-[34px] px-3 rounded-lg bg-amber-800 hover:bg-amber-900 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Aplicar nova versão do Vercel agora</span>
+                </button>
+              )}
+            </div>
+
+            {/* Cartão Supabase */}
+            <div
+              className={`rounded-xl border p-3.5 space-y-2 ${
+                healthSnapshot.supabase.pendingActions.length > 0 ||
+                healthSnapshot.supabase.errorMessage
+                  ? "border-amber-300 bg-amber-50/80"
+                  : "border-emerald-200 bg-emerald-50/60"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-slate-900">Banco Supabase (Schema &amp; Dados)</span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                    healthSnapshot.supabase.pendingActions.length > 0 ||
+                    healthSnapshot.supabase.errorMessage
+                      ? "bg-amber-200 text-amber-950"
+                      : "bg-emerald-200 text-emerald-950"
+                  }`}
+                >
+                  {healthSnapshot.supabase.pendingActions.length > 0 ||
+                  healthSnapshot.supabase.errorMessage
+                    ? "Ação pendente"
+                    : "Esquema em dia"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-700 font-mono-tabular">
+                <div>
+                  selos.laudo_pdf_url:{" "}
+                  <strong>{healthSnapshot.supabase.hasLaudoPdfUrlColumn ? "OK" : "Falta"}</strong>
+                </div>
+                <div>
+                  moradores_cpf:{" "}
+                  <strong>{healthSnapshot.supabase.hasMoradoresCpfTable ? "OK" : "Falta"}</strong>
+                </div>
+                <div>
+                  pdf_titulo / pdf_url:{" "}
+                  <strong>
+                    {healthSnapshot.supabase.hasMoradoresPdfTitleColumns ? "OK" : "Falta"}
+                  </strong>
+                </div>
+                <div>
+                  Selos c/ PDF:{" "}
+                  <strong>
+                    {healthSnapshot.supabase.selosWithPdfCount}/{healthSnapshot.supabase.selosCount}
+                  </strong>
+                </div>
+                <div>
+                  Moradores c/ CPF:{" "}
+                  <strong>{healthSnapshot.supabase.moradoresWithCpfCount}</strong>
+                </div>
+                <div>
+                  PDFs catalogados:{" "}
+                  <strong>{healthSnapshot.supabase.moradoresWithPdfTitleCount}</strong>
+                </div>
+              </div>
+              {healthSnapshot.supabase.lastMoradorUpdatedAt && (
+                <div className="text-[11px] text-slate-600 font-mono-tabular">
+                  Última gravação moradores_cpf:{" "}
+                  {new Date(healthSnapshot.supabase.lastMoradorUpdatedAt).toLocaleString("pt-BR")}
+                </div>
+              )}
+              {healthSnapshot.supabase.pendingActions.length > 0 && (
+                <div className="space-y-2 pt-1">
+                  <ul className="list-disc pl-4 text-[11px] text-amber-950 space-y-0.5">
+                    {healthSnapshot.supabase.pendingActions.map((act, i) => (
+                      <li key={i}>{act}</li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyHealthSql()}
+                    className="min-h-[34px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    {copiedHealthSql ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {copiedHealthSql
+                        ? "SQL completo copiado!"
+                        : "Copiar SQL completo (Supabase)"}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {syncStatus.sheetsMirrorWarning && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-2.5 text-xs text-amber-950">

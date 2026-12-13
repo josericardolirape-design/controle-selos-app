@@ -84,6 +84,13 @@ export interface PdfCodeDivergenceInfo {
   reason: string;
 }
 
+export interface PdfCatalogTitleMatch {
+  catalogedFileName: string;
+  catalogedBaseName: string;
+  relation: "mesma_versao_ou_copia" | "nova_versao" | "versao_mais_antiga" | "outro_arquivo";
+  catalogedUrl?: string;
+}
+
 export interface PdfBatchMatchResult {
   id: string;
   fileName: string;
@@ -102,6 +109,8 @@ export interface PdfBatchMatchResult {
   score: number;
   matchReasons: string[];
   alreadyHasPdf: boolean;
+  /** Relação com o título de PDF já catalogado no banco moradores_cpf para este CPF/selo. */
+  catalogMatch?: PdfCatalogTitleMatch;
   /** true somente quando DOCUMENTOS DIFERENTES do lote apontam para o mesmo selo. */
   duplicateTargetInBatch: boolean;
   divergence: PdfCodeDivergenceInfo;
@@ -149,7 +158,8 @@ export type MoradorCpfSource = Pick<
   | "proprietario"
   | "cpf"
   | "cpf_digits"
->;
+> &
+  Partial<Pick<MoradorCpfItem, "pdf_titulo" | "pdf_titulo_base" | "pdf_url">>;
 
 const STOPWORDS = new Set([
   "qc",
@@ -698,6 +708,8 @@ export interface SeloTitularIndex {
   byCompositeCpf: Map<string, string>;
   byPolySealFuzzyCpf: Map<string, Array<{ locNorm: string; cpf: string }>>;
   byCpfDigits: Map<string, MoradorCpfSource[]>;
+  bySeloIdCatalog: Map<string, MoradorCpfSource>;
+  byCpfCatalog: Map<string, MoradorCpfSource>;
 }
 
 function isPlaceholderOwner(owner: string): boolean {
@@ -705,9 +717,14 @@ function isPlaceholderOwner(owner: string): boolean {
   return !norm || norm === "nao informado" || norm === "sem titular" || norm === "na";
 }
 
+function normalizeBasePdfTitle(title: string): string {
+  const base = parsePdfFileVariant(title).baseFileName.replace(/\.pdf$/i, "");
+  return normalizeArea(base).replace(/\s+/g, " ").trim();
+}
+
 /**
- * Indexa nome do proprietário (titular) e CPF por `selo_id` e por chave composta
- * `(localizacao, poligonal, numero_selo)` a partir de `servicos_selos` e `moradores_cpf`.
+ * Indexa nome do proprietário (titular), CPF e título do PDF por `selo_id`, CPF
+ * e chave composta `(localizacao, poligonal, numero_selo)` a partir de `servicos_selos` e `moradores_cpf`.
  */
 export function buildSeloTitularIndex(
   servicos: ServicoTitularSource[],
@@ -720,6 +737,8 @@ export function buildSeloTitularIndex(
   const byCompositeCpf = new Map<string, string>();
   const byPolySealFuzzyCpf = new Map<string, Array<{ locNorm: string; cpf: string }>>();
   const byCpfDigits = new Map<string, MoradorCpfSource[]>();
+  const bySeloIdCatalog = new Map<string, MoradorCpfSource>();
+  const byCpfCatalog = new Map<string, MoradorCpfSource>();
 
   const indexRecord = (params: {
     seloId?: string | null;
@@ -809,6 +828,15 @@ export function buildSeloTitularIndex(
       list.push(m);
       byCpfDigits.set(mCpfDigits, list);
     }
+    const catalogTitle = String(m.pdf_titulo || m.pdf_titulo_base || "").trim();
+    if (catalogTitle) {
+      if (m.selo_id && !bySeloIdCatalog.has(m.selo_id)) {
+        bySeloIdCatalog.set(m.selo_id, m);
+      }
+      if (mCpfDigits.length === 11 && !byCpfCatalog.has(mCpfDigits)) {
+        byCpfCatalog.set(mCpfDigits, m);
+      }
+    }
     indexRecord({
       seloId: m.selo_id ?? null,
       rawLocs: [m.localizacao || ""],
@@ -847,6 +875,8 @@ export function buildSeloTitularIndex(
     byCompositeCpf,
     byPolySealFuzzyCpf,
     byCpfDigits,
+    bySeloIdCatalog,
+    byCpfCatalog,
   };
 }
 
@@ -1299,14 +1329,28 @@ export function matchPdfBatchToSelos(params: {
           }
         }
         const mSealNorm = normalizeSeal(mHit.numero_selo || "");
+        const mPolyCore = extractPolyCore(mHit.poligonal || "");
         if (mSealNorm) {
-          for (const s of selosByNorm.get(mSealNorm) || []) {
+          const sameSealSelos = selosByNorm.get(mSealNorm) || [];
+          let addedForHit = false;
+          for (const s of sameSealSelos) {
             if (
               locationsLooselyMatch(s.localizacao, mHit.localizacao || "") &&
               !candidateSealIds.has(s.id)
             ) {
               candidateSealIds.add(s.id);
               candidatePool.push(s);
+              addedForHit = true;
+            }
+          }
+          // Se Excel e RNL2 divergirem na escrita da localização, tenta match único por selo + poligonal
+          if (!addedForHit && sameSealSelos.length > 0) {
+            const polyFiltered = mPolyCore
+              ? sameSealSelos.filter((s) => extractPolyCore(s.poligonal || "") === mPolyCore)
+              : sameSealSelos;
+            if (polyFiltered.length === 1 && !candidateSealIds.has(polyFiltered[0].id)) {
+              candidateSealIds.add(polyFiltered[0].id);
+              candidatePool.push(polyFiltered[0]);
             }
           }
         }
@@ -1336,15 +1380,24 @@ export function matchPdfBatchToSelos(params: {
     const scored: PdfMatchCandidate[] = [];
     for (const s of candidatePool) {
       const sNorm = normalizeSeal(s.numero_selo);
+      const sPolyCore = extractPolyCore(s.poligonal || "");
       let resolvedTitularForSelo = titularBySeloId.get(s.id);
       let resolvedCpfForSelo = cpfBySeloId.get(s.id);
       if (!resolvedCpfForSelo && effectiveCpfDigits && directMoradorHits.length > 0) {
-        const matchedMorador = directMoradorHits.find(
-          (mHit) =>
-            mHit.selo_id === s.id ||
-            (normalizeSeal(mHit.numero_selo || "") === sNorm &&
-              locationsLooselyMatch(s.localizacao, mHit.localizacao || "")),
-        );
+        const sameNormList = sNorm ? selosByNorm.get(sNorm) || [] : [];
+        const matchedMorador = directMoradorHits.find((mHit) => {
+          if (mHit.selo_id === s.id) return true;
+          if (normalizeSeal(mHit.numero_selo || "") !== sNorm) return false;
+          if (locationsLooselyMatch(s.localizacao, mHit.localizacao || "")) return true;
+          const mPolyCore = extractPolyCore(mHit.poligonal || "");
+          if (mPolyCore && sPolyCore && mPolyCore === sPolyCore) {
+            const polyMatches = sameNormList.filter(
+              (c) => extractPolyCore(c.poligonal || "") === mPolyCore,
+            );
+            if (polyMatches.length === 1) return true;
+          }
+          return sameNormList.length === 1;
+        });
         if (matchedMorador) {
           resolvedCpfForSelo = effectiveCpfDigits;
           if (!resolvedTitularForSelo && matchedMorador.proprietario) {
@@ -1426,8 +1479,45 @@ export function matchPdfBatchToSelos(params: {
       const isDirectSealMatch =
         clues.primarySealCodesNorm.includes(seloNorm) ||
         clues.secondarySealCodesNorm.includes(seloNorm);
-      const matchedCpfDigits = cpfBySeloId.get(top.selo.id);
+      const matchedCpfDigits = cpfBySeloId.get(top.selo.id) || (effectiveCpfDigits && top.score >= 260 ? effectiveCpfDigits : undefined);
       const matchedCpfFormatted = matchedCpfDigits ? formatCpfDigits(matchedCpfDigits) : undefined;
+
+      // Verifica se já existe título de PDF catalogado no banco moradores_cpf para este selo ou CPF
+      const catalogSource =
+        titularIndex.bySeloIdCatalog.get(top.selo.id) ||
+        (matchedCpfDigits ? titularIndex.byCpfCatalog.get(matchedCpfDigits) : undefined) ||
+        (effectiveCpfDigits ? titularIndex.byCpfCatalog.get(effectiveCpfDigits) : undefined);
+
+      let catalogMatch: PdfCatalogTitleMatch | undefined;
+      if (catalogSource && (catalogSource.pdf_titulo || catalogSource.pdf_titulo_base)) {
+        const catFileName = String(
+          catalogSource.pdf_titulo || catalogSource.pdf_titulo_base || "",
+        ).trim();
+        const catVariant = parsePdfFileVariant(catFileName);
+        const catBase = String(catalogSource.pdf_titulo_base || catVariant.baseFileName).trim();
+        const inVariant = parsePdfFileVariant(input.fileName);
+
+        const sameBase =
+          normalizeBasePdfTitle(inVariant.baseFileName) === normalizeBasePdfTitle(catBase);
+        let relation: PdfCatalogTitleMatch["relation"] = "outro_arquivo";
+        if (sameBase) {
+          const inVer = inVariant.versionNumber ?? 0;
+          const catVer = catVariant.versionNumber ?? 0;
+          if (inVer > catVer) {
+            relation = "nova_versao";
+          } else if (inVer < catVer) {
+            relation = "versao_mais_antiga";
+          } else {
+            relation = "mesma_versao_ou_copia";
+          }
+        }
+        catalogMatch = {
+          catalogedFileName: catFileName,
+          catalogedBaseName: catBase,
+          relation,
+          catalogedUrl: catalogSource.pdf_url || top.selo.laudo_pdf_url || undefined,
+        };
+      }
 
       let divergence: PdfCodeDivergenceInfo;
       if (
@@ -1473,6 +1563,13 @@ export function matchPdfBatchToSelos(params: {
         };
       }
 
+      const seloAlreadyHasPdf = Boolean(
+        (top.selo.laudo_pdf_url && top.selo.laudo_pdf_url.trim()) ||
+          (catalogMatch &&
+            (catalogMatch.relation === "mesma_versao_ou_copia" ||
+              catalogMatch.relation === "versao_mais_antiga")),
+      );
+
       return {
         id: input.id,
         fileName: input.fileName,
@@ -1490,7 +1587,9 @@ export function matchPdfBatchToSelos(params: {
         candidates: scored.slice(0, 6),
         score: top.score,
         matchReasons: top.reasons,
-        alreadyHasPdf: Boolean(top.selo.laudo_pdf_url && top.selo.laudo_pdf_url.trim()),
+        alreadyHasPdf:
+          catalogMatch?.relation === "nova_versao" ? false : seloAlreadyHasPdf,
+        catalogMatch,
         duplicateTargetInBatch: false,
         divergence,
       };

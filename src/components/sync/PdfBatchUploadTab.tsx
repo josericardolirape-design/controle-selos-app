@@ -51,7 +51,6 @@ import type { AreaItem, MoradorCpfItem, SeloItem } from "../../types/checklist";
 import {
   type PdfBatchInputFile,
   type PdfBatchMatchResult,
-  type PdfLocationScope,
   type ServicoTitularSource,
   buildSeloTitularIndex,
   matchPdfBatchToSelos,
@@ -189,6 +188,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [servicosSnapshot, setServicosSnapshot] = useState<ServicoTitularSource[]>([]);
   const [moradoresSnapshot, setMoradoresSnapshot] = useState<MoradorCpfItem[]>([]);
   const [missingMoradoresTable, setMissingMoradoresTable] = useState(false);
+  const [missingMoradoresPdfCols, setMissingMoradoresPdfCols] = useState(false);
+  const [moradoresErrorMsg, setMoradoresErrorMsg] = useState<string | null>(null);
+  const [moradoresOriginSupabase, setMoradoresOriginSupabase] = useState(false);
   const [copiedMoradoresSql, setCopiedMoradoresSql] = useState(false);
   const [showMoradoresSqlPreview, setShowMoradoresSqlPreview] = useState(false);
   const [titularesLoading, setTitularesLoading] = useState(false);
@@ -205,11 +207,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     currentFile: string;
     foundCpfCount: number;
   } | null>(null);
-
-  // Núcleo/poligonal do lote escolhidos pelo usuário (identifica a localização sem CPF/OCR)
-  const [scopeLocalizacao, setScopeLocalizacao] = useState("");
-  const [scopePoligonal, setScopePoligonal] = useState("");
-  const locationScopeRef = useRef<PdfLocationScope>({});
 
   const [skipExisting, setSkipExisting] = useState(true);
   const [replaceDriveDuplicate, setReplaceDriveDuplicate] = useState(true);
@@ -367,6 +364,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         setServicosSnapshot(merged);
         setMoradoresSnapshot(moradoresRes.items);
         setMissingMoradoresTable(moradoresRes.missingTable);
+        setMissingMoradoresPdfCols(Boolean(moradoresRes.missingPdfTitleColumns));
+        setMoradoresErrorMsg(moradoresRes.errorMessage || null);
+        setMoradoresOriginSupabase(moradoresRes.origin === "supabase");
         setTitularOrigin(
           fetchedFromSupabase || moradoresRes.origin === "supabase" ? "supabase" : "local",
         );
@@ -490,7 +490,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             areas,
             servicos: servicosSource,
             moradoresCpf: moradoresSource,
-            locationScope: locationScopeRef.current,
           });
           setMatches(reMatched);
         }
@@ -547,8 +546,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       setMatchingBusy(true);
       try {
         if (
-          (servicosSnapshot.length === 0 && moradoresSnapshot.length === 0) ||
-          (isOnline && titularOrigin !== "supabase")
+          servicosSnapshot.length === 0 ||
+          moradoresSnapshot.length === 0 ||
+          (isOnline && (titularOrigin !== "supabase" || !moradoresOriginSupabase))
         ) {
           const loaded = await loadTitularIndexRows(isOnline);
           currentServicos = loaded.servicos;
@@ -561,7 +561,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           areas,
           servicos: currentServicos,
           moradoresCpf: currentMoradores,
-          locationScope: locationScopeRef.current,
         });
 
         setMatches(initialResults);
@@ -588,65 +587,13 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       autoReadPage1Cpf,
       isOnline,
       loadTitularIndexRows,
+      moradoresOriginSupabase,
       moradoresSnapshot,
       runSequentialPage1CpfScan,
       servicosSnapshot,
       titularOrigin,
     ],
   );
-
-  const scopeLocalizacaoOptions = useMemo(
-    () =>
-      Array.from(new Set(activeSelos.map((s) => String(s.localizacao || "").trim()).filter(Boolean))).sort(
-        (a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }),
-      ),
-    [activeSelos],
-  );
-
-  const scopePoligonalOptions = useMemo(() => {
-    if (!scopeLocalizacao) return [];
-    return Array.from(
-      new Set(
-        activeSelos
-          .filter((s) => String(s.localizacao || "").trim() === scopeLocalizacao)
-          .map((s) => String(s.poligonal || "").trim())
-          .filter(Boolean),
-      ),
-    ).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }));
-  }, [activeSelos, scopeLocalizacao]);
-
-  // Reaplica o cruzamento dos PDFs já carregados quando o núcleo/poligonal do lote muda
-  const applyLocationScope = (nextLocalizacao: string, nextPoligonal: string) => {
-    setScopeLocalizacao(nextLocalizacao);
-    setScopePoligonal(nextPoligonal);
-    const scope: PdfLocationScope = {};
-    if (nextLocalizacao) scope.localizacao = nextLocalizacao;
-    if (nextPoligonal) scope.poligonal = nextPoligonal;
-    locationScopeRef.current = scope;
-    if (matches.length === 0) return;
-
-    const inputs: PdfBatchInputFile[] = matches.map((m) => ({
-      id: m.id,
-      fileName: m.fileName,
-      relativePath: m.relativePath,
-      sizeBytes: m.sizeBytes,
-      file: m.file,
-      pdfContentCpf: m.effectiveCpfOrigin === "primeira_pagina" ? m.effectiveCpfDigits : undefined,
-      pdfContentOwner: m.clues.extractedOwnerName,
-      pdfPage1Status: m.pdfPage1Status,
-    }));
-    setMatches(
-      matchPdfBatchToSelos({
-        files: inputs,
-        selos: activeSelos,
-        areas,
-        servicos: servicosSnapshot,
-        moradoresCpf: moradoresSnapshot,
-        locationScope: scope,
-      }),
-    );
-    setPage(1);
-  };
 
   const handleFileListSelected = async (fileList: FileList) => {
     const items: FileWithRelPath[] = Array.from(fileList).map((file) => ({
@@ -1002,9 +949,20 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     return map;
   }, [driveFilesFound]);
 
+  const moradoresWithPdfTitleCount = useMemo(
+    () => moradoresSnapshot.filter((m) => Boolean((m.pdf_titulo || "").trim())).length,
+    [moradoresSnapshot],
+  );
+
   const driveLinkableItems = useMemo(() => {
-    const list: Array<{ selo: SeloItem; fileUrl: string; fileName: string; folderName: string }> =
-      [];
+    const list: Array<{
+      selo: SeloItem;
+      fileUrl: string;
+      fileName: string;
+      folderName: string;
+      cpfDigits?: string;
+      proprietario?: string;
+    }> = [];
     const seenSeloIds = new Set<string>();
     for (const r of driveMatchResults) {
       if (r.status !== "matched" || !r.matchedSelo) continue;
@@ -1012,9 +970,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       if (r.duplicateTargetInBatch || seenSeloIds.has(r.matchedSelo.id)) continue;
       // Do mesmo laudo (cópias/versões), só a variante principal é vinculada
       if (!r.isPrimaryVariant) continue;
-      // Nunca sobrescreve um PDF já associado ao selo
+      // Nunca sobrescreve um PDF já associado ao selo (exceto se for versão mais nova no catálogo)
       const existingUrl = String(r.matchedSelo.laudo_pdf_url || "").trim();
-      if (existingUrl) continue;
+      if (existingUrl && r.catalogMatch?.relation !== "nova_versao") continue;
       const driveFile = driveEntryById.get(r.id);
       if (!driveFile?.fileUrl) continue;
       seenSeloIds.add(r.matchedSelo.id);
@@ -1023,6 +981,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         fileUrl: driveFile.fileUrl,
         fileName: driveFile.fileName,
         folderName: driveFile.folderName,
+        cpfDigits: r.effectiveCpfDigits || r.matchedCpf?.replace(/\D/g, ""),
+        proprietario: r.matchedTitular || r.clues.extractedOwnerName,
       });
     }
     return list;
@@ -1075,8 +1035,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     setDriveScanLoading(true);
     try {
       const needsLoad =
-        (servicosSnapshot.length === 0 && moradoresSnapshot.length === 0) ||
-        titularOrigin !== "supabase";
+        servicosSnapshot.length === 0 ||
+        moradoresSnapshot.length === 0 ||
+        titularOrigin !== "supabase" ||
+        !moradoresOriginSupabase;
       const loaded = needsLoad ? await loadTitularIndexRows(true) : null;
       const currentServicos = loaded ? loaded.servicos : servicosSnapshot;
       const currentMoradores = loaded ? loaded.moradores : moradoresSnapshot;
@@ -1178,6 +1140,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         items: driveLinkableItems.map((i) => ({
           selo: i.selo,
           fileUrl: i.fileUrl,
+          fileName: i.fileName,
+          cpfDigits: i.cpfDigits,
+          proprietario: i.proprietario,
         })),
         supabase,
       });
@@ -1309,6 +1274,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         id: item.row.id,
         file: item.row.file,
         targetSelo: item.effectiveSelo,
+        cpfDigits: item.row.effectiveCpfDigits || item.row.matchedCpf?.replace(/\D/g, ""),
+        proprietario: item.effectiveTitular || item.row.clues.extractedOwnerName,
       });
     }
 
@@ -1395,21 +1362,22 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <span>Upload em Lote de Laudos PDF (PC · Administrador)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Selecione uma pasta inteira ou dezenas de PDFs de uma vez. Para arquivos no padrão{" "}
+              Envie arquivos soltos ou pastas misturadas de várias regiões de uma vez (sem precisar separar localização). Para arquivos no padrão{" "}
               <code className="bg-slate-100 px-1 rounded">
-                QB_U04_LE_09835129495_Simone_Santos_da_Silva
+                QB_U06_LE_09386967421_Rita_de_Cassia_Silva_de_Arruda
               </code>
-              , o sistema combina a <strong>2ª letra (B)</strong> + os{" "}
-              <strong>dígitos após a 3ª letra (4) → Selo B4</strong>, lê o{" "}
-              <strong>nome do proprietário após o 4º separador</strong> e descobre automaticamente a{" "}
-              <strong>localização e poligonal exatas</strong> sem conflitos entre obras.
+              , o motor prioriza o <strong>CPF único</strong> (lido no nome ou na 1ª página) cruzado com a base{" "}
+              <code className="bg-slate-100 px-1 rounded">moradores_cpf</code> (alimentada pelo Excel), grava o{" "}
+              <strong>título do PDF</strong> para evitar duplicidade em cópias <code className="bg-slate-100 px-1 rounded">(1)</code> e controla revisões <code className="bg-slate-100 px-1 rounded">(01)/(02)</code>.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
               <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
                 {titularesLoading
                   ? "Carregando titulares e CPFs do Supabase..."
-                  : `${titularBySeloId.size} selo(s) com titular · ${cpfBySeloId.size} com CPF (${
-                      titularOrigin === "supabase" ? "Supabase + local" : "cache local"
+                  : `${titularBySeloId.size} selo(s) com titular · ${cpfBySeloId.size} com CPF · ${moradoresWithPdfTitleCount} PDF(s) catalogado(s) (${
+                      moradoresOriginSupabase || titularOrigin === "supabase"
+                        ? "Supabase + local"
+                        : "cache local"
                     })`}
               </span>
               {isOnline && (
@@ -1443,8 +1411,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                 )}
                 <span>
                   {copiedMoradoresSql
-                    ? "SQL moradores_cpf copiado!"
-                    : "Copiar SQL moradores_cpf (Supabase)"}
+                    ? "SQL completo copiado!"
+                    : "Copiar SQL completo (Supabase)"}
                 </span>
               </button>
               <button
@@ -1456,9 +1424,19 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                 <span>{showMoradoresSqlPreview ? "Ocultar SQL" : "Ver SQL"}</span>
               </button>
             </div>
+            {moradoresErrorMsg && (
+              <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-900">
+                <strong>Erro ao consultar moradores_cpf no Supabase:</strong> {moradoresErrorMsg}
+              </div>
+            )}
+            {!titularesLoading && !missingMoradoresTable && missingMoradoresPdfCols && (
+              <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                <strong>Atualização pendente no Supabase:</strong> as colunas <code className="bg-amber-100 px-1 rounded">pdf_titulo</code>, <code className="bg-amber-100 px-1 rounded">pdf_titulo_base</code> e <code className="bg-amber-100 px-1 rounded">pdf_url</code> ainda não existem em <code className="bg-amber-100 px-1 rounded">moradores_cpf</code>. Clique em <strong>Copiar SQL completo (Supabase)</strong> acima e rode no SQL Editor.
+              </div>
+            )}
             {!titularesLoading && !missingMoradoresTable && cpfBySeloId.size === 0 && (
               <div className="mt-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-950">
-                <strong>0 selos com CPF cadastrado no banco:</strong> a planilha <em>RNL2 Lotes</em> traz apenas selos, poligonais e datas (sem CPF nem titular). Para eliminar os ambíguos pelo CPF único, carregue as planilhas Excel na aba <strong>Serviços Selos &gt; Planilhas Excel</strong> para gravar os CPFs automaticamente em <code className="bg-sky-100 px-1 rounded">moradores_cpf</code>.
+                <strong>0 selos com CPF cadastrado no banco:</strong> a planilha <em>RNL2 Lotes</em> traz apenas selos, poligonais e datas (sem CPF nem titular). Para eliminar os ambíguos pelo CPF único, carregue as planilhas Excel na aba <strong>Importar Excel</strong> para gravar proprietário + CPF + selo automaticamente em <code className="bg-sky-100 px-1 rounded">moradores_cpf</code>.
               </div>
             )}
             {missingMoradoresTable && (
@@ -1484,7 +1462,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   ) : (
                     <Copy className="w-3 h-3" />
                   )}
-                  <span>{copiedMoradoresSql ? "SQL copiado!" : "Copiar SQL moradores_cpf"}</span>
+                  <span>{copiedMoradoresSql ? "SQL copiado!" : "Copiar SQL completo"}</span>
                 </button>
               </div>
             )}
@@ -1554,67 +1532,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             }
           }}
         />
-
-        {/* Localização do lote: NÚCLEO + POLIGONAL (dispensa CPF/OCR para identificar o selo) */}
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-2.5">
-          <div className="space-y-0.5">
-            <p className="text-xs font-bold text-emerald-950">
-              Localização deste lote (recomendado para evitar ambíguos)
-            </p>
-            <p className="text-[11px] text-emerald-900">
-              Escolha o <strong>Núcleo</strong> e, se souber, a <strong>Poligonal</strong> dos PDFs
-              que vai enviar. O selo passa a ser identificado só pela{" "}
-              <strong>Quadra + Unidade</strong> do nome do arquivo dentro dessa localização, sem
-              depender de CPF nem da leitura do PDF.
-            </p>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] gap-2 items-end">
-            <label className="space-y-1 min-w-0">
-              <span className="block text-[11px] font-semibold text-slate-700">Núcleo (localização)</span>
-              <select
-                aria-label="Núcleo (localização) do lote"
-                value={scopeLocalizacao}
-                disabled={uploading || matchingBusy || page1ScanBusy}
-                onChange={(e) => applyLocationScope(e.target.value, "")}
-                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900"
-              >
-                <option value="">Todos os núcleos (identificação automática)</option>
-                {scopeLocalizacaoOptions.map((loc) => (
-                  <option key={loc} value={loc}>
-                    {loc}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="space-y-1 min-w-0">
-              <span className="block text-[11px] font-semibold text-slate-700">Poligonal</span>
-              <select
-                aria-label="Poligonal do lote"
-                value={scopePoligonal}
-                disabled={!scopeLocalizacao || uploading || matchingBusy || page1ScanBusy}
-                onChange={(e) => applyLocationScope(scopeLocalizacao, e.target.value)}
-                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900 disabled:opacity-50"
-              >
-                <option value="">Todas</option>
-                {scopePoligonalOptions.map((pol) => (
-                  <option key={pol} value={pol}>
-                    {pol}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {scopeLocalizacao && (
-              <button
-                type="button"
-                disabled={uploading || matchingBusy || page1ScanBusy}
-                onClick={() => applyLocationScope("", "")}
-                className="min-h-[38px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800"
-              >
-                Limpar
-              </button>
-            )}
-          </div>
-        </div>
 
         <div
           onDragOver={(e) => {
@@ -2145,6 +2062,26 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                             <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[10px] font-bold font-mono-tabular">
                               {row.effectiveCpfOrigin === "primeira_pagina" ? "CPF 1ª pág:" : "CPF:"}{" "}
                               {formatCpfDigits(row.effectiveCpfDigits)}
+                            </span>
+                          )}
+                          {row.catalogMatch && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                row.catalogMatch.relation === "nova_versao"
+                                  ? "bg-emerald-100 text-emerald-900"
+                                  : row.catalogMatch.relation === "mesma_versao_ou_copia"
+                                    ? "bg-blue-100 text-blue-900"
+                                    : "bg-amber-100 text-amber-900"
+                              }`}
+                              title={`PDF já catalogado: ${row.catalogMatch.catalogedFileName}`}
+                            >
+                              {row.catalogMatch.relation === "nova_versao"
+                                ? `Nova versão de ${row.catalogMatch.catalogedFileName}`
+                                : row.catalogMatch.relation === "mesma_versao_ou_copia"
+                                  ? `Já catalogado (${row.catalogMatch.catalogedFileName})`
+                                  : row.catalogMatch.relation === "versao_mais_antiga"
+                                    ? `Versão anterior à catalogada (${row.catalogMatch.catalogedFileName})`
+                                    : `Catálogo atual: ${row.catalogMatch.catalogedFileName}`}
                             </span>
                           )}
                           {!row.effectiveCpfDigits && row.pdfPage1Status === "sem_texto_imagem" && (
