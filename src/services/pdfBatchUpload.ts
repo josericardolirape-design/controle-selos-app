@@ -1,13 +1,49 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { db } from "../db/dexieDb";
 import type { SeloItem } from "../types/checklist";
-import { buildExcelSealMatchKey } from "../utils/excelServicosBatch";
+import {
+  buildExcelSealMatchKey,
+  locationsAliasMatch,
+} from "../utils/excelServicosBatch";
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
-import { uploadSeloPdfToDrive } from "./checklistClient";
+import {
+  normalizeSeal,
+  uploadSeloPdfToDrive,
+} from "./checklistClient";
 import {
   catalogPdfTitleInMoradoresCpf,
   ensureChecklistSelosExist,
+  parseFlexibleDateToIso,
 } from "./moradoresCpfSync";
+
+async function lookupExcelDataInicioForSeal(
+  localizacao: string,
+  numeroSelo: string,
+): Promise<string | null> {
+  try {
+    const targetSeal = normalizeSeal(numeroSelo);
+    if (!targetSeal) return null;
+    const rows = await db.servicos_selos
+      .filter(
+        (r) =>
+          normalizeSeal(r.seloConcatenado || `${r.colunaI || ""}${r.colunaJ || ""}`) ===
+          targetSeal,
+      )
+      .toArray();
+    for (const r of rows) {
+      const iso = parseFlexibleDateToIso(r.dataRegistro);
+      if (!iso) continue;
+      if (
+        locationsAliasMatch(r.localizacaoTratada || r.colunaG || "", localizacao)
+      ) {
+        return iso;
+      }
+    }
+  } catch {
+    // fallback to default
+  }
+  return null;
+}
 
 export interface PdfBatchUploadItem {
   id: string;
@@ -139,6 +175,10 @@ export async function executeSequentialPdfBatchUpload(params: {
               resolvedSelo.poligonal || "1",
               resolvedSelo.numero_selo,
             );
+          const visitDateIso = await lookupExcelDataInicioForSeal(
+            resolvedSelo.localizacao,
+            resolvedSelo.numero_selo,
+          );
           const seedRes = await ensureChecklistSelosExist({
             supabase,
             items: [
@@ -148,6 +188,7 @@ export async function executeSequentialPdfBatchUpload(params: {
                 numero_selo: resolvedSelo.numero_selo,
                 chave_unica: tempKey,
                 cpf_digits: item.cpfDigits,
+                data_inicio: visitDateIso,
               },
             ],
           });
@@ -563,6 +604,10 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
               resolvedSelo.poligonal || "1",
               resolvedSelo.numero_selo,
             );
+          const visitDateIso = await lookupExcelDataInicioForSeal(
+            resolvedSelo.localizacao,
+            resolvedSelo.numero_selo,
+          );
           const seedRes = await ensureChecklistSelosExist({
             supabase,
             items: [
@@ -572,6 +617,7 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
                 numero_selo: resolvedSelo.numero_selo,
                 chave_unica: tempKey,
                 cpf_digits: cpfDigits,
+                data_inicio: visitDateIso,
               },
             ],
           });

@@ -89,7 +89,7 @@ export interface ClassifyBatchOptions {
   knownAreaNames?: string[];
 }
 
-function normalizeLocationFuzzyRoman(locNorm: string): string {
+export function normalizeLocationFuzzyRoman(locNorm: string): string {
   return locNorm
     .replace(/^\d+\s+/, "")
     .replace(/\biii\b/g, "3")
@@ -97,6 +97,69 @@ function normalizeLocationFuzzyRoman(locNorm: string): string {
     .replace(/\biv\b/g, "4")
     .replace(/\bi\b/g, "1")
     .trim();
+}
+
+const AREA_STOPWORDS = new Set([
+  "de",
+  "da",
+  "do",
+  "das",
+  "dos",
+  "e",
+  "em",
+  "na",
+  "no",
+  "a",
+  "o",
+]);
+
+export function normalizeAreaAliasTokens(locRaw: string): string {
+  const norm = normalizeLocationFuzzyRoman(normalizeArea(locRaw));
+  if (!norm) return "";
+  return norm
+    .split(/\s+/)
+    .map((tok) => {
+      if (tok === "comunidade") return "favela";
+      if (tok === "jenipapo") return "genipapo";
+      if (tok === "av") return "avenida";
+      if (tok === "r") return "rua";
+      return tok;
+    })
+    .filter((tok) => tok && !AREA_STOPWORDS.has(tok))
+    .join(" ")
+    .trim();
+}
+
+export function locationsAliasMatch(locA: string, locB: string): boolean {
+  const normA = normalizeArea(locA);
+  const normB = normalizeArea(locB);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const fuzzyA = normalizeLocationFuzzyRoman(normA);
+  const fuzzyB = normalizeLocationFuzzyRoman(normB);
+  if (fuzzyA && fuzzyB && fuzzyA === fuzzyB) return true;
+
+  const aliasA = normalizeAreaAliasTokens(locA);
+  const aliasB = normalizeAreaAliasTokens(locB);
+  if (!aliasA || !aliasB) return false;
+  if (aliasA === aliasB) return true;
+
+  const numsA = aliasA.match(/\b\d+\b/g) || [];
+  const numsB = aliasB.match(/\b\d+\b/g) || [];
+  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
+    return false;
+  }
+
+  if (
+    aliasA.length >= 5 &&
+    aliasB.length >= 5 &&
+    (aliasA.includes(aliasB) || aliasB.includes(aliasA))
+  ) {
+    const ratio =
+      Math.min(aliasA.length, aliasB.length) / Math.max(aliasA.length, aliasB.length);
+    if (ratio >= 0.45) return true;
+  }
+  return false;
 }
 
 export function resolveCanonicalAreaName(
@@ -108,11 +171,14 @@ export function resolveCanonicalAreaName(
 
   const knownMap = new Map<string, string>();
   const knownFuzzyMap = new Map<string, string>();
+  const knownAliasMap = new Map<string, string>();
   for (const name of knownAreaNames) {
     const norm = normalizeArea(name);
     if (norm && !knownMap.has(norm)) knownMap.set(norm, name);
     const fuzzy = normalizeLocationFuzzyRoman(norm);
     if (fuzzy && !knownFuzzyMap.has(fuzzy)) knownFuzzyMap.set(fuzzy, name);
+    const alias = normalizeAreaAliasTokens(name);
+    if (alias && !knownAliasMap.has(alias)) knownAliasMap.set(alias, name);
   }
 
   const locKey = normalizeArea(trimmed);
@@ -121,6 +187,33 @@ export function resolveCanonicalAreaName(
   if (exact) return exact;
   const exactFuzzy = knownFuzzyMap.get(normalizeLocationFuzzyRoman(locKey));
   if (exactFuzzy) return exactFuzzy;
+  const exactAlias = knownAliasMap.get(normalizeAreaAliasTokens(trimmed));
+  if (exactAlias) return exactAlias;
+
+  const fullAlias = normalizeAreaAliasTokens(trimmed);
+  if (fullAlias.length >= 5) {
+    const fullNums = fullAlias.match(/\b\d+\b/g) || [];
+    let bestFullMatch: string | undefined;
+    let bestFullScore = 0;
+    for (const areaName of knownAreaNames) {
+      const aAlias = normalizeAreaAliasTokens(areaName);
+      if (!aAlias || aAlias.length < 5) continue;
+      const aNums = aAlias.match(/\b\d+\b/g) || [];
+      if (fullNums.length > 0 && aNums.length > 0 && fullNums[0] !== aNums[0]) {
+        continue;
+      }
+      if (aAlias.includes(fullAlias) || fullAlias.includes(aAlias)) {
+        const ratio =
+          Math.min(aAlias.length, fullAlias.length) /
+          Math.max(aAlias.length, fullAlias.length);
+        if (ratio >= 0.45 && ratio > bestFullScore) {
+          bestFullScore = ratio;
+          bestFullMatch = areaName;
+        }
+      }
+    }
+    if (bestFullMatch) return bestFullMatch;
+  }
 
   const segments = trimmed
     .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
@@ -131,27 +224,24 @@ export function resolveCanonicalAreaName(
     const segKey = normalizeArea(segments[i]);
     if (!segKey) continue;
     const matched =
-      knownMap.get(segKey) || knownFuzzyMap.get(normalizeLocationFuzzyRoman(segKey));
+      knownMap.get(segKey) ||
+      knownFuzzyMap.get(normalizeLocationFuzzyRoman(segKey)) ||
+      knownAliasMap.get(normalizeAreaAliasTokens(segments[i]));
     if (matched) return matched;
   }
 
   let bestName: string | undefined;
   let bestScore = 0;
-  const candidateKeys = [
-    ...segments
-      .slice()
-      .reverse()
-      .map((s) => normalizeLocationFuzzyRoman(normalizeArea(s)))
-      .filter((k) => k.length >= 4),
-    ...(normalizeLocationFuzzyRoman(locKey).length >= 4
-      ? [normalizeLocationFuzzyRoman(locKey)]
-      : []),
-  ];
+  const candidateKeys = segments
+    .slice()
+    .reverse()
+    .map((s) => normalizeAreaAliasTokens(s))
+    .filter((k) => k.length >= 4);
 
   for (const cand of candidateKeys) {
     const candNums = cand.match(/\b\d+\b/g) || [];
     for (const areaName of knownAreaNames) {
-      const aNorm = normalizeLocationFuzzyRoman(normalizeArea(areaName));
+      const aNorm = normalizeAreaAliasTokens(areaName);
       if (!aNorm || aNorm.length < 4) continue;
       if (aNorm === cand) return areaName;
       const aNums = aNorm.match(/\b\d+\b/g) || [];

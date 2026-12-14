@@ -31,6 +31,7 @@ import {
   type MoradoresCpfSyncResult,
   buildMoradoresCpfFromExcelRows,
   ensureChecklistSelosExist,
+  parseFlexibleDateToIso,
   syncMoradoresCpfRegistry,
 } from "../../services/moradoresCpfSync";
 import {
@@ -44,6 +45,7 @@ import {
   type ExcelParsedServicoRow,
   type ExistingServicoFingerprintSource,
   type ParsedExcelFileError,
+  buildExcelSealMatchKey,
   buildServicosSelosWorkbookBytes,
   classifyBatchDuplicates,
   formatNumberBR,
@@ -66,6 +68,7 @@ interface ExcelBatchImportTabProps {
   poligonaisPorArea?: Record<string, string[]>;
   onBatchSyncComplete?: (forceFullServicosPull?: boolean) => Promise<void> | void;
   onGoToPdfUpload?: () => void;
+  onGoToConflictRecovery?: () => void;
 }
 
 export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
@@ -76,6 +79,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   poligonaisPorArea = {},
   onBatchSyncComplete,
   onGoToPdfUpload,
+  onGoToConflictRecovery,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -124,6 +128,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [copiedCpfSql, setCopiedCpfSql] = useState(false);
   const [showCpfSqlPreview, setShowCpfSqlPreview] = useState(false);
   const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(true);
+  const [includeNewSealsInChecklist, setIncludeNewSealsInChecklist] = useState(false);
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   useEffect(() => {
@@ -254,7 +259,18 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       let effectiveSelosRef = selosReferencia;
       let enrichedMoradores = builtMoradores;
 
-      if (autoSyncOnDrop && builtMoradores.length > 0) {
+      const visitDateByChave = new Map<string, string>();
+      for (const r of parsed.rows) {
+        const iso = parseFlexibleDateToIso(r.dataVisita);
+        if (!iso) continue;
+        const loc = r.localizacaoTratada || r.nucleo || "";
+        const seal = r.seloConcatenado || `${r.quadra}${r.unidade}`;
+        if (!loc || !seal) continue;
+        const k = buildExcelSealMatchKey(loc, r.poligonalTratada || "", seal, knownAreaNamesList);
+        if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
+      }
+
+      if (autoSyncOnDrop && includeNewSealsInChecklist && builtMoradores.length > 0) {
         setPhase("syncing");
         setProgressPct(65);
         setProgressText(
@@ -269,6 +285,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               numero_selo: m.numero_selo,
               chave_unica: m.chave_unica,
               cpf_digits: m.cpf_digits,
+              data_inicio: visitDateByChave.get(m.chave_unica) || null,
             })),
             skipMoradoresLink: true,
             onProgress: ({ current, total, detail }) => {
@@ -404,6 +421,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     [
       areas,
       autoSyncOnDrop,
+      includeNewSealsInChecklist,
       isOnline,
       onBatchSyncComplete,
       priorizarExcel,
@@ -544,32 +562,47 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       });
 
       if (moradoresCpfItems.length > 0) {
-        setProgressPct(93);
-        setProgressText(
-          `Incluindo selos novos na página inicial do Checklist (${moradoresCpfItems.length.toLocaleString("pt-BR")} moradores)...`,
-        );
-        const seedRes = await ensureChecklistSelosExist({
-          supabase,
-          items: moradoresCpfItems.map((m) => ({
-            localizacao: m.localizacao,
-            poligonal: m.poligonal,
-            numero_selo: m.numero_selo,
-            chave_unica: m.chave_unica,
-            cpf_digits: m.cpf_digits,
-          })),
-          skipMoradoresLink: true,
-          onProgress: ({ current, total, detail }) => {
-            const ratio = total > 0 ? current / total : 1;
-            setProgressPct(93 + Math.round(ratio * 4));
-            setProgressText(detail);
-          },
-        });
-        setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
+        let enrichedItems = moradoresCpfItems;
+        if (includeNewSealsInChecklist) {
+          const visitDateByChave = new Map<string, string>();
+          const knownNames = areas.map((a) => a.nome);
+          for (const r of allRows) {
+            const iso = parseFlexibleDateToIso(r.dataVisita);
+            if (!iso) continue;
+            const loc = r.localizacaoTratada || r.nucleo || "";
+            const seal = r.seloConcatenado || `${r.quadra}${r.unidade}`;
+            if (!loc || !seal) continue;
+            const k = buildExcelSealMatchKey(loc, r.poligonalTratada || "", seal, knownNames);
+            if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
+          }
+          setProgressPct(93);
+          setProgressText(
+            `Incluindo selos novos na página inicial do Checklist (${moradoresCpfItems.length.toLocaleString("pt-BR")} moradores)...`,
+          );
+          const seedRes = await ensureChecklistSelosExist({
+            supabase,
+            items: moradoresCpfItems.map((m) => ({
+              localizacao: m.localizacao,
+              poligonal: m.poligonal,
+              numero_selo: m.numero_selo,
+              chave_unica: m.chave_unica,
+              cpf_digits: m.cpf_digits,
+              data_inicio: visitDateByChave.get(m.chave_unica) || null,
+            })),
+            skipMoradoresLink: true,
+            onProgress: ({ current, total, detail }) => {
+              const ratio = total > 0 ? current / total : 1;
+              setProgressPct(93 + Math.round(ratio * 4));
+              setProgressText(detail);
+            },
+          });
+          setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
 
-        const enrichedItems = moradoresCpfItems.map((m) => {
-          const resolved = seedRes.resolvedByChave.get(m.chave_unica);
-          return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
-        });
+          enrichedItems = moradoresCpfItems.map((m) => {
+            const resolved = seedRes.resolvedByChave.get(m.chave_unica);
+            return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
+          });
+        }
 
         setProgressPct(98);
         setProgressText(
@@ -764,8 +797,20 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <span>Passo 1 · Inserir Planilhas Excel</span>
             </h1>
             <p className="text-xs text-slate-600 mt-1">
-              O sistema extrai automaticamente <strong>Titular + CPF + Selo (Coluna I + J)</strong> e os serviços, grava tudo sem duplicidade e inclui os selos novos na página inicial do Checklist.
+              O sistema extrai automaticamente <strong>Titular + CPF + Selo (Coluna I + J)</strong> e os serviços, grava tudo sem duplicidade e <strong>preserva o Checklist inicial</strong> sem criar selos &quot;Em andamento&quot; com data de hoje.
             </p>
+            {onGoToConflictRecovery && (
+              <div className="mt-2">
+                <button
+                  type="button"
+                  onClick={onGoToConflictRecovery}
+                  className="px-3 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-[11px] font-bold inline-flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Limpar selos criados pelo Excel com data de hoje no Checklist</span>
+                </button>
+              </div>
+            )}
             {(cpfSyncResult?.missingTable || cpfSyncResult?.missingPdfTitleColumns) && (
               <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
                 <button
@@ -905,18 +950,33 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </button>
           </div>
 
-          <label className="inline-flex items-center justify-center gap-2 pt-1 text-xs text-slate-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={autoSyncOnDrop}
-              disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
-              onChange={(e) => setAutoSyncOnDrop(e.target.checked)}
-              className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
-            />
-            <span>
-              Sincronizar automaticamente serviços novos, CPFs e selos do Checklist ao carregar
-            </span>
-          </label>
+          <div className="flex flex-col items-center gap-1.5 pt-1">
+            <label className="inline-flex items-center justify-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoSyncOnDrop}
+                disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+                onChange={(e) => setAutoSyncOnDrop(e.target.checked)}
+                className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+              />
+              <span>
+                Sincronizar automaticamente serviços novos e CPFs ao carregar
+              </span>
+            </label>
+
+            <label className="inline-flex items-center justify-center gap-2 text-[11px] text-slate-500 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeNewSealsInChecklist}
+                disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
+                onChange={(e) => setIncludeNewSealsInChecklist(e.target.checked)}
+                className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
+              />
+              <span>
+                Incluir também selos inéditos como &quot;Em andamento&quot; na página inicial do Checklist (desmarcado por padrão para não inflar o Resumo)
+              </span>
+            </label>
+          </div>
         </div>
 
         {(phase === "parsing" || phase === "verifying" || phase === "syncing") && (
@@ -957,7 +1017,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
               <div className="text-xs text-emerald-950 space-y-1">
                 <p className="font-bold text-sm">
-                  Passo 1 concluído no Supabase e Checklist!
+                  Passo 1 concluído no Supabase!
                 </p>
                 <p>
                   {syncResult && (
@@ -970,7 +1030,13 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                       <strong>{cpfSyncResult.withCpfCount.toLocaleString("pt-BR")}</strong> morador(es) com CPF salvo(s) ·{" "}
                     </>
                   )}
-                  <strong>{createdChecklistSelosCount}</strong> selo(s) novo(s) incluído(s) na página inicial do Checklist.
+                  {createdChecklistSelosCount > 0 ? (
+                    <>
+                      <strong>{createdChecklistSelosCount}</strong> selo(s) novo(s) incluído(s) na página inicial do Checklist.
+                    </>
+                  ) : (
+                    <span>Checklist inicial preservado (sem selos extras em andamento).</span>
+                  )}
                 </p>
               </div>
             </div>

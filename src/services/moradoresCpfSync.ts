@@ -12,6 +12,8 @@ import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import {
   type ExcelParsedServicoRow,
   buildExcelSealMatchKey,
+  locationsAliasMatch,
+  normalizeLocationFuzzyRoman,
   resolveCanonicalAreaName,
 } from "../utils/excelServicosBatch";
 import { parsePdfFileVariant } from "../utils/pdfDocumentVersions";
@@ -109,35 +111,8 @@ export interface MoradoresCpfLoadResult {
   errorMessage?: string;
 }
 
-function normalizeLocationFuzzyRoman(locNorm: string): string {
-  return locNorm
-    .replace(/^\d+\s+/, "")
-    .replace(/\biii\b/g, "3")
-    .replace(/\bii\b/g, "2")
-    .replace(/\biv\b/g, "4")
-    .replace(/\bi\b/g, "1")
-    .trim();
-}
-
 function matchLocFlexible(locA: string, locB: string): boolean {
-  const normA = normalizeArea(locA);
-  const normB = normalizeArea(locB);
-  if (!normA || !normB) return false;
-  if (normA === normB) return true;
-  const fuzzyA = normalizeLocationFuzzyRoman(normA);
-  const fuzzyB = normalizeLocationFuzzyRoman(normB);
-  if (fuzzyA && fuzzyB && fuzzyA === fuzzyB) return true;
-
-  const numsA = fuzzyA.match(/\b\d+\b/g) || [];
-  const numsB = fuzzyB.match(/\b\d+\b/g) || [];
-  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
-    return false;
-  }
-
-  if (fuzzyA.length >= 4 && fuzzyB.length >= 4 && (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))) {
-    return true;
-  }
-  return false;
+  return locationsAliasMatch(locA, locB);
 }
 
 function findBestSeloId(
@@ -764,28 +739,32 @@ export async function loadMoradoresCpfRegistry(params: {
   };
 }
 
-function locationsMatchForChecklistSeed(locA: string, locB: string): boolean {
-  const normA = normalizeArea(locA);
-  const normB = normalizeArea(locB);
-  if (!normA || !normB) return false;
-  if (normA === normB) return true;
-  const fuzzyA = normalizeLocationFuzzyRoman(normA);
-  const fuzzyB = normalizeLocationFuzzyRoman(normB);
-  if (fuzzyA && fuzzyB && fuzzyA === fuzzyB) return true;
+export function parseFlexibleDateToIso(raw?: string | null): string | null {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) {
+    const y = Number(iso[1]);
+    const m = Number(iso[2]);
+    const d = Number(iso[3]);
+    if (y >= 2020 && y <= 2035 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${iso[1]}-${iso[2]}-${iso[3]}`;
+    }
+  }
+  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (br) {
+    const y = Number(br[3]);
+    const m = Number(br[2]);
+    const d = Number(br[1]);
+    if (y >= 2020 && y <= 2035 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${br[3]}-${br[2]}-${br[1]}`;
+    }
+  }
+  return null;
+}
 
-  const numsA = fuzzyA.match(/\b\d+\b/g) || [];
-  const numsB = fuzzyB.match(/\b\d+\b/g) || [];
-  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
-    return false;
-  }
-  if (
-    fuzzyA.length >= 5 &&
-    fuzzyB.length >= 5 &&
-    (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))
-  ) {
-    return true;
-  }
-  return false;
+function locationsMatchForChecklistSeed(locA: string, locB: string): boolean {
+  return locationsAliasMatch(locA, locB);
 }
 
 export interface EnsureChecklistSelosResult {
@@ -848,11 +827,13 @@ export async function ensureChecklistSelosExist(params: {
     chave_unica?: string;
     cpf_digits?: string;
     laudo_pdf_url?: string | null;
+    data_inicio?: string | null;
   }>;
+  defaultDataInicio?: string | null;
   onProgress?: (progress: { current: number; total: number; detail: string }) => void;
   skipMoradoresLink?: boolean;
 }): Promise<EnsureChecklistSelosResult> {
-  const { supabase, items, onProgress, skipMoradoresLink } = params;
+  const { supabase, items, defaultDataInicio, onProgress, skipMoradoresLink } = params;
   const resolvedByChave = new Map<string, SeloItem>();
   if (items.length === 0) {
     return { createdSelosCount: 0, reusedSelosCount: 0, resolvedByChave };
@@ -954,14 +935,22 @@ export async function ensureChecklistSelosExist(params: {
     if (!s.deleted_at) registerSeloInIndex(s);
   }
 
-  const findExistingSelo = (loc: string, poly: string, numeroSelo: string): SeloItem | undefined => {
+  const findExistingSelo = (
+    loc: string,
+    poly: string,
+    numeroSelo: string,
+    areaIdHint?: string | null,
+  ): SeloItem | undefined => {
     const targetSeal = normalizeSeal(numeroSelo);
     if (!targetSeal) return undefined;
     const candidates = selosBySealNorm.get(targetSeal) || [];
     const targetPolyCore = extractPolyCore(poly || "");
     return candidates.find((s) => {
       if (s.deleted_at) return false;
-      if (!locationsMatchForChecklistSeed(s.localizacao, loc)) return false;
+      const sameArea =
+        (areaIdHint && s.area_id === areaIdHint) ||
+        locationsMatchForChecklistSeed(s.localizacao, loc);
+      if (!sameArea) return false;
       const sPolyCore = extractPolyCore(s.poligonal || "");
       if (targetPolyCore && sPolyCore && targetPolyCore !== sPolyCore) return false;
       return true;
@@ -973,6 +962,7 @@ export async function ensureChecklistSelosExist(params: {
     cleanLoc: string;
     cleanPoly: string;
     cleanSeal: string;
+    dataInicioIso: string;
     laudoPdfUrl: string | null;
     sealBatchKey: string;
     area?: AreaItem;
@@ -981,16 +971,30 @@ export async function ensureChecklistSelosExist(params: {
 
   const pendingItems: PendingSealItem[] = [];
   const plannedAreasByKey = new Map<string, AreaItem>();
+  const knownAreaNamesFromList = areasList.map((a) => a.nome);
   const findAreaForLoc = (loc: string): AreaItem | undefined => {
-    const exact = areasList.find((a) => locationsMatchForChecklistSeed(a.nome, loc));
+    const canonical =
+      knownAreaNamesFromList.length > 0
+        ? resolveCanonicalAreaName(loc, knownAreaNamesFromList)
+        : loc;
+    const exact = areasList.find(
+      (a) =>
+        locationsMatchForChecklistSeed(a.nome, canonical) ||
+        locationsMatchForChecklistSeed(a.nome, loc),
+    );
     if (exact) return exact;
-    const locNorm = normalizeArea(loc);
+    const locNorm = normalizeArea(canonical);
     const fuzzy = normalizeLocationFuzzyRoman(locNorm);
     const fromPlanned =
       plannedAreasByKey.get(fuzzy) || plannedAreasByKey.get(locNorm);
     if (fromPlanned) return fromPlanned;
     for (const a of plannedAreasByKey.values()) {
-      if (locationsMatchForChecklistSeed(a.nome, loc)) return a;
+      if (
+        locationsMatchForChecklistSeed(a.nome, canonical) ||
+        locationsMatchForChecklistSeed(a.nome, loc)
+      ) {
+        return a;
+      }
     }
     return undefined;
   };
@@ -999,7 +1003,11 @@ export async function ensureChecklistSelosExist(params: {
   const duplicatePendingAliases: Array<{ itemKey: string; batchKey: string }> = [];
 
   for (const item of items) {
-    const cleanLoc = String(item.localizacao || "").trim();
+    const rawLoc = String(item.localizacao || "").trim();
+    const cleanLoc =
+      knownAreaNamesFromList.length > 0
+        ? resolveCanonicalAreaName(rawLoc, knownAreaNamesFromList)
+        : rawLoc;
     const cleanPoly = String(item.poligonal || "").trim() || "1";
     const cleanSeal = String(item.numero_selo || "").trim().toUpperCase();
     if (!cleanLoc || !cleanSeal) continue;
@@ -1007,14 +1015,14 @@ export async function ensureChecklistSelosExist(params: {
     const itemKey =
       item.chave_unica || buildExcelSealMatchKey(cleanLoc, cleanPoly, cleanSeal);
 
-    const existing = findExistingSelo(cleanLoc, cleanPoly, cleanSeal);
+    let area = findAreaForLoc(cleanLoc);
+    const existing = findExistingSelo(cleanLoc, cleanPoly, cleanSeal, area?.id);
     if (existing) {
       reusedSelosCount += 1;
       resolvedByChave.set(itemKey, existing);
       continue;
     }
 
-    let area = findAreaForLoc(cleanLoc);
     if (!area) {
       const locNorm = normalizeArea(cleanLoc);
       const fuzzy = normalizeLocationFuzzyRoman(locNorm) || locNorm;
@@ -1038,11 +1046,17 @@ export async function ensureChecklistSelosExist(params: {
       continue;
     }
 
+    const resolvedStartDate =
+      parseFlexibleDateToIso(item.data_inicio) ||
+      parseFlexibleDateToIso(defaultDataInicio) ||
+      todayIso;
+
     const entry: PendingSealItem = {
       itemKey,
       cleanLoc,
       cleanPoly,
       cleanSeal,
+      dataInicioIso: resolvedStartDate,
       laudoPdfUrl: item.laudo_pdf_url || null,
       sealBatchKey,
       area,
@@ -1306,7 +1320,7 @@ export async function ensureChecklistSelosExist(params: {
     );
     const finalPolyText = polyMatch?.poligonal || pItem.polyText || pItem.cleanPoly;
 
-    const existing = findExistingSelo(area.nome, finalPolyText, pItem.cleanSeal);
+    const existing = findExistingSelo(area.nome, finalPolyText, pItem.cleanSeal, area.id);
     if (existing) {
       reusedSelosCount += 1;
       resolvedByChave.set(pItem.itemKey, existing);
@@ -1320,7 +1334,7 @@ export async function ensureChecklistSelosExist(params: {
       numero_selo: pItem.cleanSeal,
       localizacao: area.nome,
       poligonal: finalPolyText,
-      data_inicio: todayIso,
+      data_inicio: pItem.dataInicioIso || todayIso,
       data_fim: null,
       status: "em_andamento",
       pendencia: "",

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -52,6 +52,12 @@ import {
   type DedupExecutionResult,
   type FullDedupAuditResult,
 } from "../services/servicosDedup";
+import {
+  cleanupAutoSeededChecklistConflict,
+  scanAutoSeededChecklistConflict,
+  type AutoSeededConflictScanResult,
+  type ConflictCleanupSummary,
+} from "../services/checklistConflictRecovery";
 import type { ReconcileSupabaseResponse } from "../services/checklistClient";
 import type {
   AreaItem,
@@ -185,6 +191,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [dedupConfirming, setDedupConfirming] = useState(false);
   const [showDedupSql, setShowDedupSql] = useState(false);
   const [copiedDedupSql, setCopiedDedupSql] = useState(false);
+  const conflictRecoveryRef = useRef<HTMLElement | null>(null);
+  const fieldRecoveryRef = useRef<HTMLElement | null>(null);
+  const [conflictScan, setConflictScan] = useState<AutoSeededConflictScanResult | null>(null);
+  const [conflictScanning, setConflictScanning] = useState(false);
+  const [conflictCleaning, setConflictCleaning] = useState(false);
+  const [conflictProgress, setConflictProgress] = useState<string | null>(null);
+  const [conflictCleanupSummary, setConflictCleanupSummary] =
+    useState<ConflictCleanupSummary | null>(null);
+  const [conflictError, setConflictError] = useState<string | null>(null);
+  const [conflictConfirming, setConflictConfirming] = useState(false);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -495,6 +511,108 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     }
   };
 
+  const formatIsoBrShort = (iso: string): string => {
+    const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+    return m ? `${m[3]}/${m[2]}/${m[1]}` : iso;
+  };
+
+  const handleScanConflictRecovery = async (explicitTargetDates?: string[]) => {
+    setConflictError(null);
+    setConflictCleanupSummary(null);
+    setConflictConfirming(false);
+    setConflictScanning(true);
+    setConflictProgress("Analisando selos, áreas, histórico de campo e CPFs...");
+    try {
+      const supabase = syncStatus.online ? getSupabaseClient() : null;
+      const result = await scanAutoSeededChecklistConflict({
+        supabase,
+        targetDates: explicitTargetDates,
+      });
+      setConflictScan(result);
+    } catch (err) {
+      setConflictError(
+        err instanceof Error
+          ? err.message
+          : "Erro ao analisar selos gerados pelo Excel.",
+      );
+    } finally {
+      setConflictScanning(false);
+      setConflictProgress(null);
+    }
+  };
+
+  const handleToggleConflictTargetDate = (dateIso: string) => {
+    if (!conflictScan) return;
+    const current = conflictScan.selectedTargetDates;
+    const next = current.includes(dateIso)
+      ? current.filter((d) => d !== dateIso)
+      : [...current, dateIso];
+    if (next.length === 0) return;
+    void handleScanConflictRecovery(next);
+  };
+
+  const handleToggleConflictGroup = (key: string) => {
+    setConflictScan((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        groups: prev.groups.map((g) =>
+          g.key === key ? { ...g, selected: !g.selected } : g,
+        ),
+      };
+    });
+  };
+
+  const handleSelectAllConflictGroups = (selected: boolean) => {
+    setConflictScan((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        groups: prev.groups.map((g) => ({ ...g, selected })),
+      };
+    });
+  };
+
+  const handleCleanupConflictRecovery = async () => {
+    if (!conflictScan) return;
+    const supabase = syncStatus.online ? getSupabaseClient() : null;
+    if (conflictScan.source === "supabase" && (!supabase || !syncStatus.online)) {
+      setConflictError(
+        "Conecte-se à internet para limpar os registros do Supabase e atualizar o Resumo.",
+      );
+      return;
+    }
+
+    setConflictError(null);
+    setConflictConfirming(false);
+    setConflictCleaning(true);
+    setConflictProgress("Iniciando limpeza segura e preservação de CPFs...");
+    try {
+      const summary = await cleanupAutoSeededChecklistConflict({
+        supabase,
+        scan: conflictScan,
+        onProgress: setConflictProgress,
+      });
+      setConflictCleanupSummary(summary);
+      setConflictProgress("Atualizando base do aplicativo e Resumo...");
+      await onMigrationComplete(true);
+      const rescanned = await scanAutoSeededChecklistConflict({
+        supabase,
+        targetDates: conflictScan.selectedTargetDates,
+      });
+      setConflictScan(rescanned);
+    } catch (err) {
+      setConflictError(
+        err instanceof Error
+          ? err.message
+          : "Erro ao limpar selos indevidos do Checklist.",
+      );
+    } finally {
+      setConflictCleaning(false);
+      setConflictProgress(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
@@ -701,6 +819,15 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             poligonaisPorArea={poligonaisPorArea}
             onBatchSyncComplete={onMigrationComplete}
             onGoToPdfUpload={() => setSyncSubTab("upload_pdfs")}
+            onGoToConflictRecovery={() => {
+              setSyncSubTab("fila");
+              window.setTimeout(() => {
+                conflictRecoveryRef.current?.scrollIntoView({
+                  behavior: "smooth",
+                  block: "start",
+                });
+              }, 80);
+            }}
           />
         </Suspense>
       ) : isAdmin && isDesktop && syncSubTab === "upload_pdfs" ? (
@@ -806,6 +933,308 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Recuperação de Checklist & Limpeza do Conflito do Excel (Administrador) */}
+      {isAdmin && (
+        <section
+          ref={conflictRecoveryRef}
+          className="bg-white rounded-2xl border border-amber-300 p-4 sm:p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                <RotateCcw className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>Recuperar Checklist e Limpar Selos do Excel</span>
+                {conflictScan && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                      conflictScan.totalCandidates > 0
+                        ? "bg-amber-100 text-amber-900"
+                        : "bg-emerald-100 text-emerald-900"
+                    }`}
+                  >
+                    {conflictScan.totalCandidates > 0
+                      ? `${conflictScan.totalCandidates.toLocaleString("pt-BR")} selo(s) auto-criado(s)`
+                      : "Nenhum selo pendente de limpeza"}
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-600 max-w-3xl">
+                Os selos em andamento com data de hoje (e áreas &quot;Sem construtora&quot;) foram criados automaticamente ao enviar planilhas Excel no Passo 1 — não pelos PDFs. A limpeza preserva todos os CPFs, serviços, selos finalizados, PDFs e registros feitos em campo.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={conflictScanning || conflictCleaning}
+                onClick={() => void handleScanConflictRecovery()}
+                className="min-h-[38px] px-3.5 rounded-xl bg-amber-800 hover:bg-amber-900 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${conflictScanning ? "animate-spin" : ""}`} />
+                <span>
+                  {conflictScanning ? "Analisando..." : "Analisar selos auto-criados agora"}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={scanningRecovery || restoringRecovery || !supabaseReady || !syncStatus.online}
+                onClick={() => {
+                  setShowRecoverySection(true);
+                  void handleScanFieldRecovery();
+                  window.setTimeout(() => {
+                    fieldRecoveryRef.current?.scrollIntoView({
+                      behavior: "smooth",
+                      block: "start",
+                    });
+                  }, 80);
+                }}
+                className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <History className="w-3.5 h-3.5 text-blue-700" />
+                <span>Verificar histórico de campo</span>
+              </button>
+              <button
+                type="button"
+                disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
+                onClick={() => {
+                  setShowSheetsSection(true);
+                  void runGoogleSheetsImport(true);
+                }}
+                className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-[#176b4d]" />
+                <span>Atualizar pela Planilha Google Oficial</span>
+              </button>
+            </div>
+          </div>
+
+          {conflictProgress && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-amber-800 shrink-0" />
+              <span>{conflictProgress}</span>
+            </div>
+          )}
+
+          {conflictError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              {conflictError}
+            </div>
+          )}
+
+          {conflictCleanupSummary && (
+            <div
+              className={`rounded-xl border p-3.5 space-y-1 text-xs ${
+                conflictCleanupSummary.errors.length > 0
+                  ? "bg-amber-50 border-amber-200 text-amber-950"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-950"
+              }`}
+            >
+              <div className="font-bold">
+                Limpeza concluída: {conflictCleanupSummary.softDeletedSelosCount.toLocaleString("pt-BR")} selo(s) indevido(s) removido(s),{" "}
+                {conflictCleanupSummary.deletedAreasCount} área(s) &quot;Sem construtora&quot; e{" "}
+                {conflictCleanupSummary.deletedPoligonaisCount} poligonal(is) vazia(s) removida(s).
+              </div>
+              <div className="text-[11px] font-mono-tabular">
+                CPFs preservados ({conflictCleanupSummary.relinkedMoradoresCount} revinculado(s) à área oficial, {conflictCleanupSummary.unlinkedMoradoresCount} mantido(s) no catálogo) · Serviços preservados ({conflictCleanupSummary.relinkedServicosCount} revinculado(s), {conflictCleanupSummary.unlinkedServicosCount} desvinculado(s) do selo).
+              </div>
+              {conflictCleanupSummary.errors.length > 0 && (
+                <ul className="list-disc pl-4 text-red-800 space-y-0.5 pt-1">
+                  {conflictCleanupSummary.errors.slice(0, 5).map((errMsg, idx) => (
+                    <li key={idx}>{errMsg}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {conflictScan && (
+            <div className="space-y-3 pt-1">
+              {conflictScan.detectedBulkDateStats.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">Datas com lotes em massa:</span>
+                  {conflictScan.detectedBulkDateStats.map((stat) => {
+                    const active = conflictScan.selectedTargetDates.includes(stat.date);
+                    return (
+                      <button
+                        key={stat.date}
+                        type="button"
+                        disabled={conflictScanning || conflictCleaning}
+                        onClick={() => handleToggleConflictTargetDate(stat.date)}
+                        className={`min-h-[30px] px-2.5 rounded-lg border text-xs font-mono-tabular font-semibold transition-colors ${
+                          active
+                            ? "border-amber-700 bg-amber-100 text-amber-950"
+                            : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
+                        }`}
+                      >
+                        {formatIsoBrShort(stat.date)} ({stat.count})
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(() => {
+                const selectedSelosCount = conflictScan.groups
+                  .filter((g) => g.selected)
+                  .reduce((sum, g) => sum + g.candidateSelos.length, 0);
+                const estimatedAfter = Math.max(
+                  0,
+                  conflictScan.totalEmAndamentoBefore - selectedSelosCount,
+                );
+                return (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-tabular">
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
+                        <div className="text-[11px] text-amber-900 font-sans">Selos Excel detectados</div>
+                        <div className="text-sm font-bold text-amber-950">
+                          {conflictScan.totalCandidates.toLocaleString("pt-BR")}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                        <div className="text-[11px] text-slate-500 font-sans">Áreas &quot;Sem construtora&quot;</div>
+                        <div className="text-sm font-bold text-slate-900">
+                          {conflictScan.semConstrutoraAreasCount}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                        <div className="text-[11px] text-slate-500 font-sans">Em andamento (antes → depois)</div>
+                        <div className="text-sm font-bold text-slate-900">
+                          {conflictScan.totalEmAndamentoBefore.toLocaleString("pt-BR")} →{" "}
+                          {estimatedAfter.toLocaleString("pt-BR")}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5">
+                        <div className="text-[11px] text-emerald-900 font-sans">Protegidos (campo / PDF / legado)</div>
+                        <div className="text-sm font-bold text-[#176b4d]">
+                          {(
+                            conflictScan.totalActiveSelos - conflictScan.totalCandidates
+                          ).toLocaleString("pt-BR")}
+                        </div>
+                      </div>
+                    </div>
+
+                    {conflictScan.groups.length > 0 && (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectAllConflictGroups(true)}
+                              className="font-semibold text-amber-900 hover:underline"
+                            >
+                              Selecionar todos ({conflictScan.groups.length})
+                            </button>
+                            <span className="text-slate-300">|</span>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectAllConflictGroups(false)}
+                              className="font-semibold text-slate-600 hover:underline"
+                            >
+                              Desmarcar todos
+                            </button>
+                          </div>
+
+                          {!conflictConfirming ? (
+                            <button
+                              type="button"
+                              disabled={
+                                conflictCleaning ||
+                                conflictScanning ||
+                                selectedSelosCount === 0 ||
+                                (conflictScan.source === "supabase" && !syncStatus.online)
+                              }
+                              onClick={() => setConflictConfirming(true)}
+                              className="min-h-[40px] px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>
+                                Limpar {selectedSelosCount.toLocaleString("pt-BR")} selo(s) selecionado(s) e restaurar Resumo
+                              </span>
+                            </button>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-red-800">
+                                Confirmar remoção de {selectedSelosCount.toLocaleString("pt-BR")} selo(s)?
+                              </span>
+                              <button
+                                type="button"
+                                disabled={conflictCleaning}
+                                onClick={() => setConflictConfirming(false)}
+                                className="min-h-[36px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700"
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="button"
+                                disabled={conflictCleaning}
+                                onClick={() => void handleCleanupConflictRecovery()}
+                                className="min-h-[36px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                <span>{conflictCleaning ? "Limpando..." : "Sim, restaurar agora"}</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="rounded-xl border border-slate-200 overflow-hidden">
+                          <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto text-xs">
+                            {conflictScan.groups.map((g) => (
+                              <label
+                                key={g.key}
+                                className="px-3.5 py-2.5 flex items-start gap-3 hover:bg-slate-50/70 cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={g.selected}
+                                  onChange={() => handleToggleConflictGroup(g.key)}
+                                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-700 focus:ring-amber-700"
+                                />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="font-bold text-slate-900">
+                                      {g.localizacao}{" "}
+                                      <span className="font-normal text-slate-500">
+                                        · {g.construtora}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono-tabular font-bold text-red-700 shrink-0">
+                                      -{g.candidateSelos.length} selo(s)
+                                    </div>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                    {g.isSemConstrutora && (
+                                      <span className="px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-red-800 font-semibold">
+                                        {g.canonicalAreaMatch
+                                          ? `Sem construtora · Duplicata de "${g.canonicalAreaMatch}"`
+                                          : "Sem construtora (nova área do Excel)"}
+                                      </span>
+                                    )}
+                                    {!g.isSemConstrutora && g.hasPoligonalOverlapWithOfficial && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold">
+                                        Duplicado de Poligonal
+                                      </span>
+                                    )}
+                                    <span className="text-slate-500 font-mono-tabular">
+                                      Pol.: {g.poligonais.join(", ") || "1"} · Início:{" "}
+                                      {g.dataInicioDates.map(formatIsoBrShort).join(", ")} · Base oficial mantida: {g.existingOfficialCount} selo(s)
+                                    </span>
+                                  </div>
+                                </div>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Monitor compacto: Atualizações Vercel + Saúde do Supabase */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
@@ -1570,7 +1999,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       {/* Recuperação de alterações de campo no histórico do Supabase (Administrador) */}
       {isAdmin && (
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+        <section
+          ref={fieldRecoveryRef}
+          className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">
               <History className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
