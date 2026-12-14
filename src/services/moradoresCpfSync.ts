@@ -9,7 +9,11 @@ import {
 } from "../db/dexieDb";
 import type { AreaItem, MoradorCpfItem, PoligonalItem, SeloItem } from "../types/checklist";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
-import { type ExcelParsedServicoRow, buildExcelSealMatchKey } from "../utils/excelServicosBatch";
+import {
+  type ExcelParsedServicoRow,
+  buildExcelSealMatchKey,
+  resolveCanonicalAreaName,
+} from "../utils/excelServicosBatch";
 import { parsePdfFileVariant } from "../utils/pdfDocumentVersions";
 import {
   formatCpfDigits,
@@ -198,12 +202,16 @@ export function buildMoradoresCpfFromExcelRows(
   rows: ExcelParsedServicoRow[],
   selos: SeloItem[],
   origem = "excel",
+  knownAreaNames?: string[],
 ): MoradorCpfItem[] {
   const byKey = new Map<string, MoradorCpfItem>();
   const nowIso = new Date().toISOString();
 
   for (const row of rows) {
-    const localizacao = String(row.localizacaoTratada || row.nucleo || "").trim();
+    const rawLoc = String(row.localizacaoTratada || row.nucleo || "").trim();
+    const localizacao = knownAreaNames?.length
+      ? resolveCanonicalAreaName(rawLoc, knownAreaNames)
+      : rawLoc;
     const poligonal = String(row.poligonalTratada || "").trim();
     const numeroSelo = String(row.seloConcatenado || `${row.quadra}${row.unidade}`).trim();
     if (!localizacao || !numeroSelo) continue;
@@ -215,7 +223,12 @@ export function buildMoradoresCpfFromExcelRows(
     const cpfFormatted = cpfDigits
       ? formatCpfDigits(cpfDigits)
       : String(row.cpf || "").trim();
-    const chaveUnica = buildExcelSealMatchKey(localizacao, poligonal, numeroSelo);
+    const chaveUnica = buildExcelSealMatchKey(
+      localizacao,
+      poligonal,
+      numeroSelo,
+      knownAreaNames,
+    );
     if (!chaveUnica) continue;
 
     const seloId = findBestSeloId(row, selos);

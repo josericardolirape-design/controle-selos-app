@@ -239,10 +239,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setRawParsedRows(parsed.rows);
 
       // Grava automaticamente Moradores + CPF (Dexie + Supabase) mesmo que todas as linhas de serviço já existam
+      const knownAreaNamesList = areas.map((a) => a.nome);
       const builtMoradores = buildMoradoresCpfFromExcelRows(
         parsed.rows,
         selosReferencia,
         "excel",
+        knownAreaNamesList,
       );
       let shouldRefreshApp = false;
 
@@ -427,8 +429,14 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   };
 
   const moradoresCpfItems = useMemo(
-    () => buildMoradoresCpfFromExcelRows(allRows, selosReferencia, "excel"),
-    [allRows, selosReferencia],
+    () =>
+      buildMoradoresCpfFromExcelRows(
+        allRows,
+        selosReferencia,
+        "excel",
+        areas.map((a) => a.nome),
+      ),
+    [allRows, areas, selosReferencia],
   );
 
   const moradoresWithCpfCount = useMemo(
