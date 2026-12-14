@@ -1116,12 +1116,23 @@ function scoreSeloForPdf(
 
   // Trava anticonflito rigorosa quando o PDF traz nome explícito do proprietário (>= 2 palavras) e NÃO houve confirmação por CPF exato
   if (!exactCpfMatch && hasExplicitOwner && titularTokens.length >= 2) {
+    const pdfLastTok = ownerCompareTokens[ownerCompareTokens.length - 1];
+    const titularLastTok = titularTokens[titularTokens.length - 1];
+    const sharesSurnameEdge =
+      ownerCompareTokens.length >= 2 &&
+      (ownerTokenMatches(pdfLastTok, titularTokens) ||
+        ownerTokenMatches(titularLastTok, ownerCompareTokens));
+    const matchesAlmostFullTitular =
+      titularMatchedCount >= 3 &&
+      titularMatchedCount >= titularTokens.length - 1 &&
+      ownerCompareTokens.length >= titularTokens.length - 1;
     const isIncompatibleOwner =
       !firstNamePresent ||
       titularMatchedCount === 0 ||
-      (titularMatchedCount === 1 && !firstAndLastMatch && !firstMatches);
+      (titularMatchedCount === 1 && !firstAndLastMatch && !firstMatches) ||
+      (ownerCompareTokens.length >= 2 && !sharesSurnameEdge && !matchesAlmostFullTitular);
     if (isIncompatibleOwner) {
-      // Nunca vincula PDF de um proprietário a outro selo apenas por sobrenomes comuns (ex.: Silva/Santos)
+      // Nunca vincula PDF de um proprietário a outro selo apenas por prenome composto ou sobrenomes comuns (ex.: Maria do Carmo da Penha vs Maria do Carmo Alves Adriano)
       return null;
     }
   }

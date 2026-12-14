@@ -28,8 +28,10 @@ import { getSupabaseClient } from "../../lib/supabaseClient";
 import {
   DEFAULT_GAS_URL,
   type DriveSeloPdfEntry,
+  type GasDriveTestResult,
   isValidGasUrl,
   listDriveSeloPdfs,
+  testGasDriveAccess,
 } from "../../services/checklistClient";
 import {
   MORADORES_CPF_SCHEMA_SQL,
@@ -248,6 +250,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [driveScanNeedsScriptUpdate, setDriveScanNeedsScriptUpdate] = useState(false);
   const [copiedGasScript, setCopiedGasScript] = useState(false);
   const [driveFolderUrl, setDriveFolderUrl] = useState<string | null>(null);
+  const [driveQuickTestBusy, setDriveQuickTestBusy] = useState(false);
+  const [driveQuickTestResult, setDriveQuickTestResult] = useState<GasDriveTestResult | null>(null);
   const [driveFilesFound, setDriveFilesFound] = useState<DriveSeloPdfEntry[]>([]);
   const [driveMatchResults, setDriveMatchResults] = useState<PdfBatchMatchResult[]>([]);
   const [linkingDriveBusy, setLinkingDriveBusy] = useState(false);
@@ -1074,6 +1078,19 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     return { alreadyLinked, conflicts, unidentified, withVersions };
   }, [driveDocumentGroups]);
 
+  const handleQuickTestDrive = useCallback(async () => {
+    if (driveQuickTestBusy) return;
+    setDriveQuickTestBusy(true);
+    setDriveQuickTestResult(null);
+    try {
+      const targetGasUrl = (gasUrl || DEFAULT_GAS_URL).trim();
+      const res = await testGasDriveAccess(targetGasUrl, true);
+      setDriveQuickTestResult(res);
+    } finally {
+      setDriveQuickTestBusy(false);
+    }
+  }, [driveQuickTestBusy, gasUrl]);
+
   const handleScanGoogleDrivePdfs = async () => {
     if (driveScanLoading) return;
     setDriveScanError(null);
@@ -1871,11 +1888,65 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   </span>
                 </div>
                 {uploadSummary.needsDriveAuth && (
-                  <p className="text-xs font-medium text-red-800">
-                    Para liberar o Google Drive no Apps Script: abra o editor do Script, selecione a
-                    função <strong>autorizarDrive</strong> e clique em <strong>Executar</strong>,
-                    depois republique em <em>Gerenciar implantações &gt; Nova versão</em>.
-                  </p>
+                  <div className="mt-2 rounded-lg border border-red-200 bg-white/80 p-3 text-xs text-red-900 space-y-2">
+                    <div className="font-bold flex flex-wrap items-center justify-between gap-2">
+                      <span>Por que o Drive ainda bloqueou o envio:</span>
+                      <button
+                        type="button"
+                        onClick={() => void handleQuickTestDrive()}
+                        disabled={driveQuickTestBusy || !isOnline}
+                        className="px-2.5 py-1 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-800 text-[11px] font-bold inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${driveQuickTestBusy ? "animate-spin" : ""}`}
+                        />
+                        <span>
+                          {driveQuickTestBusy
+                            ? "Testando Drive..."
+                            : "Testar permissão do Drive nesta URL"}
+                        </span>
+                      </button>
+                    </div>
+                    {uploadSummary.driveErrorDetail && (
+                      <p className="text-[11px] font-mono bg-red-50 border border-red-200 rounded px-2 py-1 text-red-900 break-words">
+                        Detalhe do Apps Script: {uploadSummary.driveErrorDetail}
+                      </p>
+                    )}
+                    <ul className="list-disc pl-4 space-y-1 text-[11px] text-slate-700 leading-relaxed">
+                      <li>
+                        Em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>,
+                        verifique: <strong>Executar como: Eu</strong> e{" "}
+                        <strong>Quem pode acessar: Qualquer pessoa</strong>.
+                      </li>
+                      <li>
+                        Se clicou em <strong>Nova implantação</strong> em vez de editar a existente,
+                        foi gerada uma <strong>nova URL /exec</strong> — cole essa URL nova na
+                        seção <em>Apps Script</em> desta aba antes de reenviar.
+                      </li>
+                      <li>
+                        Ao editar a implantação existente, lembre de trocar{" "}
+                        <strong>Versão</strong> para <strong>Nova versão</strong> antes de clicar
+                        em <strong>Implantar</strong>, e execute <code>autorizarDrive</code> com a{" "}
+                        <strong>mesma conta Google</strong> dona da planilha.
+                      </li>
+                    </ul>
+                    {driveQuickTestResult && (
+                      <div
+                        className={`rounded-lg border px-2.5 py-2 text-[11px] font-medium ${
+                          driveQuickTestResult.ok
+                            ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                            : "border-red-300 bg-red-50 text-red-900"
+                        }`}
+                      >
+                        <div>{driveQuickTestResult.message}</div>
+                        {driveQuickTestResult.rawError && !driveQuickTestResult.ok && (
+                          <div className="mt-1 font-mono text-[10px] opacity-90 break-words">
+                            {driveQuickTestResult.rawError}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}

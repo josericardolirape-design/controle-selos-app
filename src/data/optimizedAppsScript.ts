@@ -275,6 +275,21 @@ function handleRequest_(route, method, params, payload) {
     }
   }
 
+  if (route === "/api/selos/test-drive") {
+    try {
+      return jsonResponse_(testDriveAccess_(Boolean(payload && payload.checkWrite)));
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Sem permissão para acessar o Google Drive.",
+          code: error.code || "drive_auth_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
@@ -2937,6 +2952,54 @@ function readServicosCatalogo_(spreadsheet) {
   return { ok: true, itens };
 }
 
+function findActiveChildFolder_(parent, folderName) {
+  const iter = parent ? parent.getFoldersByName(folderName) : DriveApp.getFoldersByName(folderName);
+  while (iter.hasNext()) {
+    const f = iter.next();
+    try {
+      if (!f.isTrashed()) return f;
+    } catch (_e) {
+      return f;
+    }
+  }
+  return null;
+}
+
+function getOrCreateRootPdfFolder_() {
+  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
+  const existing = findActiveChildFolder_(null, ROOT_FOLDER_NAME);
+  if (existing) return existing;
+  return DriveApp.createFolder(ROOT_FOLDER_NAME);
+}
+
+function testDriveAccess_(checkWrite) {
+  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
+  const existing = findActiveChildFolder_(null, ROOT_FOLDER_NAME);
+  if (!checkWrite) {
+    return {
+      ok: true,
+      writable: Boolean(existing),
+      folderFound: Boolean(existing),
+      folderName: ROOT_FOLDER_NAME,
+      message: existing
+        ? "Leitura do Google Drive autorizada!"
+        : "Google Drive autorizado (pasta raiz será criada no primeiro envio).",
+    };
+  }
+  const rootFolder = existing || DriveApp.createFolder(ROOT_FOLDER_NAME);
+  const probe = rootFolder.createFile(
+    Utilities.newBlob("ok", "text/plain", "_teste_permissao_drive.txt"),
+  );
+  probe.setTrashed(true);
+  return {
+    ok: true,
+    writable: true,
+    folderFound: true,
+    folderName: ROOT_FOLDER_NAME,
+    message: "Google Drive autorizado com leitura e gravação nesta implantação!",
+  };
+}
+
 function uploadSeloPdfToDrive_(payload) {
   const rawBase64 = String((payload && payload.base64Data) || "")
     .replace(/^data:[^;]+;base64,/i, "")
@@ -2969,15 +3032,17 @@ function uploadSeloPdfToDrive_(payload) {
     .trim();
   const safeName = origName.toLowerCase().endsWith(".pdf") ? origName : \`\${origName}.pdf\`;
 
-  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
-  const rootFolders = DriveApp.getFoldersByName(ROOT_FOLDER_NAME);
-  const rootFolder = rootFolders.hasNext()
-    ? rootFolders.next()
-    : DriveApp.createFolder(ROOT_FOLDER_NAME);
-  const locFolders = rootFolder.getFoldersByName(loc);
-  const targetFolder = locFolders.hasNext()
-    ? locFolders.next()
-    : rootFolder.createFolder(loc);
+  let rootFolder = getOrCreateRootPdfFolder_();
+  let targetFolder = findActiveChildFolder_(rootFolder, loc);
+  if (!targetFolder) {
+    try {
+      targetFolder = rootFolder.createFolder(loc);
+    } catch (_folderErr) {
+      // Se a pasta encontrada for somente leitura de outro usuário, cria uma pasta própria gravável
+      rootFolder = DriveApp.createFolder("Checklist de Obras - Laudos PDF");
+      targetFolder = rootFolder.createFolder(loc);
+    }
+  }
 
   const finalName = [selo, poly ? \`Poligonal \${poly}\` : "", safeName]
     .filter(Boolean)
@@ -3390,5 +3455,7 @@ function myFunction() {
 }
 
 function autorizarDrive() {
-  DriveApp.getFoldersByName("Checklist de Obras - Laudos PDF").hasNext();
+  const res = testDriveAccess_(true);
+  Logger.log(res.message);
+  return res;
 }`;

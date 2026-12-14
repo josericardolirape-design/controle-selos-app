@@ -11,10 +11,12 @@ import {
   X,
 } from "lucide-react";
 import {
+  type GasDriveTestResult,
   isAppsScriptVersionAtLeast,
   isValidGasUrl,
   parseAppsScriptSemver,
   testGasConnection,
+  testGasDriveAccess,
 } from "../../services/checklistClient";
 
 interface AppsScriptHelperCardProps {
@@ -37,6 +39,8 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
   const [copiedCode, setCopiedCode] = useState(false);
   const [customGasUrl, setCustomGasUrl] = useState(gasUrl);
   const [testingUrl, setTestingUrl] = useState(false);
+  const [testingDrive, setTestingDrive] = useState(false);
+  const [driveTestResult, setDriveTestResult] = useState<GasDriveTestResult | null>(null);
   const [detectedVersion, setDetectedVersion] = useState<string | null>(null);
   const [detectedIsUpToDate, setDetectedIsUpToDate] = useState<boolean | null>(null);
   const [showRawScript, setShowRawScript] = useState(false);
@@ -147,6 +151,32 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
     void handleTestOrSwitchUrl(gasUrl, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gasUrl]);
+
+  const handleTestDriveAccess = async () => {
+    const candidate = String(customGasUrl || gasUrl).trim();
+    if (!isValidGasUrl(candidate)) {
+      setDriveTestResult({
+        ok: false,
+        message: "URL /exec inválida. Cole a URL completa da implantação antes de testar.",
+      });
+      return;
+    }
+    if (!isOnline) {
+      setDriveTestResult({
+        ok: false,
+        message: "Conecte-se à internet para testar o acesso ao Google Drive.",
+      });
+      return;
+    }
+    setTestingDrive(true);
+    setDriveTestResult(null);
+    try {
+      const res = await testGasDriveAccess(candidate, true);
+      setDriveTestResult(res);
+    } finally {
+      setTestingDrive(false);
+    }
+  };
 
   const handleCopyScript = async () => {
     const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../../data/optimizedAppsScript");
@@ -288,6 +318,16 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
 
         <button
           type="button"
+          onClick={() => void handleTestDriveAccess()}
+          disabled={testingDrive || !isOnline}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${testingDrive ? "animate-spin" : ""}`} />
+          <span>{testingDrive ? "Testando Drive..." : "Testar permissão do Drive"}</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => void handleCopyScript()}
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
@@ -312,6 +352,31 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           {showRawScript ? "Ocultar código" : "Ver código modelo"}
         </button>
       </div>
+
+      {driveTestResult && (
+        <div
+          className={`rounded-xl border px-3.5 py-2.5 text-xs space-y-1.5 ${
+            driveTestResult.ok
+              ? "bg-emerald-50 border-emerald-200 text-emerald-950"
+              : "bg-red-50 border-red-200 text-red-950"
+          }`}
+        >
+          <p className="font-bold">{driveTestResult.message}</p>
+          {!driveTestResult.ok && (
+            <ul className="list-disc pl-4 text-[11px] space-y-0.5 text-red-900">
+              <li>
+                No editor do Apps Script: clique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>.
+              </li>
+              <li>
+                Confirme: <strong>Executar como: Eu</strong> e <strong>Quem pode acessar: Qualquer pessoa</strong>, e mude <strong>Versão</strong> para <strong>Nova versão</strong> antes de clicar em <strong>Implantar</strong>.
+              </li>
+              <li>
+                Se você clicou em <em>Nova implantação</em>, copie a nova URL <code className="font-mono-tabular">/exec</code> gerada e cole abaixo.
+              </li>
+            </ul>
+          )}
+        </div>
+      )}
 
       {showRawScript && (
         <div className="space-y-1.5 pt-1">

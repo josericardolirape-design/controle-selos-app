@@ -40,11 +40,27 @@ export interface PdfBatchUploadSummary {
   errorCount: number;
   aborted: boolean;
   needsDriveAuth: boolean;
+  driveErrorDetail?: string;
 }
 
-function formatDriveUploadError(err: unknown): { message: string; needsDriveAuth: boolean } {
+function formatDriveUploadError(err: unknown): {
+  message: string;
+  needsDriveAuth: boolean;
+  rawDetail?: string;
+} {
   const raw = err instanceof Error ? err.message : String(err || "Erro ao enviar PDF.");
   const lower = raw.toLowerCase();
+  const errCode = String((err as { code?: unknown })?.code || "");
+
+  if (errCode === "gas_auth_required") {
+    return {
+      message:
+        "A implantação do Apps Script pediu login. Configure 'Executar como: Eu' e 'Quem pode acessar: Qualquer pessoa' em Gerenciar implantações > Editar > Nova versão.",
+      needsDriveAuth: true,
+      rawDetail: raw,
+    };
+  }
+
   if (
     lower.includes("driveapp") ||
     lower.includes("permission") ||
@@ -54,8 +70,9 @@ function formatDriveUploadError(err: unknown): { message: string; needsDriveAuth
   ) {
     return {
       message:
-        "Apps Script sem permissão para o Google Drive. Execute a função 'autorizarDrive' no editor do Apps Script e publique uma nova versão.",
+        `Apps Script sem permissão de gravação no Google Drive (${raw}). Confirme 'Executar como: Eu', execute 'autorizarDrive' com a conta dona da planilha e republique em Gerenciar implantações > Editar > Nova versão (ou atualize a URL /exec se gerou uma Nova implantação).`,
       needsDriveAuth: true,
+      rawDetail: raw,
     };
   }
   return {
@@ -94,12 +111,14 @@ export async function executeSequentialPdfBatchUpload(params: {
   let errorCount = 0;
   let aborted = false;
   let needsDriveAuth = false;
+  let driveErrorDetail: string | undefined;
+  let consecutiveDriveAuthErrors = 0;
   const processedTargetSeloIds = new Set<string>();
   const resolvedSeloByTempId = new Map<string, SeloItem>();
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
-    if (shouldAbort && shouldAbort()) {
+    if ((shouldAbort && shouldAbort()) || (consecutiveDriveAuthErrors >= 3 && uploadedCount === 0)) {
       aborted = true;
       onProgress?.({ id: item.id, status: "cancelado" }, i, items.length);
       continue;
@@ -253,6 +272,7 @@ export async function executeSequentialPdfBatchUpload(params: {
       }).catch(() => {});
 
       uploadedCount += 1;
+      consecutiveDriveAuthErrors = 0;
       onProgress?.(
         {
           id: item.id,
@@ -267,6 +287,12 @@ export async function executeSequentialPdfBatchUpload(params: {
       const formatted = formatDriveUploadError(err);
       if (formatted.needsDriveAuth) {
         needsDriveAuth = true;
+        consecutiveDriveAuthErrors += 1;
+        if (!driveErrorDetail && formatted.rawDetail) {
+          driveErrorDetail = formatted.rawDetail;
+        }
+      } else {
+        consecutiveDriveAuthErrors = 0;
       }
       onProgress?.(
         {
@@ -288,6 +314,7 @@ export async function executeSequentialPdfBatchUpload(params: {
     errorCount,
     aborted,
     needsDriveAuth,
+    driveErrorDetail,
   };
 }
 

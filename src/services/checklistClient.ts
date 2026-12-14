@@ -297,6 +297,7 @@ export class GasApiError extends Error {
 }
 
 const GAS_TIMEOUT_MS = 55_000;
+const GAS_PDF_UPLOAD_TIMEOUT_MS = 180_000;
 
 function parseJsonSafe(text: string): Record<string, unknown> | null {
   try {
@@ -340,9 +341,10 @@ async function fetchDirectGas(
   url: string,
   init: RequestInit,
   fallbackMessage: string,
+  timeoutMs = GAS_TIMEOUT_MS,
 ): Promise<Record<string, unknown>> {
   const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), GAS_TIMEOUT_MS);
+  const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(url, {
@@ -395,6 +397,7 @@ export async function gasPost<T>(
   method: "POST" | "PATCH" | "DELETE",
   payload: Record<string, unknown>,
   gasUrl?: string,
+  timeoutMs = GAS_TIMEOUT_MS,
 ): Promise<T> {
   const effectiveUrl = (gasUrl ?? getStoredGasUrl()).trim() || DEFAULT_GAS_URL;
   const serialized = JSON.stringify({ route, method, payload });
@@ -407,6 +410,7 @@ export async function gasPost<T>(
       body: serialized,
     },
     "Erro ao gravar na planilha.",
+    timeoutMs,
   );
   return data as T;
 }
@@ -885,29 +889,46 @@ export async function uploadSeloPdfToDrive(
     );
   }
   const base64Data = await readFileAsBase64(params.file);
-  const res = await gasPost<{
-    ok: true;
-    fileId: string;
-    fileUrl: string;
-    fileName: string;
-  }>(
-    "/api/selos/upload-pdf",
-    "POST",
-    {
-      fileName: params.file.name,
-      base64Data,
-      localizacao: params.localizacao,
-      poligonal: params.poligonal,
-      numeroSelo: params.numeroSelo,
-      replaceExisting: params.replaceExisting !== false,
-    },
-    gasUrl,
-  );
-  return {
-    fileId: res.fileId,
-    fileUrl: res.fileUrl,
-    fileName: res.fileName,
+  const bodyPayload = {
+    fileName: params.file.name,
+    base64Data,
+    localizacao: params.localizacao,
+    poligonal: params.poligonal,
+    numeroSelo: params.numeroSelo,
+    replaceExisting: params.replaceExisting !== false,
   };
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await gasPost<{
+        ok: true;
+        fileId: string;
+        fileUrl: string;
+        fileName: string;
+      }>(
+        "/api/selos/upload-pdf",
+        "POST",
+        bodyPayload,
+        gasUrl,
+        GAS_PDF_UPLOAD_TIMEOUT_MS,
+      );
+      return {
+        fileId: res.fileId,
+        fileUrl: res.fileUrl,
+        fileName: res.fileName,
+      };
+    } catch (err) {
+      lastErr = err;
+      const code = err instanceof GasApiError ? err.code : "";
+      const transient = code === "gas_timeout" || code === "gas_network_error";
+      if (!transient || attempt >= 1) {
+        throw err;
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
+    }
+  }
+  throw lastErr;
 }
 
 export interface DriveSeloPdfEntry {
@@ -938,3 +959,102 @@ export async function listDriveSeloPdfs(
     gasUrl,
   );
 }
+
+export interface GasDriveTestResult {
+  ok: boolean;
+  needsDriveAuth?: boolean;
+  needsWebAppConfig?: boolean;
+  folderFound?: boolean;
+  totalFiles?: number;
+  rawError?: string;
+  message: string;
+}
+
+export async function testGasDriveAccess(
+  gasUrl?: string,
+  checkWrite = true,
+): Promise<GasDriveTestResult> {
+  try {
+    const res = await gasPost<{
+      ok: true;
+      writable?: boolean;
+      folderFound?: boolean;
+      folderName?: string;
+      message?: string;
+    }>(
+      "/api/selos/test-drive",
+      "POST",
+      { checkWrite },
+      gasUrl,
+    );
+    return {
+      ok: true,
+      folderFound: Boolean(res.folderFound),
+      message:
+        res.message ||
+        "Google Drive autorizado e pronto para receber PDFs nesta implantação!",
+    };
+  } catch (err) {
+    const code = err instanceof GasApiError ? err.code : "";
+    const msg = err instanceof Error ? err.message : String(err || "");
+
+    // Fallback para scripts v2.11–v2.13 que ainda não têm a rota /api/selos/test-drive
+    if (code === "not_found" || code === "route_not_found") {
+      try {
+        const listRes = await listDriveSeloPdfs(gasUrl);
+        return {
+          ok: true,
+          folderFound: listRes.folderFound,
+          totalFiles: listRes.totalFiles ?? listRes.files.length,
+          message: listRes.folderFound
+            ? `Conexão com o Google Drive ativa! Pasta encontrada com ${listRes.totalFiles ?? listRes.files.length} PDF(s).`
+            : "Acesso ao Google Drive ativo nesta URL! A pasta será criada ao enviar o primeiro PDF.",
+        };
+      } catch (listErr) {
+        const listMsg =
+          listErr instanceof Error ? listErr.message : String(listErr || "");
+        const listCode = listErr instanceof GasApiError ? listErr.code : "";
+        const lower = listMsg.toLowerCase();
+        const isAuthHtml = listCode === "gas_auth_required";
+        const isDrivePerm =
+          lower.includes("driveapp") ||
+          lower.includes("permission") ||
+          lower.includes("permiss") ||
+          lower.includes("authorization") ||
+          lower.includes("autoriza");
+        return {
+          ok: false,
+          needsWebAppConfig: isAuthHtml,
+          needsDriveAuth: isDrivePerm,
+          rawError: listMsg,
+          message: isAuthHtml
+            ? "A URL conectada pediu login do Google. Na implantação do Apps Script, configure 'Executar como: Eu' e 'Quem pode acessar: Qualquer pessoa'."
+            : isDrivePerm
+              ? `A implantação atual nesta URL ainda está sem permissão do Drive (${listMsg}). Se você já executou 'autorizarDrive', publique em 'Gerenciar implantações > Editar > Nova versão' (ou cole aqui a nova URL /exec gerada).`
+              : `Falha ao testar o Google Drive nesta URL: ${listMsg}`,
+        };
+      }
+    }
+
+    const lower = msg.toLowerCase();
+    const isAuthHtml = code === "gas_auth_required";
+    const isDrivePerm =
+      lower.includes("driveapp") ||
+      lower.includes("permission") ||
+      lower.includes("permiss") ||
+      lower.includes("authorization") ||
+      lower.includes("autoriza");
+    return {
+      ok: false,
+      needsWebAppConfig: isAuthHtml,
+      needsDriveAuth: isDrivePerm,
+      rawError: msg,
+      message: isAuthHtml
+        ? "A URL conectada pediu login do Google. Na implantação do Apps Script, configure 'Executar como: Eu' e 'Quem pode acessar: Qualquer pessoa'."
+        : isDrivePerm
+          ? `Esta URL ainda está sem permissão do Drive (${msg}). Confirme 'Executar como: Eu', execute 'autorizarDrive' e republique em 'Gerenciar implantações > Editar > Nova versão' (ou atualize a URL /exec aqui).`
+          : `Falha ao testar o Google Drive nesta URL: ${msg}`,
+    };
+  }
+}
+

@@ -125,4 +125,38 @@ describe("Desambiguação de PDFs repetidos por CPF único (moradores_cpf)", () 
     expect(result[0].matchedSelo?.id).toBe("selo-du1-a01");
     expect(result[0].matchedCpf).toBe("096.414.074-81");
   });
+
+  it("bloqueia falso positivo entre homônimas parciais com prenome composto diferente (Maria do Carmo da Penha != Maria do Carmo Alves Adriano)", () => {
+    const e01 = makeSelo("selo-mus-e01", "E01", "Mustardinha", "1");
+    const moradores: MoradorCpfItem[] = [
+      {
+        id: "m-e01",
+        selo_id: e01.id,
+        localizacao: "Mustardinha",
+        poligonal: "1",
+        numero_selo: "E01",
+        proprietario: "Maria do Carmo Alves Adriano",
+        cpf: "",
+        cpf_digits: "",
+        chave_unica: "mustardinha::1::e01",
+        origem: "excel",
+      },
+    ];
+
+    const result = matchPdfBatchToSelos({
+      files: [
+        {
+          id: "pdf-penha",
+          fileName: "QA_U02_LE_83549137400_Maria_do_Carmo_da_Penha.pdf",
+        },
+      ],
+      selos: [e01],
+      servicos: [],
+      moradoresCpf: moradores,
+    });
+
+    expect(result).toHaveLength(1);
+    expect(result[0].status).toBe("unmatched");
+    expect(result[0].matchedSelo).toBeNull();
+  });
 });
