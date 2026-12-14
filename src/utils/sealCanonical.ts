@@ -1,5 +1,6 @@
 import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
 import type { SeloItem, ServicoSeloItem } from "../types/checklist";
+import { extractPolyCore } from "./acompanhamentoSelosBatch";
 
 export type SealCanonicalStyle = "pad2" | "strip0";
 
@@ -129,9 +130,8 @@ export function auditSealDuplicatesAndFormatting(params: {
   const servicosBySeloId = new Map<string, ServicoSeloItem[]>();
 
   for (const row of params.servicos) {
-    const k = `${normalizeArea(row.localizacaoTratada || row.colunaG || "")}::${normalizeText(
-      row.poligonalTratada || "",
-    )}::${normalizeSeal(row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`)}`;
+    const polyCore = extractPolyCore(row.poligonalTratada || "") || normalizeText(row.poligonalTratada || "");
+    const k = `${normalizeArea(row.localizacaoTratada || row.colunaG || "")}::${polyCore}::${normalizeSeal(row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`)}`;
     const list = servicosByCompositeKey.get(k) || [];
     list.push(row);
     servicosByCompositeKey.set(k, list);
@@ -147,7 +147,8 @@ export function auditSealDuplicatesAndFormatting(params: {
   for (const s of activeSelos) {
     const sealKey = normalizeSeal(s.numero_selo);
     if (!sealKey) continue;
-    const key = `${normalizeArea(s.localizacao)}::${normalizeText(s.poligonal)}::${sealKey}`;
+    const polyCore = extractPolyCore(s.poligonal || "") || normalizeText(s.poligonal || "");
+    const key = `${normalizeArea(s.localizacao)}::${polyCore}::${sealKey}`;
     const arr = groupsMap.get(key) || [];
     arr.push(s);
     groupsMap.set(key, arr);

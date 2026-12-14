@@ -152,17 +152,26 @@ export function computeSelosOrcamentoResumo(params: {
   for (const s of params.selos) {
     if (s.deleted_at) continue;
     if (s.id) seloById.set(s.id, s);
-    const locKey = normalizeArea(s.localizacao);
+    const resolvedArea =
+      (s.area_id ? areaById.get(s.area_id) : undefined) ||
+      resolveAreaByLocationName(s.localizacao, params.areas, areaByKey);
     const polyCore = extractPolyCore(s.poligonal) || normalizeText(s.poligonal);
     const sealKey = normalizeSeal(s.numero_selo);
-    if (locKey && sealKey) {
-      seloByKey.set(`${locKey}::${polyCore}::${sealKey}`, s);
-      const lsKey = `${locKey}::${sealKey}`;
-      const list = seloByLocAndSeal.get(lsKey) || [];
-      list.push(s);
-      seloByLocAndSeal.set(lsKey, list);
-    }
+    const locKeys = Array.from(
+      new Set(
+        [normalizeArea(s.localizacao), resolvedArea ? normalizeArea(resolvedArea.nome) : ""].filter(
+          Boolean,
+        ),
+      ),
+    );
     if (sealKey) {
+      for (const locKey of locKeys) {
+        seloByKey.set(`${locKey}::${polyCore}::${sealKey}`, s);
+        const lsKey = `${locKey}::${sealKey}`;
+        const list = seloByLocAndSeal.get(lsKey) || [];
+        if (!list.includes(s)) list.push(s);
+        seloByLocAndSeal.set(lsKey, list);
+      }
       const sList = seloBySealOnly.get(sealKey) || [];
       sList.push(s);
       seloBySealOnly.set(sealKey, sList);
@@ -277,19 +286,23 @@ export function computeSelosOrcamentoResumo(params: {
     const area = findAreaForLocOrSelo(locRaw, matchedSelo) || preArea;
     const resolvedLoc = area?.nome || matchedSelo?.localizacao || locRaw;
     const resolvedLocKey = normalizeArea(resolvedLoc);
+    const canonicalPolyCore =
+      extractPolyCore(polyRaw || matchedSelo?.poligonal || "") ||
+      normalizeText(polyRaw || matchedSelo?.poligonal || "");
+    const canonicalSealKey = normalizeSeal(matchedSelo?.numero_selo || seloRaw);
     const comp = area?.construtora || "Sem construtora";
 
     if (targetComp && normalizeText(comp) !== targetComp) continue;
     if (targetLoc && resolvedLocKey !== targetLoc) continue;
 
-    const key = `${resolvedLocKey}::${polyCore}::${sealKey}`;
+    const key = `${resolvedLocKey}::${canonicalPolyCore}::${canonicalSealKey}`;
     let entry = groups.get(key);
     if (!entry) {
       entry = {
         key,
-        numeroSelo: seloRaw || matchedSelo?.numero_selo || "Selo",
+        numeroSelo: matchedSelo?.numero_selo || seloRaw || "Selo",
         localizacao: resolvedLoc,
-        poligonal: polyRaw || matchedSelo?.poligonal || "",
+        poligonal: matchedSelo?.poligonal || polyRaw || "",
         construtora: comp,
         proprietario: String(item.proprietario || "").trim(),
         status: matchedSelo?.status ?? null,

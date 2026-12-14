@@ -1,13 +1,16 @@
 import {
   normalizeArea,
-  normalizeSeal,
-  normalizeText,
   parseMoneyValue,
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
-import { resolveAreaByLocationName } from "./executiveAnalytics";
 import { parseFlexibleExcelNumber } from "./excelServicosBatch";
-import { deriveUnitPriceFromRow, getItemQtdPrevista, getItemValorFinal } from "./servicosGroup";
+import {
+  createCanonicalSealLookupIndex,
+  deriveUnitPriceFromRow,
+  getItemQtdPrevista,
+  getItemValorFinal,
+  resolveCanonicalServicoSeal,
+} from "./servicosGroup";
 
 export const SELO_TETO_ORCAMENTO = 16200;
 
@@ -452,19 +455,10 @@ export function buildSelosFinancialSummaries(params: {
   teto?: number;
 }): SeloOrcamentoDetalhado[] {
   const teto = params.teto ?? SELO_TETO_ORCAMENTO;
-  const areas = params.areas ?? [];
-  const selosRef = (params.selosReferencia ?? []).filter((s) => !s.deleted_at);
-
-  const areaByKey = new Map<string, AreaItem>();
-  for (const a of areas) {
-    areaByKey.set(normalizeArea(a.nome), a);
-  }
-
-  const seloByCompositeKey = new Map<string, SeloItem>();
-  for (const s of selosRef) {
-    const k = `${normalizeArea(s.localizacao)}::${normalizeText(s.poligonal)}::${normalizeSeal(s.numero_selo)}`;
-    seloByCompositeKey.set(k, s);
-  }
+  const sealIndex = createCanonicalSealLookupIndex(
+    params.areas ?? [],
+    params.selosReferencia ?? [],
+  );
 
   const map = new Map<
     string,
@@ -493,35 +487,19 @@ export function buildSelosFinancialSummaries(params: {
   >();
 
   for (const row of params.servicos) {
-    const loc = String(row.localizacaoTratada || row.colunaG || "").trim();
-    const poly = String(row.poligonalTratada || "").trim();
-    const numSelo = String(
-      row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`,
-    ).trim();
-    const key = `${normalizeArea(loc)}::${normalizeText(poly)}::${normalizeSeal(numSelo)}`;
+    const resolved = resolveCanonicalServicoSeal(row, sealIndex);
+    const key = resolved.key;
 
     let entry = map.get(key);
     if (!entry) {
-      const matchedSelo =
-        row.seloAbaSelos ||
-        seloByCompositeKey.get(key) ||
-        selosRef.find(
-          (s) =>
-            normalizeArea(s.localizacao) === normalizeArea(loc) &&
-            normalizeSeal(s.numero_selo) === normalizeSeal(numSelo) &&
-            (!poly || !s.poligonal || normalizeText(s.poligonal) === normalizeText(poly)),
-        ) ||
-        null;
-      const resolvedLoc = loc || matchedSelo?.localizacao || "Sem localização";
-      const matchedArea = resolveAreaByLocationName(resolvedLoc, areas, areaByKey);
       entry = {
         key,
-        numeroSelo: matchedSelo?.numero_selo || numSelo || "Sem selo",
-        localizacao: matchedArea?.nome || resolvedLoc,
-        poligonal: poly || matchedSelo?.poligonal || "-",
-        construtora: matchedArea?.construtora || "Sem construtora",
+        numeroSelo: resolved.numeroSelo,
+        localizacao: resolved.localizacao,
+        poligonal: resolved.poligonal,
+        construtora: resolved.construtora,
         proprietario: String(row.proprietario || "").trim(),
-        status: matchedSelo?.status ?? null,
+        status: resolved.matchedSelo?.status ?? null,
         qtdItensOriginais: 0,
         qtdItensAdicionadosApp: 0,
         qtdItensAlterados: 0,

@@ -50,6 +50,38 @@ function normalizeSeloCompositeKey(localizacao: string, poligonal: string, numer
   return `${normalizeArea(localizacao)}::${polyCore}::${normalizeSeal(numeroSelo)}`;
 }
 
+function matchLocFlexibleSheet(locA: string, locB: string): boolean {
+  const a = normalizeArea(locA);
+  const b = normalizeArea(locB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a.length >= 4 && b.includes(a)) return true;
+  if (b.length >= 4 && a.includes(b)) return true;
+  return false;
+}
+
+interface SealSpec {
+  loc: string;
+  polyCore: string;
+  sealNorm: string;
+}
+
+function matchesAnyExcelSealSpec(
+  loc: string,
+  poligonal: string,
+  numeroSelo: string,
+  specs: SealSpec[],
+): boolean {
+  const sealNorm = normalizeSeal(numeroSelo);
+  if (!sealNorm) return false;
+  const polyCore = extractPolyCore(poligonal) || normalizeText(poligonal);
+  return specs.some((sp) => {
+    if (sp.sealNorm !== sealNorm) return false;
+    if (sp.polyCore && polyCore && sp.polyCore !== polyCore) return false;
+    return matchLocFlexibleSheet(loc, sp.loc);
+  });
+}
+
 function isExcelPriorityDbRow(row: {
   legacy_row_number?: number | null;
   proprietario_coluna?: string | null;
@@ -599,6 +631,7 @@ export async function importFromGoogleSheetsBackup(params: {
   const importedServicos: ServicoSeloItem[] = [];
   if (!params.skipServicosSelos) {
     const excelManagedSealKeys = new Set<string>();
+    const excelManagedSealSpecs: SealSpec[] = [];
     const excelManagedSeloIds = new Set<string>();
     const existingByLegacyRow = new Map<number, { adicao: number; supressao: number; id: string }>();
 
@@ -635,6 +668,11 @@ export async function importFromGoogleSheetsBackup(params: {
             const poly = String(r.poligonal_tratada || "");
             if (loc && sNum) {
               excelManagedSealKeys.add(normalizeSeloCompositeKey(loc, poly, sNum));
+              excelManagedSealSpecs.push({
+                loc,
+                polyCore: extractPolyCore(poly) || normalizeText(poly),
+                sealNorm: normalizeSeal(sNum),
+              });
             }
           }
         }
@@ -665,20 +703,27 @@ export async function importFromGoogleSheetsBackup(params: {
           seenRowNumbers.add(item.rowNumber);
 
           const sealNum = item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`;
-          const itemCompKey = normalizeSeloCompositeKey(
-            item.localizacaoTratada || loc,
-            item.poligonalTratada || "",
-            sealNum,
-          );
+          const itemLoc = item.localizacaoTratada || loc;
+          const itemPoly = item.poligonalTratada || "";
+          const itemCompKey = normalizeSeloCompositeKey(itemLoc, itemPoly, sealNum);
 
-          const matchedSelo = importedSelos.find(
-            (s) => normalizeSeloCompositeKey(s.localizacao, s.poligonal, s.numero_selo) === itemCompKey,
-          );
+          const matchedSelo =
+            importedSelos.find(
+              (s) => normalizeSeloCompositeKey(s.localizacao, s.poligonal, s.numero_selo) === itemCompKey,
+            ) ||
+            importedSelos.find((s) => {
+              if (normalizeSeal(s.numero_selo) !== normalizeSeal(sealNum)) return false;
+              const sPoly = extractPolyCore(s.poligonal) || normalizeText(s.poligonal);
+              const iPoly = extractPolyCore(itemPoly) || normalizeText(itemPoly);
+              if (sPoly && iPoly && sPoly !== iPoly) return false;
+              return matchLocFlexibleSheet(s.localizacao, itemLoc);
+            });
 
           // Excel enviado pelo administrador tem prioridade absoluta sobre a Planilha Google
           if (
             (matchedSelo?.id && excelManagedSeloIds.has(matchedSelo.id)) ||
-            excelManagedSealKeys.has(itemCompKey)
+            excelManagedSealKeys.has(itemCompKey) ||
+            matchesAnyExcelSealSpec(itemLoc, itemPoly, sealNum, excelManagedSealSpecs)
           ) {
             continue;
           }
@@ -816,6 +861,7 @@ export async function syncColunaWFromGoogleSheets(params: {
   // mantêm prioridade total do Excel: não consultamos nem misturamos linhas antigas da Planilha Google.
   const excelPrioritySeloIds = new Set<string>();
   const excelPriorityCompKeys = new Set<string>();
+  const excelPrioritySpecs: SealSpec[] = [];
   for (const row of allServicos) {
     if (
       isExcelPriorityDbRow({
@@ -830,6 +876,12 @@ export async function syncColunaWFromGoogleSheets(params: {
         excelPriorityCompKeys.add(
           normalizeSeloCompositeKey(row.localizacaoTratada, row.poligonalTratada || "", seloNum),
         );
+        excelPrioritySpecs.push({
+          loc: row.localizacaoTratada,
+          polyCore:
+            extractPolyCore(row.poligonalTratada || "") || normalizeText(row.poligonalTratada || ""),
+          sealNorm: normalizeSeal(seloNum),
+        });
       }
     }
   }
@@ -843,7 +895,13 @@ export async function syncColunaWFromGoogleSheets(params: {
     if (s.id) selosById.set(s.id, s);
     if (!s.localizacao.trim() || !s.numero_selo.trim()) continue;
     const compKey = normalizeSeloCompositeKey(s.localizacao, s.poligonal, s.numero_selo);
-    if (excelPrioritySeloIds.has(s.id) || excelPriorityCompKeys.has(compKey)) continue;
+    if (
+      excelPrioritySeloIds.has(s.id) ||
+      excelPriorityCompKeys.has(compKey) ||
+      matchesAnyExcelSealSpec(s.localizacao, s.poligonal, s.numero_selo, excelPrioritySpecs)
+    ) {
+      continue;
+    }
     const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
     if (!targetMap.has(key)) {
       targetMap.set(key, {
@@ -864,7 +922,8 @@ export async function syncColunaWFromGoogleSheets(params: {
     const compKey = normalizeSeloCompositeKey(loc, poly, seloNum);
     if (
       (row.selo_id && excelPrioritySeloIds.has(row.selo_id)) ||
-      excelPriorityCompKeys.has(compKey)
+      excelPriorityCompKeys.has(compKey) ||
+      matchesAnyExcelSealSpec(loc, poly, seloNum, excelPrioritySpecs)
     ) {
       continue;
     }

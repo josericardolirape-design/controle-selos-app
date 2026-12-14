@@ -64,7 +64,7 @@ interface ExcelBatchImportTabProps {
   selosReferencia: SeloItem[];
   areas?: AreaItem[];
   poligonaisPorArea?: Record<string, string[]>;
-  onBatchSyncComplete?: () => Promise<void> | void;
+  onBatchSyncComplete?: (forceFullServicosPull?: boolean) => Promise<void> | void;
   onGoToPdfUpload?: () => void;
 }
 
@@ -137,6 +137,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     const classified = classifyBatchDuplicates(rawParsedRows, existingSources, {
       ignoreLegacySheetRows: priorizarExcel,
       replaceExistingExcelOnUploadedSeals: substituirExcelAnterior,
+      knownAreaNames: areas.map((a) => a.nome),
     });
     setAllRows(classified.rows);
     setNovosRows(classified.novos);
@@ -144,7 +145,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setDupLoteRows(classified.duplicadosLote);
     setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
     setPreviewPage(1);
-  }, [existingSources, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
+  }, [areas, existingSources, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -274,10 +275,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       }
 
       let finishedAutoSync = false;
+      let forceFullPull = false;
       if (autoSyncOnDrop) {
         const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
           ignoreLegacySheetRows: priorizarExcel,
           replaceExistingExcelOnUploadedSeals: substituirExcelAnterior,
+          knownAreaNames: areas.map((a) => a.nome),
         });
 
         if (isOnline && supabase && classified.novos.length > 0) {
@@ -309,7 +312,16 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             } else {
               finishedAutoSync = true;
             }
-            if (autoSyncRes.insertedCount > 0) shouldRefreshApp = true;
+            if (autoSyncRes.replacedLegacyCount > 0) {
+              forceFullPull = true;
+            }
+            if (
+              autoSyncRes.insertedCount > 0 ||
+              autoSyncRes.replacedLegacyCount > 0 ||
+              autoSyncRes.preservedMeasurementsCount > 0
+            ) {
+              shouldRefreshApp = true;
+            }
           } catch (err) {
             setSyncError(
               err instanceof Error ? err.message : "Falha ao enviar serviços automaticamente.",
@@ -342,7 +354,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       }
 
       if (shouldRefreshApp) {
-        await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+        await Promise.all([
+          refreshStorageCapacity(),
+          Promise.resolve(onBatchSyncComplete?.(forceFullPull)),
+        ]);
       }
 
       setPhase(finishedAutoSync ? "done" : "ready");
@@ -516,7 +531,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setPhase("done");
       setProgressPct(100);
       setProgressText("");
-      await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
+      await Promise.all([
+        refreshStorageCapacity(),
+        Promise.resolve(onBatchSyncComplete?.(res.replacedLegacyCount > 0)),
+      ]);
     } catch (err) {
       setSyncError(
         err instanceof Error ? err.message : "Falha ao enviar serviços para o Supabase.",

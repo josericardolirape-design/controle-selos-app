@@ -41,7 +41,12 @@ import {
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
 } from "../utils/executiveAnalytics";
-import { buildPrazosPdf, buildTetoOrcamentoPdf } from "../utils/resumoPdf";
+import {
+  buildPrazosPdf,
+  buildResumoPdf,
+  buildTetoOrcamentoPdf,
+  groupSealsByLocationAlpha,
+} from "../utils/resumoPdf";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
 import {
   buildServicosSelosWorkbookBytes,
@@ -4701,7 +4706,105 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(isAppsScriptVersionAtLeast("2.8", 2, 11)).toBe(false);
     expect(isAppsScriptVersionAtLeast("", 2, 11)).toBe(false);
   });
+
+  it("agrupa selos por localização em ordem alfabética A-Z e gera PDF com Selos em Andamento antes dos Finalizados", async () => {
+    const grouped = groupSealsByLocationAlpha([
+      { localizacao: "Vila Arraes", poligonal: "2", numero_selo: "C12" },
+      { localizacao: "Alto da bica - Passarinho", poligonal: "2", numero_selo: "H11" },
+      { localizacao: "Vila Arraes", poligonal: "2", numero_selo: "A01" },
+      { localizacao: "Mustardinha", poligonal: "1", numero_selo: "H06" },
+      { localizacao: "alto da bica - passarinho", poligonal: "2", numero_selo: "A13" },
+    ]);
+
+    expect(grouped.map((g) => g.localizacao)).toEqual([
+      "Alto da bica - Passarinho",
+      "Mustardinha",
+      "Vila Arraes",
+    ]);
+    expect(grouped[0].items.map((i) => i.numero_selo)).toEqual(["A13", "H11"]);
+    expect(grouped[2].items.map((i) => i.numero_selo)).toEqual(["A01", "C12"]);
+
+    const { blob, filename } = buildResumoPdf({
+      data: {
+        ok: true,
+        resumo: {
+          inicio: "2026-11-01",
+          fim: "2026-12-13",
+          finalizados: 2,
+          total_selos: 4,
+          percentual_executado: 50,
+          visitorias: 10,
+          media_efetivo: 8,
+          soma_efetivo: 80,
+          produtividade: 0.2,
+          tempo_medio_execucao: 20,
+          total_localizacoes: 2,
+        },
+        resumo_construtoras: [],
+        finalizados: [
+          {
+            numero_selo: "C12",
+            construtora: "Elite",
+            localizacao: "Vila Arraes",
+            poligonal: "2",
+            data_inicio: "2026-11-19",
+            data_fim: "2026-11-30",
+            duracao_dias: 11,
+          },
+          {
+            numero_selo: "H11",
+            construtora: "Elite",
+            localizacao: "Alto da bica - Passarinho",
+            poligonal: "2",
+            data_inicio: "2026-10-16",
+            data_fim: "2026-12-07",
+            duracao_dias: 52,
+          },
+        ],
+      },
+      localizacoes: [
+        {
+          localizacao: "Alto da bica - Passarinho",
+          construtora: "Elite",
+          finalizados: 1,
+          emAndamento: 1,
+          mediaDias: 52,
+          poligonais: ["2"],
+        },
+      ],
+      emAndamento: [
+        {
+          numero_selo: "B04",
+          construtora: "Elite",
+          localizacao: "Vila Arraes",
+          poligonal: "2",
+          data_inicio: "2026-12-01",
+          dias_em_andamento: 12,
+        },
+        {
+          numero_selo: "A02",
+          construtora: "Elite",
+          localizacao: "Alto da bica - Passarinho",
+          poligonal: "2",
+          data_inicio: "2026-12-05",
+          dias_em_andamento: 8,
+        },
+      ],
+      construtoraFiltro: "",
+      totalEmAndamento: 2,
+    });
+
+    expect(filename).toBe("resumo-checklist-2026-11-01-a-2026-12-13.pdf");
+    expect(blob.size).toBeGreaterThan(1000);
+    const pdfBuffer = await blob.arrayBuffer();
+    const pdfRawText = new TextDecoder("latin1").decode(pdfBuffer);
+    const emAndamentoIdx = pdfRawText.indexOf("Selos em Andamento");
+    const finalizadosIdx = pdfRawText.indexOf("Selos Finalizados");
+    expect(emAndamentoIdx).toBeGreaterThan(-1);
+    expect(finalizadosIdx).toBeGreaterThan(emAndamentoIdx);
+  });
 });
+
 
 
 

@@ -404,9 +404,9 @@ export default function App() {
   ]);
 
   const triggerSync = useCallback(
-    async (forceRetryAll = false) => {
+    async (forceRetryAll = false, forceFullServicosPull = false) => {
       lastAutoSyncMsRef.current = Date.now();
-      await syncEngine.syncNow({ forceRetryAll });
+      await syncEngine.syncNow({ forceRetryAll, forceFullServicosPull });
       await refreshFromDexie();
     },
     [syncEngine, refreshFromDexie],
@@ -1023,7 +1023,9 @@ export default function App() {
                   }))
                 }
                 onCreateCadastro={handleCreateCadastro}
-                onMigrationComplete={() => triggerSync(false)}
+                onMigrationComplete={(forceFullServicosPull) =>
+                  triggerSync(false, Boolean(forceFullServicosPull))
+                }
                 onSignOut={handleSignOut}
               />
             </Suspense>

@@ -85,15 +85,78 @@ export interface ClassifyBatchOptions {
   ignoreLegacySheetRows?: boolean;
   /** Quando true, permite substituir também envios anteriores do Excel para os mesmos selos deste upload. */
   replaceExistingExcelOnUploadedSeals?: boolean;
+  /** Lista de áreas oficiais cadastradas para unificar aliases (ex.: "Alto da bica" -> "Alto da bica - Passarinho"). */
+  knownAreaNames?: string[];
+}
+
+export function resolveCanonicalAreaName(
+  locRaw: string,
+  knownAreaNames?: string[],
+): string {
+  const trimmed = String(locRaw || "").replace(/\s+/g, " ").trim();
+  if (!trimmed || !knownAreaNames || knownAreaNames.length === 0) return trimmed;
+
+  const knownMap = new Map<string, string>();
+  for (const name of knownAreaNames) {
+    const norm = normalizeArea(name);
+    if (norm && !knownMap.has(norm)) knownMap.set(norm, name);
+  }
+
+  const locKey = normalizeArea(trimmed);
+  if (!locKey) return trimmed;
+  const exact = knownMap.get(locKey);
+  if (exact) return exact;
+
+  const segments = trimmed
+    .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const segKey = normalizeArea(segments[i]);
+    if (!segKey) continue;
+    const matched = knownMap.get(segKey);
+    if (matched) return matched;
+  }
+
+  let bestName: string | undefined;
+  let bestScore = 0;
+  const candidateKeys = [
+    ...segments
+      .slice()
+      .reverse()
+      .map((s) => normalizeArea(s))
+      .filter((k) => k.length >= 4),
+    ...(locKey.length >= 4 ? [locKey] : []),
+  ];
+
+  for (const cand of candidateKeys) {
+    for (const areaName of knownAreaNames) {
+      const aNorm = normalizeArea(areaName);
+      if (!aNorm || aNorm.length < 4) continue;
+      if (aNorm === cand) return areaName;
+      if (aNorm.includes(cand) || cand.includes(aNorm)) {
+        const ratio = Math.min(aNorm.length, cand.length) / Math.max(aNorm.length, cand.length);
+        if (ratio >= 0.45 && ratio > bestScore) {
+          bestScore = ratio;
+          bestName = areaName;
+        }
+      }
+    }
+  }
+
+  return bestName || trimmed;
 }
 
 export function buildExcelSealMatchKey(
   localizacao: string,
   poligonal: string,
   selo: string,
+  knownAreaNames?: string[],
 ): string {
+  const canonicalLoc = resolveCanonicalAreaName(localizacao, knownAreaNames);
   const polyCore = extractPolyCore(poligonal) || normalizeText(poligonal);
-  return `${normalizeArea(localizacao)}::${polyCore}::${normalizeSeal(selo)}`;
+  return `${normalizeArea(canonicalLoc)}::${polyCore}::${normalizeSeal(selo)}`;
 }
 
 export function isLegacySheetSource(row: { legacy_row_number?: number | null }): boolean {
@@ -274,7 +337,7 @@ export function parseColunaGWithNucleo(
     return {
       rawG: originalTrimmed,
       poligonalTratada: poligonalG,
-      localizacaoTratada: localizacaoG || nucleoClean,
+      localizacaoTratada: resolveCanonicalAreaName(localizacaoG || nucleoClean, knownAreaNames),
     };
   }
 
@@ -282,27 +345,31 @@ export function parseColunaGWithNucleo(
     return {
       rawG: `${cleaned} — ${nucleoClean}`,
       poligonalTratada: cleaned,
-      localizacaoTratada: nucleoClean,
+      localizacaoTratada: resolveCanonicalAreaName(nucleoClean, knownAreaNames),
     };
   }
 
   return {
     rawG: originalTrimmed,
     poligonalTratada: "",
-    localizacaoTratada: cleaned || nucleoClean,
+    localizacaoTratada: resolveCanonicalAreaName(cleaned || nucleoClean, knownAreaNames),
   };
 }
 
-export function buildServicoBaseKey(params: {
-  localizacao: string;
-  poligonal: string;
-  selo: string;
-  tipoServico: string;
-  servico: string;
-  quantidade: number | null;
-}): string {
-  const locNorm = normalizeArea(params.localizacao);
-  const polyNorm = normalizeText(params.poligonal);
+export function buildServicoBaseKey(
+  params: {
+    localizacao: string;
+    poligonal: string;
+    selo: string;
+    tipoServico: string;
+    servico: string;
+    quantidade: number | null;
+  },
+  knownAreaNames?: string[],
+): string {
+  const canonicalLoc = resolveCanonicalAreaName(params.localizacao, knownAreaNames);
+  const locNorm = normalizeArea(canonicalLoc);
+  const polyNorm = extractPolyCore(params.poligonal) || normalizeText(params.poligonal);
   const seloNorm = normalizeSeal(params.selo);
   const tipoNorm = normalizeArea(params.tipoServico);
   const servNorm = normalizeArea(params.servico);
@@ -332,18 +399,24 @@ function extractQuantityFromExistingSource(row: ExistingServicoFingerprintSource
   return qNum;
 }
 
-export function extractBaseKeyFromExistingRow(row: ExistingServicoFingerprintSource): string {
+export function extractBaseKeyFromExistingRow(
+  row: ExistingServicoFingerprintSource,
+  knownAreaNames?: string[],
+): string {
   const seloMerged =
     String(row.selo_concatenado || "").trim() ||
     `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
-  return buildServicoBaseKey({
-    localizacao: String(row.localizacao_tratada || ""),
-    poligonal: String(row.poligonal_tratada || ""),
-    selo: seloMerged,
-    tipoServico: String(row.col_m_valor || ""),
-    servico: String(row.col_o_valor || ""),
-    quantidade: extractQuantityFromExistingSource(row),
-  });
+  return buildServicoBaseKey(
+    {
+      localizacao: String(row.localizacao_tratada || ""),
+      poligonal: String(row.poligonal_tratada || ""),
+      selo: seloMerged,
+      tipoServico: String(row.col_m_valor || ""),
+      servico: String(row.col_o_valor || ""),
+      quantidade: extractQuantityFromExistingSource(row),
+    },
+    knownAreaNames,
+  );
 }
 
 interface ColumnMap {
@@ -539,14 +612,17 @@ export function parseServicosRowsFromMatrix(
             : valorTotal;
     const logAlteracao = cleanCellString(getCell(cols.logAlteracao));
 
-    const baseKey = buildServicoBaseKey({
-      localizacao: parsedG.localizacaoTratada,
-      poligonal: parsedG.poligonalTratada,
-      selo: seloConcatenado,
-      tipoServico: tipoServico || "SERVIÇOS",
-      servico,
-      quantidade,
-    });
+    const baseKey = buildServicoBaseKey(
+      {
+        localizacao: parsedG.localizacaoTratada,
+        poligonal: parsedG.poligonalTratada,
+        selo: seloConcatenado,
+        tipoServico: tipoServico || "SERVIÇOS",
+        servico,
+        quantidade,
+      },
+      knownAreaNames,
+    );
 
     const nextOcc = (fileOccurrenceCounters.get(baseKey) ?? 0) + 1;
     fileOccurrenceCounters.set(baseKey, nextOcc);
@@ -603,14 +679,26 @@ export function classifyBatchDuplicates(
 } {
   const ignoreLegacy = Boolean(options?.ignoreLegacySheetRows);
   const replacePrevExcelOnSameSeals = Boolean(options?.replaceExistingExcelOnUploadedSeals);
+  const knownAreaNames = options?.knownAreaNames;
 
   const uploadedSealKeys = new Set<string>();
+  const uploadedSealSpecs: Array<{ seloNorm: string; polyCore: string; loc: string }> = [];
   if (replacePrevExcelOnSameSeals) {
     for (const row of parsedRows) {
       if (row.localizacaoTratada && row.seloConcatenado) {
         uploadedSealKeys.add(
-          buildExcelSealMatchKey(row.localizacaoTratada, row.poligonalTratada, row.seloConcatenado),
+          buildExcelSealMatchKey(
+            row.localizacaoTratada,
+            row.poligonalTratada,
+            row.seloConcatenado,
+            knownAreaNames,
+          ),
         );
+        uploadedSealSpecs.push({
+          seloNorm: normalizeSeal(row.seloConcatenado),
+          polyCore: extractPolyCore(row.poligonalTratada) || normalizeText(row.poligonalTratada),
+          loc: resolveCanonicalAreaName(row.localizacaoTratada, knownAreaNames),
+        });
       }
     }
   }
@@ -630,15 +718,35 @@ export function classifyBatchDuplicates(
         String(row.localizacao_tratada || ""),
         String(row.poligonal_tratada || ""),
         seloMerged,
+        knownAreaNames,
       );
-      if (uploadedSealKeys.has(rKey)) {
+      const rSeloNorm = normalizeSeal(seloMerged);
+      const rPolyCore =
+        extractPolyCore(String(row.poligonal_tratada || "")) ||
+        normalizeText(String(row.poligonal_tratada || ""));
+      const rLocNorm = normalizeArea(
+        resolveCanonicalAreaName(String(row.localizacao_tratada || ""), knownAreaNames),
+      );
+      const matchesFlex =
+        uploadedSealKeys.has(rKey) ||
+        uploadedSealSpecs.some((u) => {
+          if (u.seloNorm !== rSeloNorm) return false;
+          if (u.polyCore && rPolyCore && u.polyCore !== rPolyCore) return false;
+          const uLocNorm = normalizeArea(u.loc);
+          return (
+            uLocNorm === rLocNorm ||
+            (uLocNorm.length >= 4 && rLocNorm.includes(uLocNorm)) ||
+            (rLocNorm.length >= 4 && uLocNorm.includes(rLocNorm))
+          );
+        });
+      if (matchesFlex) {
         continue;
       }
     }
     if (row.import_hash) {
       existingHashes.add(String(row.import_hash));
     }
-    const baseKey = extractBaseKeyFromExistingRow(row);
+    const baseKey = extractBaseKeyFromExistingRow(row, knownAreaNames);
     existingCounts.set(baseKey, (existingCounts.get(baseKey) ?? 0) + 1);
   }
 
@@ -652,18 +760,33 @@ export function classifyBatchDuplicates(
   const duplicadosLote: ExcelParsedServicoRow[] = [];
 
   for (const row of parsedRows) {
+    const effectiveBaseKey = buildServicoBaseKey(
+      {
+        localizacao: row.localizacaoTratada,
+        poligonal: row.poligonalTratada,
+        selo: row.seloConcatenado,
+        tipoServico: row.tipoServico || "SERVIÇOS",
+        servico: row.servico,
+        quantidade: row.quantidade,
+      },
+      knownAreaNames,
+    );
     let perFileCounters = fileCounterMap.get(row.sourceFile);
     if (!perFileCounters) {
       perFileCounters = new Map<string, number>();
       fileCounterMap.set(row.sourceFile, perFileCounters);
     }
-    const occInFile = (perFileCounters.get(row.baseKey) ?? 0) + 1;
-    perFileCounters.set(row.baseKey, occInFile);
+    const occInFile = (perFileCounters.get(effectiveBaseKey) ?? 0) + 1;
+    perFileCounters.set(effectiveBaseKey, occInFile);
 
-    const existingCount = existingCounts.get(row.baseKey) ?? 0;
-    const candidateHash = `${row.baseKey}#${occInFile}`;
+    const existingCount = existingCounts.get(effectiveBaseKey) ?? 0;
+    const candidateHash = `${effectiveBaseKey}#${occInFile}`;
 
-    if (existingHashes.has(candidateHash) || occInFile <= existingCount) {
+    if (
+      existingHashes.has(candidateHash) ||
+      (row.importHash && existingHashes.has(row.importHash)) ||
+      occInFile <= existingCount
+    ) {
       const updated: ExcelParsedServicoRow = {
         ...row,
         fileOccurrenceIndex: occInFile,

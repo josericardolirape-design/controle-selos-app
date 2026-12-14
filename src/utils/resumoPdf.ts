@@ -1,6 +1,11 @@
 import { jsPDF } from "jspdf";
 import type { ResumoResponse } from "../types/checklist";
-import { formatCurrencyBRL, formatDateBR, todayIsoDate } from "../services/checklistClient";
+import {
+  formatCurrencyBRL,
+  formatDateBR,
+  normalizeArea,
+  todayIsoDate,
+} from "../services/checklistClient";
 import type {
   ControlePrazosResumo,
   PrevisoesContratoResumo,
@@ -18,9 +23,62 @@ export interface ResumoLocalizacaoItem {
   poligonais: string[];
 }
 
+export interface ResumoSeloEmAndamentoItem {
+  numero_selo: string;
+  construtora: string;
+  localizacao: string;
+  poligonal: string;
+  data_inicio: string;
+  dias_em_andamento: number | null;
+}
+
+export interface GroupedSealsLocationBlock<T> {
+  localizacao: string;
+  items: T[];
+}
+
+export function groupSealsByLocationAlpha<
+  T extends { localizacao: string; poligonal: string; numero_selo: string },
+>(items: T[]): GroupedSealsLocationBlock<T>[] {
+  const byKey = new Map<string, GroupedSealsLocationBlock<T>>();
+  for (const item of items) {
+    const rawLoc = String(item.localizacao || "").trim() || "Sem localização";
+    const key = normalizeArea(rawLoc) || rawLoc.toLowerCase();
+    let group = byKey.get(key);
+    if (!group) {
+      group = { localizacao: rawLoc, items: [] };
+      byKey.set(key, group);
+    }
+    group.items.push(item);
+  }
+
+  return Array.from(byKey.values())
+    .sort((a, b) =>
+      a.localizacao.localeCompare(b.localizacao, "pt-BR", {
+        sensitivity: "base",
+        numeric: true,
+      }),
+    )
+    .map((group) => ({
+      localizacao: group.localizacao,
+      items: [...group.items].sort(
+        (a, b) =>
+          String(a.numero_selo || "").localeCompare(String(b.numero_selo || ""), "pt-BR", {
+            numeric: true,
+            sensitivity: "base",
+          }) ||
+          String(a.poligonal || "").localeCompare(String(b.poligonal || ""), "pt-BR", {
+            numeric: true,
+            sensitivity: "base",
+          }),
+      ),
+    }));
+}
+
 interface BuildResumoPdfParams {
   data: ResumoResponse;
   localizacoes: ResumoLocalizacaoItem[];
+  emAndamento?: ResumoSeloEmAndamentoItem[];
   construtoraFiltro: string;
   localizacaoFiltro?: string;
   totalEmAndamento: number;
@@ -54,6 +112,7 @@ function truncateToWidth(doc: jsPDF, text: string, maxWidth: number): string {
 export function buildResumoPdf({
   data,
   localizacoes,
+  emAndamento = [],
   construtoraFiltro,
   localizacaoFiltro = "",
   totalEmAndamento,
@@ -336,13 +395,30 @@ export function buildResumoPdf({
     y += 7;
   }
 
-  // 4. SELOS FINALIZADOS NO PERÍODO
-  if (data.finalizados.length > 0) {
-    ensureSpace(24);
+  interface SealTableRow {
+    numero_selo: string;
+    localizacao: string;
+    poligonal: string;
+    data_inicio: string;
+    col5Text: string;
+    diasText: string;
+  }
+
+  const renderGroupedSealsSection = (options: {
+    title: string;
+    col5Header: string;
+    rows: SealTableRow[];
+    groupHeaderRgb: [number, number, number];
+    groupTextRgb: [number, number, number];
+  }) => {
+    if (options.rows.length === 0) return;
+
+    const grouped = groupSealsByLocationAlpha(options.rows);
+    ensureSpace(26);
     doc.setTextColor(15, 23, 42);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(12);
-    doc.text(`Selos Finalizados (${data.finalizados.length})`, margin, y);
+    doc.text(safeText(options.title), margin, y);
     y += 4;
 
     const drawSealsHeader = () => {
@@ -355,40 +431,106 @@ export function buildResumoPdf({
       doc.text("Localizacao", margin + 28, y + 5);
       doc.text("Polig.", margin + 106, y + 5);
       doc.text("Inicio", margin + 124, y + 5);
-      doc.text("Fim", margin + 148, y + 5);
+      doc.text(safeText(options.col5Header), margin + 148, y + 5);
       doc.text("Dias", margin + contentWidth - 2, y + 5, { align: "right" });
       y += 7.5;
     };
 
     drawSealsHeader();
-    data.finalizados.forEach((s, idx) => {
-      if (y + 7 > pageHeight - 16) {
+
+    for (const group of grouped) {
+      // Garante cabeçalho de localização + ao menos 1 linha juntos na mesma página
+      if (y + 13.6 > pageHeight - 16) {
         doc.addPage();
         y = 16;
         drawSealsHeader();
       }
-      if (idx % 2 === 1) {
-        doc.setFillColor(248, 250, 252);
-        doc.rect(margin, y, contentWidth, 6.8, "F");
-      }
 
+      doc.setFillColor(...options.groupHeaderRgb);
+      doc.rect(margin, y, contentWidth, 6.8, "F");
       doc.setFont("helvetica", "bold");
       doc.setFontSize(8.2);
-      doc.setTextColor(15, 23, 42);
-      doc.text(truncateToWidth(doc, String(s.numero_selo), 24), margin + 2, y + 4.6);
-
+      doc.setTextColor(...options.groupTextRgb);
+      doc.text(
+        truncateToWidth(doc, group.localizacao, contentWidth - 36),
+        margin + 2,
+        y + 4.7,
+      );
       doc.setFont("helvetica", "normal");
-      doc.text(truncateToWidth(doc, s.localizacao, 74), margin + 28, y + 4.6);
-      doc.text(truncateToWidth(doc, String(s.poligonal), 16), margin + 106, y + 4.6);
-      doc.text(formatDateBR(s.data_inicio), margin + 124, y + 4.6);
-      doc.text(formatDateBR(s.data_fim), margin + 148, y + 4.6);
-      doc.text(String(s.duracao_dias), margin + contentWidth - 2, y + 4.6, { align: "right" });
-
-      doc.setDrawColor(241, 245, 249);
+      doc.setFontSize(7.8);
+      doc.text(
+        `${group.items.length} ${group.items.length === 1 ? "selo" : "selos"}`,
+        margin + contentWidth - 2,
+        y + 4.7,
+        { align: "right" },
+      );
+      doc.setDrawColor(226, 232, 240);
       doc.line(margin, y + 6.8, margin + contentWidth, y + 6.8);
       y += 6.8;
-    });
-  }
+
+      group.items.forEach((s, idx) => {
+        if (y + 7 > pageHeight - 16) {
+          doc.addPage();
+          y = 16;
+          drawSealsHeader();
+        }
+        if (idx % 2 === 1) {
+          doc.setFillColor(248, 250, 252);
+          doc.rect(margin, y, contentWidth, 6.8, "F");
+        }
+
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8.2);
+        doc.setTextColor(15, 23, 42);
+        doc.text(truncateToWidth(doc, String(s.numero_selo), 24), margin + 2, y + 4.6);
+
+        doc.setFont("helvetica", "normal");
+        doc.text(truncateToWidth(doc, s.localizacao, 74), margin + 28, y + 4.6);
+        doc.text(truncateToWidth(doc, String(s.poligonal), 16), margin + 106, y + 4.6);
+        doc.text(s.data_inicio ? formatDateBR(s.data_inicio) : "-", margin + 124, y + 4.6);
+        doc.text(truncateToWidth(doc, s.col5Text, 24), margin + 148, y + 4.6);
+        doc.text(s.diasText, margin + contentWidth - 2, y + 4.6, { align: "right" });
+
+        doc.setDrawColor(241, 245, 249);
+        doc.line(margin, y + 6.8, margin + contentWidth, y + 6.8);
+        y += 6.8;
+      });
+    }
+
+    y += 7;
+  };
+
+  // 4. SELOS EM ANDAMENTO (antes dos finalizados, agrupados por localização A-Z)
+  renderGroupedSealsSection({
+    title: `Selos em Andamento (${emAndamento.length})`,
+    col5Header: "Situacao",
+    groupHeaderRgb: [239, 246, 255],
+    groupTextRgb: [30, 64, 175],
+    rows: emAndamento.map((s) => ({
+      numero_selo: s.numero_selo,
+      localizacao: s.localizacao,
+      poligonal: s.poligonal,
+      data_inicio: s.data_inicio,
+      col5Text: "Em and.",
+      diasText: s.dias_em_andamento !== null ? String(s.dias_em_andamento) : "-",
+    })),
+  });
+
+  // 5. SELOS FINALIZADOS NO PERÍODO (agrupados por localização A-Z)
+  renderGroupedSealsSection({
+    title: `Selos Finalizados (${data.finalizados.length})`,
+    col5Header: "Fim",
+    groupHeaderRgb: [236, 253, 245],
+    groupTextRgb: [23, 107, 77],
+    rows: data.finalizados.map((s) => ({
+      numero_selo: s.numero_selo,
+      localizacao: s.localizacao,
+      poligonal: s.poligonal,
+      data_inicio: s.data_inicio,
+      col5Text: formatDateBR(s.data_fim),
+      diasText: String(s.duracao_dias),
+    })),
+  });
 
   // Paginação no rodapé
   const totalPages = doc.getNumberOfPages();

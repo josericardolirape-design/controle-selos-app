@@ -7,10 +7,12 @@ import {
   normalizeText,
   parseMoneyValue,
 } from "./checklistClient";
+import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import {
   type ExcelParsedServicoRow,
   type ExistingServicoFingerprintSource,
   buildExcelSealMatchKey,
+  extractBaseKeyFromExistingRow,
   formatNumberBR,
   isAppAddedSource,
   isLegacySheetSource,
@@ -68,11 +70,13 @@ function findMatchingSeloId(
 ): string | null {
   const targetSelo = normalizeSeal(row.seloConcatenado);
   if (!targetSelo) return null;
-  const targetPoly = normalizeText(row.poligonalTratada);
+  const targetPolyCore =
+    extractPolyCore(row.poligonalTratada) || normalizeText(row.poligonalTratada);
 
   const exact = selos.find((s) => {
     if (normalizeSeal(s.numero_selo) !== targetSelo) return false;
-    if (targetPoly && normalizeText(s.poligonal) !== targetPoly) return false;
+    const seloPolyCore = extractPolyCore(s.poligonal) || normalizeText(s.poligonal);
+    if (targetPolyCore && seloPolyCore && seloPolyCore !== targetPolyCore) return false;
     return (
       matchLocFlexible(row.localizacaoTratada, s.localizacao) ||
       (row.nucleo ? matchLocFlexible(row.nucleo, s.localizacao) : false)
@@ -226,6 +230,12 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   const replacePrevExcel = Boolean(params.replaceExistingExcelRowsForUploadedSeals);
 
   const uploadedSealKeys = new Set<string>();
+  const uploadedSealSpecs: Array<{
+    seloNorm: string;
+    polyCore: string;
+    loc: string;
+    nucleo: string;
+  }> = [];
   const uploadedSeloIds = new Set<string>();
   const rowMatchedSeloIds = new Map<ExcelParsedServicoRow, string | null>();
   for (const row of rows) {
@@ -236,6 +246,12 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       uploadedSealKeys.add(
         buildExcelSealMatchKey(row.localizacaoTratada, row.poligonalTratada, row.seloConcatenado),
       );
+      uploadedSealSpecs.push({
+        seloNorm: normalizeSeal(row.seloConcatenado),
+        polyCore: extractPolyCore(row.poligonalTratada) || normalizeText(row.poligonalTratada),
+        loc: row.localizacaoTratada,
+        nucleo: row.nucleo || "",
+      });
     }
   }
 
@@ -244,11 +260,13 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let replacedLegacyCount = 0;
   let preservedMeasurementsCount = 0;
 
-  if (replaceLegacy || replacePrevExcel) {
-    const candidateSources =
-      params.existingSourcesSnapshot ||
-      (await loadExistingActiveFingerprints(supabase)).sources;
+  const candidateSources =
+    params.existingSourcesSnapshot ||
+    (await loadExistingActiveFingerprints(supabase)).sources;
 
+  const deletedOldIds = new Set<string>();
+
+  if (replaceLegacy || replacePrevExcel) {
     const existingForUploadedSeals = candidateSources.filter((src) => {
       if (isAppAddedSource(src)) return false;
       const isLegacy = isLegacySheetSource(src);
@@ -265,18 +283,38 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         String(src.poligonal_tratada || ""),
         seloNum,
       );
-      return uploadedSealKeys.has(sKey);
+      if (uploadedSealKeys.has(sKey)) return true;
+
+      const srcSeloNorm = normalizeSeal(seloNum);
+      const srcPolyCore =
+        extractPolyCore(String(src.poligonal_tratada || "")) ||
+        normalizeText(String(src.poligonal_tratada || ""));
+      return uploadedSealSpecs.some((u) => {
+        if (u.seloNorm !== srcSeloNorm) return false;
+        if (u.polyCore && srcPolyCore && u.polyCore !== srcPolyCore) return false;
+        return (
+          matchLocFlexible(String(src.localizacao_tratada || ""), u.loc) ||
+          (u.nucleo ? matchLocFlexible(String(src.localizacao_tratada || ""), u.nucleo) : false)
+        );
+      });
     });
 
     const idsToDelete: string[] = [];
+    const availableNewRowsBySeloIdAndDesc = new Map<string, ExcelParsedServicoRow[]>();
     const availableNewRowsBySealAndDesc = new Map<string, ExcelParsedServicoRow[]>();
-    for (const r of workingRows) {
-      const sKey = buildExcelSealMatchKey(r.localizacaoTratada, r.poligonalTratada, r.seloConcatenado);
+    for (let idx = 0; idx < workingRows.length; idx += 1) {
+      const r = workingRows[idx];
       const descNorm = normalizeArea(r.servico);
-      const fullKey = `${sKey}::${descNorm}`;
-      const list = availableNewRowsBySealAndDesc.get(fullKey) || [];
+      const matchedSeloId = rowMatchedSeloIds.get(rows[idx]);
+      if (matchedSeloId) {
+        const idList = availableNewRowsBySeloIdAndDesc.get(`${matchedSeloId}::${descNorm}`) || [];
+        idList.push(r);
+        availableNewRowsBySeloIdAndDesc.set(`${matchedSeloId}::${descNorm}`, idList);
+      }
+      const sealDescKey = `${normalizeSeal(r.seloConcatenado)}::${descNorm}`;
+      const list = availableNewRowsBySealAndDesc.get(sealDescKey) || [];
       list.push(r);
-      availableNewRowsBySealAndDesc.set(fullKey, list);
+      availableNewRowsBySealAndDesc.set(sealDescKey, list);
     }
 
     for (const oldRow of existingForUploadedSeals) {
@@ -288,14 +326,31 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         const oldSeloNum =
           String(oldRow.selo_concatenado || "").trim() ||
           `${String(oldRow.coluna_i || "").trim()}${String(oldRow.coluna_j || "").trim()}`;
-        const sKey = buildExcelSealMatchKey(
-          String(oldRow.localizacao_tratada || ""),
-          String(oldRow.poligonal_tratada || ""),
-          oldSeloNum,
-        );
         const descNorm = normalizeArea(String(oldRow.col_o_valor || ""));
-        const matchList = availableNewRowsBySealAndDesc.get(`${sKey}::${descNorm}`) || [];
-        const targetNew = matchList.find((candidate) => candidate.adicao === 0 && candidate.supressao === 0);
+        const oldPolyCore =
+          extractPolyCore(String(oldRow.poligonal_tratada || "")) ||
+          normalizeText(String(oldRow.poligonal_tratada || ""));
+
+        const bySeloIdList = oldRow.selo_id
+          ? availableNewRowsBySeloIdAndDesc.get(`${oldRow.selo_id}::${descNorm}`) || []
+          : [];
+        const bySealList =
+          availableNewRowsBySealAndDesc.get(`${normalizeSeal(oldSeloNum)}::${descNorm}`) || [];
+
+        const targetNew =
+          bySeloIdList.find((c) => c.adicao === 0 && c.supressao === 0) ||
+          bySealList.find((c) => {
+            if (c.adicao !== 0 || c.supressao !== 0) return false;
+            const cPolyCore =
+              extractPolyCore(c.poligonalTratada) || normalizeText(c.poligonalTratada);
+            if (oldPolyCore && cPolyCore && oldPolyCore !== cPolyCore) return false;
+            return (
+              matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.localizacaoTratada) ||
+              (c.nucleo
+                ? matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.nucleo)
+                : false)
+            );
+          });
 
         if (!targetNew) {
           // Serviço antigo teve medição em campo e não aparece no novo Excel: mantemos para não perder histórico de campo
@@ -320,6 +375,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
 
       if (oldRow.id) {
         idsToDelete.push(String(oldRow.id));
+        deletedOldIds.add(String(oldRow.id));
       }
     }
 
@@ -341,6 +397,18 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       }
     }
   }
+
+  // Índice defensivo das chaves já existentes para o fallback caso `import_hash` ainda não exista no Supabase
+  const activeBaseCounts = new Map<string, number>();
+  const activeImportHashes = new Set<string>();
+  for (const src of candidateSources) {
+    if (src.id && deletedOldIds.has(String(src.id))) continue;
+    if (replaceLegacy && isLegacySheetSource(src)) continue;
+    if (src.import_hash) activeImportHashes.add(String(src.import_hash));
+    const bKey = extractBaseKeyFromExistingRow(src);
+    activeBaseCounts.set(bKey, (activeBaseCounts.get(bKey) ?? 0) + 1);
+  }
+  const fallbackInsertedCounters = new Map<string, number>();
 
   const chunkSize = 200;
   const nowStr = nowTimestampBR();
@@ -453,23 +521,36 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     }
 
     if (!insertedIds && !chunkError) {
-      const payloadList = prepared.map((p) => (supportsColW ? p.withColW : p.basePayload));
-      const res = await supabase.from("servicos_selos").insert(payloadList).select("id");
-      if (res.error && supportsColW && /col_w_|valor_final/i.test(res.error.message)) {
-        supportsColW = false;
-        const retry = await supabase
-          .from("servicos_selos")
-          .insert(prepared.map((p) => p.basePayload))
-          .select("id");
-        if (retry.error) {
-          chunkError = retry.error.message;
-        } else {
-          insertedIds = new Set((retry.data || []).map((d: { id: string }) => String(d.id)));
-        }
-      } else if (res.error) {
-        chunkError = res.error.message;
+      const filteredForFallback = prepared.filter((p) => {
+        if (p.row.importHash && activeImportHashes.has(p.row.importHash)) return false;
+        const nextOcc = (fallbackInsertedCounters.get(p.row.baseKey) ?? 0) + 1;
+        fallbackInsertedCounters.set(p.row.baseKey, nextOcc);
+        const existingCount = activeBaseCounts.get(p.row.baseKey) ?? 0;
+        return nextOcc > existingCount;
+      });
+      if (filteredForFallback.length === 0) {
+        insertedIds = new Set<string>();
       } else {
-        insertedIds = new Set((res.data || []).map((d: { id: string }) => String(d.id)));
+        const payloadList = filteredForFallback.map((p) =>
+          supportsColW ? p.withColW : p.basePayload,
+        );
+        const res = await supabase.from("servicos_selos").insert(payloadList).select("id");
+        if (res.error && supportsColW && /col_w_|valor_final/i.test(res.error.message)) {
+          supportsColW = false;
+          const retry = await supabase
+            .from("servicos_selos")
+            .insert(filteredForFallback.map((p) => p.basePayload))
+            .select("id");
+          if (retry.error) {
+            chunkError = retry.error.message;
+          } else {
+            insertedIds = new Set((retry.data || []).map((d: { id: string }) => String(d.id)));
+          }
+        } else if (res.error) {
+          chunkError = res.error.message;
+        } else {
+          insertedIds = new Set((res.data || []).map((d: { id: string }) => String(d.id)));
+        }
       }
     }
 

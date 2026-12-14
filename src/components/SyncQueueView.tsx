@@ -46,6 +46,12 @@ import {
   runSystemUpdateHealthCheck,
   type SystemUpdateHealthSnapshot,
 } from "../services/systemUpdateMonitor";
+import {
+  executeServicosDeduplication,
+  loadAndAuditDuplicates,
+  type DedupExecutionResult,
+  type FullDedupAuditResult,
+} from "../services/servicosDedup";
 import type { ReconcileSupabaseResponse } from "../services/checklistClient";
 import type {
   AreaItem,
@@ -121,7 +127,7 @@ interface SyncQueueViewProps {
     construtora: string;
     qtd_selos_previstos?: number | null;
   }) => Promise<void>;
-  onMigrationComplete: () => Promise<void>;
+  onMigrationComplete: (forceFullServicosPull?: boolean) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
@@ -170,6 +176,15 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [showMonitorDetails, setShowMonitorDetails] = useState(false);
   const [showSheetsSection, setShowSheetsSection] = useState(Boolean(initialOpenAppsScriptNonce));
   const [showRecoverySection, setShowRecoverySection] = useState(false);
+  const [dedupScanning, setDedupScanning] = useState(false);
+  const [dedupExecuting, setDedupExecuting] = useState(false);
+  const [dedupProgress, setDedupProgress] = useState<string | null>(null);
+  const [dedupAudit, setDedupAudit] = useState<FullDedupAuditResult | null>(null);
+  const [dedupExecResult, setDedupExecResult] = useState<DedupExecutionResult | null>(null);
+  const [dedupError, setDedupError] = useState<string | null>(null);
+  const [dedupConfirming, setDedupConfirming] = useState(false);
+  const [showDedupSql, setShowDedupSql] = useState(false);
+  const [copiedDedupSql, setCopiedDedupSql] = useState(false);
 
   useEffect(() => {
     if (initialSubTab) {
@@ -245,6 +260,76 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       window.setTimeout(() => setCopiedHealthSql(false), 3000);
     } catch {
       setCopiedHealthSql(false);
+    }
+  };
+
+  const handleAuditDuplicates = async () => {
+    setDedupError(null);
+    setDedupExecResult(null);
+    setDedupConfirming(false);
+    setDedupScanning(true);
+    setDedupProgress("Iniciando auditoria na base...");
+    try {
+      const supabase = syncStatus.online ? getSupabaseClient() : null;
+      const result = await loadAndAuditDuplicates({
+        supabase,
+        onProgress: setDedupProgress,
+      });
+      setDedupAudit(result);
+    } catch (err) {
+      setDedupError(
+        err instanceof Error ? err.message : "Erro ao auditar registros duplicados.",
+      );
+    } finally {
+      setDedupScanning(false);
+      setDedupProgress(null);
+    }
+  };
+
+  const handleExecuteDeduplication = async () => {
+    if (!dedupAudit) return;
+    setDedupError(null);
+    setDedupConfirming(false);
+    setDedupExecuting(true);
+    setDedupProgress("Iniciando remoção segura dos duplicados...");
+    try {
+      const supabase = syncStatus.online ? getSupabaseClient() : null;
+      if (dedupAudit.source === "supabase" && (!supabase || !syncStatus.online)) {
+        throw new Error("Conecte-se à internet para remover os duplicados do Supabase.");
+      }
+      const exec = await executeServicosDeduplication({
+        supabase,
+        plan: dedupAudit.servicosPlan,
+        onProgress: setDedupProgress,
+      });
+      setDedupExecResult(exec);
+      if (exec.deletedCount > 0 || exec.updatedSurvivorsCount > 0) {
+        setDedupProgress("Recarregando base limpa do Supabase para o dispositivo...");
+        await onMigrationComplete(true);
+      }
+      const refreshed = await loadAndAuditDuplicates({
+        supabase,
+        onProgress: setDedupProgress,
+      });
+      setDedupAudit(refreshed);
+    } catch (err) {
+      setDedupError(
+        err instanceof Error ? err.message : "Erro ao executar limpeza de duplicados.",
+      );
+    } finally {
+      setDedupExecuting(false);
+      setDedupProgress(null);
+    }
+  };
+
+  const handleCopyDedupSql = async () => {
+    if (!dedupAudit) return;
+    try {
+      await navigator.clipboard.writeText(dedupAudit.servicosPlan.sqlPreview);
+      setCopiedDedupSql(true);
+      window.setTimeout(() => setCopiedDedupSql(false), 3000);
+    } catch {
+      setCopiedDedupSql(false);
     }
   };
 
@@ -939,6 +1024,250 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Auditoria e Limpeza Automática de Duplicados (Administrador) */}
+      {isAdmin && (
+        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2 flex-wrap">
+                <Database className="w-4 h-4 text-[#176b4d] shrink-0" />
+                <span>Auditoria e Limpeza de Duplicados</span>
+                {dedupAudit && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                      dedupAudit.servicosPlan.duplicateRowsToDelete > 0 ||
+                      dedupAudit.sealAudit.duplicateGroups.length > 0
+                        ? "bg-amber-100 text-amber-900"
+                        : "bg-emerald-100 text-emerald-900"
+                    }`}
+                  >
+                    {dedupAudit.servicosPlan.duplicateRowsToDelete > 0
+                      ? `${dedupAudit.servicosPlan.duplicateRowsToDelete.toLocaleString("pt-BR")} duplicado(s)`
+                      : "Base limpa (0 duplicados)"}
+                  </span>
+                )}
+              </h2>
+              <p className="text-xs text-slate-500">
+                Detecta e remove serviços duplicados (Planilha Google × Excel ou reenvios com variações de área/poligonal) preservando todas as medições de Adição e Supressão.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={dedupScanning || dedupExecuting}
+              onClick={() => void handleAuditDuplicates()}
+              className="min-h-[38px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${dedupScanning ? "animate-spin" : ""}`} />
+              <span>{dedupScanning ? "Auditando..." : "Auditar duplicados agora"}</span>
+            </button>
+          </div>
+
+          {dedupProgress && (
+            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
+              <span>{dedupProgress}</span>
+            </div>
+          )}
+
+          {dedupError && (
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-800">
+              {dedupError}
+            </div>
+          )}
+
+          {dedupExecResult && (
+            <div
+              className={`rounded-xl border p-3.5 space-y-1 text-xs ${
+                dedupExecResult.errors.length > 0
+                  ? "bg-amber-50 border-amber-200 text-amber-950"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-950"
+              }`}
+            >
+              <div className="font-bold">
+                Limpeza concluída: {dedupExecResult.deletedCount.toLocaleString("pt-BR")} registro(s) duplicado(s) removido(s) e{" "}
+                {dedupExecResult.updatedSurvivorsCount.toLocaleString("pt-BR")} item(ns) normalizado(s)/preservado(s).
+              </div>
+              {dedupExecResult.errors.length > 0 && (
+                <ul className="list-disc pl-4 text-red-800 space-y-0.5 pt-1">
+                  {dedupExecResult.errors.slice(0, 5).map((errMsg, idx) => (
+                    <li key={idx}>{errMsg}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {dedupAudit && (
+            <div className="space-y-3 pt-1">
+              {dedupAudit.warning && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2 text-xs text-amber-900">
+                  {dedupAudit.warning}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-tabular">
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                  <div className="text-[11px] text-slate-500 font-sans">Total analisado</div>
+                  <div className="text-sm font-bold text-slate-900">
+                    {dedupAudit.servicosPlan.totalScanned.toLocaleString("pt-BR")}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
+                  <div className="text-[11px] text-amber-900 font-sans">Duplicados p/ remover</div>
+                  <div className="text-sm font-bold text-amber-950">
+                    {dedupAudit.servicosPlan.duplicateRowsToDelete.toLocaleString("pt-BR")}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                  <div className="text-[11px] text-slate-500 font-sans">Google Sheets × Excel / Reenvios</div>
+                  <div className="text-sm font-bold text-slate-900">
+                    {dedupAudit.servicosPlan.googleVsExcelCount.toLocaleString("pt-BR")} /{" "}
+                    {dedupAudit.servicosPlan.repeatedBatchCount.toLocaleString("pt-BR")}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+                  <div className="text-[11px] text-slate-500 font-sans">Sobreviventes padronizados</div>
+                  <div className="text-sm font-bold text-slate-900">
+                    {dedupAudit.servicosPlan.normalizationFixesCount.toLocaleString("pt-BR")}
+                  </div>
+                </div>
+              </div>
+
+              {dedupAudit.sealAudit.duplicateGroups.length > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                  <span>
+                    Encontrados também{" "}
+                    <strong>{dedupAudit.sealAudit.duplicateGroups.length}</strong> selo(s) repetido(s) no cadastro da aba Selos.
+                  </span>
+                  {isDesktop && (
+                    <button
+                      type="button"
+                      onClick={() => setSyncSubTab("padronizar_selos")}
+                      className="min-h-[32px] px-3 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-bold shrink-0"
+                    >
+                      Abrir Padronizar Selos
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {dedupAudit.servicosPlan.sealSamples.length > 0 && (
+                <div className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="bg-slate-50 px-3.5 py-2 text-[11px] font-bold text-slate-600 flex items-center justify-between">
+                    <span>
+                      Selos afetados ({dedupAudit.servicosPlan.affectedSealsCount})
+                    </span>
+                    <span>Mostrando até 15 principais</span>
+                  </div>
+                  <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto text-xs">
+                    {dedupAudit.servicosPlan.sealSamples.slice(0, 15).map((sample) => (
+                      <div
+                        key={sample.key}
+                        className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-bold text-slate-900">Selo {sample.numeroSelo}</span>{" "}
+                          <span className="text-slate-600">
+                            · {sample.localizacao} · Pol. {sample.poligonal}
+                          </span>
+                        </div>
+                        <div className="font-mono-tabular text-[11px] shrink-0">
+                          <span className="text-[#176b4d] font-bold">mantém {sample.keptCount}</span>
+                          {" · "}
+                          <span className="text-red-700 font-bold">remove {sample.deleteCount}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(dedupAudit.servicosPlan.duplicateRowsToDelete > 0 ||
+                dedupAudit.servicosPlan.normalizationFixesCount > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowDedupSql((v) => !v)}
+                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                  >
+                    {showDedupSql ? "Ocultar SQL" : "Ver SQL de limpeza (Supabase)"}
+                  </button>
+
+                  {!dedupConfirming ? (
+                    <button
+                      type="button"
+                      disabled={
+                        dedupExecuting ||
+                        dedupScanning ||
+                        (dedupAudit.source === "supabase" && !syncStatus.online)
+                      }
+                      onClick={() => setDedupConfirming(true)}
+                      className="min-h-[40px] px-4 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>
+                        Remover duplicados agora (
+                        {dedupAudit.servicosPlan.duplicateRowsToDelete.toLocaleString("pt-BR")})
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-red-800">
+                        Confirmar exclusão definitiva de{" "}
+                        {dedupAudit.servicosPlan.duplicateRowsToDelete.toLocaleString("pt-BR")} duplicado(s)?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={dedupExecuting}
+                        onClick={() => setDedupConfirming(false)}
+                        className="min-h-[36px] px-3 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        disabled={dedupExecuting}
+                        onClick={() => void handleExecuteDeduplication()}
+                        className="min-h-[36px] px-4 rounded-xl bg-red-700 hover:bg-red-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>{dedupExecuting ? "Limpando..." : "Sim, remover agora"}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {showDedupSql && (
+                <div className="rounded-xl border border-slate-200 bg-slate-900 text-slate-100 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-300">
+                      SQL alternativo (caso prefira executar manualmente no SQL Editor do Supabase)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyDedupSql()}
+                      className="min-h-[30px] px-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                    >
+                      {copiedDedupSql ? (
+                        <Check className="w-3 h-3" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedDedupSql ? "Copiado!" : "Copiar SQL"}</span>
+                    </button>
+                  </div>
+                  <pre className="text-[11px] font-mono-tabular overflow-x-auto max-h-40 text-emerald-300">
+                    {dedupAudit.servicosPlan.sqlPreview}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {syncStatus.sheetsMirrorWarning && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-2.5 text-xs text-amber-950">

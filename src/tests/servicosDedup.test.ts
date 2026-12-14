@@ -1,0 +1,373 @@
+// @vitest-environment node
+import { describe, expect, it } from "vitest";
+import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import {
+  buildServicoBaseKey,
+  classifyBatchDuplicates,
+  type ExcelParsedServicoRow,
+  type ExistingServicoFingerprintSource,
+} from "../utils/excelServicosBatch";
+import { auditSealDuplicatesAndFormatting } from "../utils/sealCanonical";
+import { buildServicosDedupPlan, type DedupCandidateRow } from "../utils/servicosDedup";
+import { buildSelosFinancialSummaries } from "../utils/servicosFinancials";
+import { groupServicosComAlteracao } from "../utils/servicosGroup";
+
+function makeArea(id: string, nome: string, construtora = "Construtora Alfa"): AreaItem {
+  return { id, nome, construtora };
+}
+
+function makeSelo(
+  id: string,
+  numero_selo: string,
+  localizacao: string,
+  poligonal: string,
+  area_id?: string,
+): SeloItem {
+  return {
+    id,
+    area_id: area_id ?? null,
+    numero_selo,
+    localizacao,
+    poligonal,
+    data_inicio: "2026-10-01",
+    data_fim: null,
+    status: "em_andamento",
+    pendencia: "",
+  };
+}
+
+function makeServicoRow(
+  overrides: Partial<DedupCandidateRow> & {
+    id: string;
+    desc: string;
+    qtd?: number;
+    valorFinal?: number | null;
+  },
+): DedupCandidateRow {
+  const qtd = overrides.qtd ?? 10;
+  const valorFinal = overrides.valorFinal === undefined ? 1000 : overrides.valorFinal;
+  return {
+    id: overrides.id,
+    selo_id: overrides.selo_id ?? null,
+    rowNumber: overrides.rowNumber ?? 0,
+    colunaG: overrides.colunaG ?? "Poligonal 2 - Alto da bica - Passarinho",
+    poligonalTratada: overrides.poligonalTratada ?? "2",
+    localizacaoTratada: overrides.localizacaoTratada ?? "Alto da bica - Passarinho",
+    proprietario: overrides.proprietario ?? "Ana Clara de Moura Leão",
+    proprietarioColuna: overrides.proprietarioColuna ?? "C",
+    colunaI: overrides.colunaI ?? "H",
+    colunaJ: overrides.colunaJ ?? "6",
+    seloConcatenado: overrides.seloConcatenado ?? "H6",
+    chaveConcatenada:
+      overrides.chaveConcatenada ?? "Alto da bica - Passarinho|Poligonal 2|H6",
+    seloAbaSelos: overrides.seloAbaSelos ?? null,
+    colM: overrides.colM ?? {
+      coluna: "M",
+      titulo: "Tipo de serviço",
+      valor: "FACHADA",
+      valorFormatado: "FACHADA",
+    },
+    colO: overrides.colO ?? {
+      coluna: "O",
+      titulo: "Serviço",
+      valor: overrides.desc,
+      valorFormatado: overrides.desc,
+    },
+    colP: overrides.colP ?? {
+      coluna: "P",
+      titulo: "Unidade",
+      valor: "m2",
+      valorFormatado: "m2",
+    },
+    colQ: overrides.colQ ?? {
+      coluna: "Q",
+      titulo: "Quantidade",
+      valor: qtd,
+      valorFormatado: String(qtd),
+    },
+    colW:
+      valorFinal !== null
+        ? {
+            coluna: "W",
+            titulo: "Valor final",
+            valor: valorFinal,
+            valorFormatado: String(valorFinal),
+          }
+        : undefined,
+    valorFinal,
+    adicao: overrides.adicao ?? 0,
+    adicaoTitulo: overrides.adicaoTitulo ?? "Adição",
+    supressao: overrides.supressao ?? 0,
+    supressaoTitulo: overrides.supressaoTitulo ?? "Supressão",
+    dataRegistro: overrides.dataRegistro ?? "",
+    logRegistro: overrides.logRegistro ?? "Importado via Excel (lote_1.xlsx)",
+    updated_at: overrides.updated_at ?? "2026-12-10T10:00:00.000Z",
+    importHash: overrides.importHash ?? null,
+  };
+}
+
+describe("Agrupamento canônico de selos (Financeiro e Relatórios)", () => {
+  const areas = [makeArea("area-1", "Alto da bica - Passarinho", "Construtora Beta")];
+  const selos = [makeSelo("selo-h6", "H6", "Alto da bica - Passarinho", "2", "area-1")];
+
+  it("unifica Selo H6 mesmo com grafias diferentes de localização/poligonal e mistura Planilha + Excel", () => {
+    const legacyRow = makeServicoRow({
+      id: "row-sheet-1",
+      rowNumber: 12,
+      localizacaoTratada: "Alto da bica",
+      poligonalTratada: "Poligonal 2",
+      seloConcatenado: "H06",
+      colunaI: "H",
+      colunaJ: "06",
+      desc: "Reboco externo",
+      qtd: 12,
+      valorFinal: 2400,
+      logRegistro: "Importado da Planilha Google",
+    });
+
+    const excelRow = makeServicoRow({
+      id: "row-excel-1",
+      rowNumber: 0,
+      selo_id: "selo-h6",
+      seloAbaSelos: selos[0],
+      localizacaoTratada: "Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      seloConcatenado: "H6",
+      desc: "Pintura acrílica",
+      qtd: 20,
+      valorFinal: 1600,
+    });
+
+    const summaries = buildSelosFinancialSummaries({
+      servicos: [legacyRow, excelRow],
+      areas,
+      selosReferencia: selos,
+    });
+    const reportGroups = groupServicosComAlteracao([legacyRow, excelRow], {
+      areas,
+      selosReferencia: selos,
+    });
+
+    expect(summaries).toHaveLength(1);
+    expect(reportGroups).toHaveLength(1);
+    expect(summaries[0].key).toBe(reportGroups[0].key);
+    expect(summaries[0].numeroSelo).toBe("H6");
+    expect(summaries[0].localizacao).toBe("Alto da bica - Passarinho");
+    expect(summaries[0].qtdItensTotal).toBe(2);
+  });
+});
+
+describe("Prevenção de duplicidade na importação Excel", () => {
+  it("reconhece duplicado mesmo quando 'Poligonal 2' vs '2' e 'Alto da bica' vs 'Alto da bica - Passarinho'", () => {
+    const knownAreas = ["Alto da bica - Passarinho"];
+
+    const existingSources: ExistingServicoFingerprintSource[] = [
+      {
+        id: "db-1",
+        legacy_row_number: 0,
+        localizacao_tratada: "Alto da bica",
+        poligonal_tratada: "Poligonal 2",
+        selo_concatenado: "H6",
+        coluna_i: "H",
+        coluna_j: "6",
+        col_m_valor: "FACHADA",
+        col_o_valor: "Chapisco tradicional",
+        col_p_titulo: "Unidade",
+        col_p_valor: "m2",
+        col_q_titulo: "Quantidade",
+        col_q_valor: "15",
+        proprietario_coluna: "C",
+        import_hash: null,
+      },
+    ];
+
+    const baseKey = buildServicoBaseKey(
+      {
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        selo: "H06",
+        tipoServico: "FACHADA",
+        servico: "Chapisco tradicional",
+        quantidade: 15,
+      },
+      knownAreas,
+    );
+
+    const incoming: ExcelParsedServicoRow = {
+      sourceFile: "laudo.xlsx",
+      sourceRow: 4,
+      laudo: "9206",
+      dataVisita: "01/12/2026",
+      titular: "Ana Clara",
+      cpf: "11122233344",
+      municipio: "RECIFE",
+      nucleo: "Alto da bica - Passarinho",
+      colunaG: "2 — Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      setor: "3",
+      quadra: "H",
+      unidade: "6",
+      seloConcatenado: "H06",
+      lote: "1",
+      itemNumero: "1",
+      tipoServico: "FACHADA",
+      codigoSinapi: "87878",
+      servico: "Chapisco tradicional",
+      unidadeMedida: "m2",
+      quantidade: 15,
+      precoUnitario: 10,
+      valorTotal: 150,
+      adicao: 0,
+      supressao: 0,
+      saldo: 15,
+      valorFinal: 150,
+      logAlteracao: "",
+      baseKey,
+      fileOccurrenceIndex: 1,
+      importHash: `${baseKey}#1`,
+      duplicateStatus: "novo",
+    };
+
+    const classified = classifyBatchDuplicates([incoming], existingSources, {
+      ignoreLegacySheetRows: true,
+      knownAreaNames: knownAreas,
+    });
+
+    expect(classified.novos).toHaveLength(0);
+    expect(classified.duplicadosBanco).toHaveLength(1);
+  });
+});
+
+describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
+  const areas = [makeArea("area-1", "Alto da bica - Passarinho")];
+  const selos = [makeSelo("selo-h6", "H6", "Alto da bica - Passarinho", "2", "area-1")];
+
+  it("remove linhas legadas do Google Sheets em selos com Excel e preserva medições de Adição/Supressão", () => {
+    const planilhaRow = makeServicoRow({
+      id: "sheet-1",
+      rowNumber: 45,
+      localizacaoTratada: "Alto da bica",
+      poligonalTratada: "Poligonal 2",
+      seloConcatenado: "H6",
+      desc: "Emboço interno",
+      qtd: 10,
+      valorFinal: 1500,
+      adicao: 3,
+      supressao: 0,
+      dataRegistro: "2026-12-01",
+      logRegistro: "Operador | Adição: +3",
+    });
+
+    const excelRow = makeServicoRow({
+      id: "excel-1",
+      rowNumber: 0,
+      selo_id: null,
+      localizacaoTratada: "Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      seloConcatenado: "H6",
+      desc: "Emboço interno",
+      qtd: 10,
+      valorFinal: 1200,
+      adicao: 0,
+      supressao: 0,
+      logRegistro: "Importado via Excel (base.xlsx)",
+    });
+
+    const plan = buildServicosDedupPlan({
+      servicos: [planilhaRow, excelRow],
+      areas,
+      selosReferencia: selos,
+    });
+
+    expect(plan.duplicateRowsToDelete).toBe(1);
+    expect(plan.googleVsExcelCount).toBe(1);
+    expect(plan.deleteIds).toEqual(["sheet-1"]);
+
+    const patch = plan.survivorPatches.find((p) => p.id === "excel-1");
+    expect(patch).toBeDefined();
+    expect(patch?.adicao).toBe(3);
+    expect(patch?.selo_id).toBe("selo-h6");
+    expect(patch?.log_registro).toContain("Adição: +3");
+  });
+
+  it("remove duplicados de reimportações Excel com grafias distintas, normaliza sobreviventes e mantém itens duplicados legítimos do mesmo lote", () => {
+    // Upload 1 tinha 2 linhas do mesmo serviço (#1 e #2 legitimamente no mesmo arquivo)
+    // com localização abreviada e poligonal "Poligonal 2"
+    const lote1_item1 = makeServicoRow({
+      id: "e1-1",
+      desc: "Portão metálico",
+      qtd: 1,
+      valorFinal: 900,
+      localizacaoTratada: "Alto da bica",
+      poligonalTratada: "Poligonal 2",
+      logRegistro: "Importado via Excel (a.xlsx)",
+      updated_at: "2026-12-10T10:00:00.000Z",
+      importHash: null,
+    });
+    const lote1_item2 = makeServicoRow({
+      id: "e1-2",
+      desc: "Portão metálico",
+      qtd: 1,
+      valorFinal: 900,
+      localizacaoTratada: "Alto da bica",
+      poligonalTratada: "Poligonal 2",
+      logRegistro: "Importado via Excel (a.xlsx)",
+      updated_at: "2026-12-10T10:00:01.000Z",
+      importHash: null,
+    });
+
+    // Upload 2 reimportou o mesmo selo em outro momento com grafia canônica e uma medição de campo
+    const lote2_item1 = makeServicoRow({
+      id: "e2-1",
+      selo_id: "selo-h6",
+      desc: "Portão metálico",
+      qtd: 1,
+      valorFinal: 900,
+      adicao: 1,
+      localizacaoTratada: "Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      logRegistro: "Importado via Excel (b.xlsx)",
+      updated_at: "2026-12-11T15:00:00.000Z",
+      importHash: null,
+    });
+    const lote2_item2 = makeServicoRow({
+      id: "e2-2",
+      selo_id: "selo-h6",
+      desc: "Portão metálico",
+      qtd: 1,
+      valorFinal: 900,
+      localizacaoTratada: "Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      logRegistro: "Importado via Excel (b.xlsx)",
+      updated_at: "2026-12-11T15:00:01.000Z",
+      importHash: null,
+    });
+
+    const plan = buildServicosDedupPlan({
+      servicos: [lote1_item1, lote1_item2, lote2_item1, lote2_item2],
+      areas,
+      selosReferencia: selos,
+    });
+
+    // 4 linhas viram exatamente 2 (os 2 itens legítimos do selo, sem duplicar 2x2)
+    expect(plan.duplicateRowsToDelete).toBe(2);
+    expect(plan.repeatedBatchCount).toBe(2);
+    expect(plan.deleteIds).toEqual(expect.arrayContaining(["e1-1", "e1-2"]));
+    expect(plan.deleteIds).not.toContain("e2-1");
+    expect(plan.deleteIds).not.toContain("e2-2");
+  });
+
+  it("detecta selos duplicados na aba Selos quando poligonal difere entre '2' e 'Poligonal 2'", () => {
+    const seloA = makeSelo("s1", "H6", "Alto da bica - Passarinho", "2", "area-1");
+    const seloB = makeSelo("s2", "H06", "Alto da bica - Passarinho", "Poligonal 2", "area-1");
+
+    const audit = auditSealDuplicatesAndFormatting({
+      selos: [seloA, seloB],
+      servicos: [],
+    });
+
+    expect(audit.duplicateGroups).toHaveLength(1);
+    expect(audit.duplicateGroups[0].duplicates).toHaveLength(1);
+  });
+});

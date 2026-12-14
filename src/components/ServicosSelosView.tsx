@@ -537,8 +537,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     () =>
       groupServicosComAlteracao(
         alteredSearchSelos.flatMap((s) => s.itensAlterados.map((x) => x.item)),
+        {
+          areas,
+          selosReferencia: selosCruzadosAba.length > 0 ? selosCruzadosAba : selosBase,
+        },
       ),
-    [alteredSearchSelos],
+    [alteredSearchSelos, areas, selosCruzadosAba, selosBase],
   );
 
   const buildSearchExportFilterLabel = () => {
@@ -1604,8 +1608,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   }, [reportItems, reportSearch, reportTypeFilter]);
 
   const filteredReportGroups = useMemo(
-    () => groupServicosComAlteracao(filteredReportItems),
-    [filteredReportItems],
+    () =>
+      groupServicosComAlteracao(filteredReportItems, {
+        areas,
+        selosReferencia: selosCruzadosAba.length > 0 ? selosCruzadosAba : selosBase,
+      }),
+    [filteredReportItems, areas, selosCruzadosAba, selosBase],
   );
 
   const reportTotals = useMemo(() => {

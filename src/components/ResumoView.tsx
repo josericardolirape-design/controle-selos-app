@@ -50,11 +50,14 @@ import {
   SELO_TETO_ORCAMENTO,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
-import type {
-  PrazoPrintOption,
-  ResumoLocalizacaoItem,
-  TetoPrintOption,
+import {
+  groupSealsByLocationAlpha,
+  type PrazoPrintOption,
+  type ResumoLocalizacaoItem,
+  type ResumoSeloEmAndamentoItem,
+  type TetoPrintOption,
 } from "../utils/resumoPdf";
+import { computeDurationDays } from "../utils/sealListFilter";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 
 interface ResumoViewProps {
@@ -129,7 +132,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const showFilterBody = isDesktop || filtersExpanded;
 
   // Paginação progressiva para listas longas
-  const [visibleFinalizadosCount, setVisibleFinalizadosCount] = useState(LIST_PAGE_SIZE);
+  const [visibleEmAndamentoGroupsCount, setVisibleEmAndamentoGroupsCount] = useState(12);
+  const [visibleFinalizadosGroupsCount, setVisibleFinalizadosGroupsCount] = useState(12);
   const [visiblePrazosCount, setVisiblePrazosCount] = useState(LIST_PAGE_SIZE);
   const [visibleTetoCount, setVisibleTetoCount] = useState(LIST_PAGE_SIZE);
 
@@ -194,7 +198,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   }, [localizacoesDisponiveis, localizacao]);
 
   useEffect(() => {
-    setVisibleFinalizadosCount(LIST_PAGE_SIZE);
+    setVisibleEmAndamentoGroupsCount(12);
+    setVisibleFinalizadosGroupsCount(12);
   }, [inicio, fim, construtora, localizacao, syncVersion]);
 
   useEffect(() => {
@@ -378,6 +383,44 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       );
   }, [data, areas, poligonaisDetalhadas, selosEmAndamento, construtora, localizacao]);
 
+  const emAndamentoDetalhados = useMemo<ResumoSeloEmAndamentoItem[]>(() => {
+    const areaByKey = new Map<string, AreaItem>();
+    areas.forEach((a) => areaByKey.set(normalizeArea(a.nome), a));
+    const targetComp = construtora ? normalizeText(construtora) : "";
+    const targetLoc = localizacao ? normalizeArea(localizacao) : "";
+    const todayIso = todayIsoDate();
+
+    const list: ResumoSeloEmAndamentoItem[] = [];
+    for (const selo of selosEmAndamento) {
+      if (selo.status !== "em_andamento" || selo.deleted_at) continue;
+      const area = areaByKey.get(normalizeArea(selo.localizacao));
+      const compName = area?.construtora || "Sem construtora";
+      const locName = area?.nome || selo.localizacao;
+      if (targetComp && normalizeText(compName) !== targetComp) continue;
+      if (targetLoc && normalizeArea(locName) !== targetLoc) continue;
+
+      list.push({
+        numero_selo: selo.numero_selo,
+        construtora: compName,
+        localizacao: locName,
+        poligonal: selo.poligonal,
+        data_inicio: selo.data_inicio,
+        dias_em_andamento: computeDurationDays(selo.data_inicio, todayIso),
+      });
+    }
+    return list;
+  }, [selosEmAndamento, areas, construtora, localizacao]);
+
+  const emAndamentoAgrupados = useMemo(
+    () => groupSealsByLocationAlpha(emAndamentoDetalhados),
+    [emAndamentoDetalhados],
+  );
+
+  const finalizadosAgrupados = useMemo(
+    () => groupSealsByLocationAlpha(data?.finalizados || []),
+    [data],
+  );
+
   // Auditoria de teto orçamentário (exclusivo PC)
   const orcamentoResumo = useMemo(() => {
     if (!isDesktop) return null;
@@ -552,6 +595,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
         {
           data,
           localizacoes: resumoPorLocalizacao,
+          emAndamento: emAndamentoDetalhados,
           construtoraFiltro: construtora,
           localizacaoFiltro: localizacao,
           totalEmAndamento,
@@ -1443,64 +1487,162 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             )}
           </section>
 
-          {/* 4. Detalhamento de Selos Finalizados */}
+          {/* 4. Detalhamento de Selos em Andamento (antes dos finalizados, agrupados por localização A-Z) */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900">
+                Selos em andamento {filtroSubtitulo ? `· ${filtroSubtitulo}` : ""}
+              </h2>
+              <span className="text-xs font-mono-tabular text-slate-500">
+                {emAndamentoDetalhados.length} itens · {emAndamentoAgrupados.length} locais (A–Z)
+              </span>
+            </div>
+
+            {emAndamentoAgrupados.length === 0 ? (
+              <p className="text-sm text-slate-500 py-4 text-center">
+                Nenhum selo em andamento para o filtro selecionado.
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {emAndamentoAgrupados
+                  .slice(0, visibleEmAndamentoGroupsCount)
+                  .map((group) => (
+                    <div
+                      key={group.localizacao}
+                      className="rounded-xl border border-slate-200 overflow-hidden"
+                    >
+                      <div className="bg-blue-50/70 border-b border-slate-200 px-3.5 py-2 flex items-center justify-between gap-2">
+                        <span className="text-xs sm:text-sm font-bold text-blue-950 truncate">
+                          {group.localizacao}
+                        </span>
+                        <span className="text-[11px] font-mono-tabular font-semibold text-blue-800 shrink-0">
+                          {group.items.length} {group.items.length === 1 ? "selo" : "selos"}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-100 px-3.5">
+                        {group.items.map((selo, idx) => {
+                          const compTheme = getConstrutoraTheme(selo.construtora);
+                          return (
+                            <div
+                              key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}
+                              className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-bold font-mono-tabular text-slate-900">
+                                  Selo {selo.numero_selo}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                  <span>{selo.construtora}</span>
+                                </span>
+                                <span className="text-xs text-slate-500">
+                                  Polig. {selo.poligonal}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-600 font-mono-tabular shrink-0">
+                                Início: {selo.data_inicio ? formatDateBR(selo.data_inicio) : "—"}{" "}
+                                <span aria-hidden="true">·</span> Em andamento
+                                {selo.dias_em_andamento !== null && (
+                                  <>
+                                    {" "}
+                                    <span aria-hidden="true">·</span> {selo.dias_em_andamento}{" "}
+                                    {selo.dias_em_andamento === 1 ? "dia" : "dias"}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                {emAndamentoAgrupados.length > visibleEmAndamentoGroupsCount && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleEmAndamentoGroupsCount((c) => c + 12)}
+                    className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
+                  >
+                    Mostrar mais localizações ({emAndamentoAgrupados.length - visibleEmAndamentoGroupsCount} restantes)
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* 5. Detalhamento de Selos Finalizados (agrupados por localização A-Z) */}
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-bold text-slate-900">
                 Selos finalizados {filtroSubtitulo ? `· ${filtroSubtitulo}` : ""}
               </h2>
               <span className="text-xs font-mono-tabular text-slate-500">
-                {data.finalizados.length} itens
+                {data.finalizados.length} itens · {finalizadosAgrupados.length} locais (A–Z)
               </span>
             </div>
 
-            {data.finalizados.length === 0 ? (
+            {finalizadosAgrupados.length === 0 ? (
               <p className="text-sm text-slate-500 py-4 text-center">
                 Nenhum selo finalizado para o filtro selecionado.
               </p>
             ) : (
               <div className="space-y-3">
-                <div className="divide-y divide-slate-100">
-                  {data.finalizados.slice(0, visibleFinalizadosCount).map((selo, idx) => {
-                    const compTheme = getConstrutoraTheme(selo.construtora);
-                    return (
-                      <div
-                        key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}
-                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0 space-y-1">
-                          <div className="text-sm font-bold text-slate-900">
-                            <span className="font-mono-tabular">Selo {selo.numero_selo}</span>{" "}
-                            <span className="text-slate-400 font-normal">·</span>{" "}
-                            <span>{selo.localizacao}</span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-                            <span
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
-                            >
-                              <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                              <span>{selo.construtora}</span>
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span>{selo.poligonal}</span>
-                          </div>
-                        </div>
-                        <div className="text-xs text-slate-600 font-mono-tabular shrink-0">
-                          {formatDateBR(selo.data_inicio)} → {formatDateBR(selo.data_fim)}{" "}
-                          <span aria-hidden="true">·</span> {selo.duracao_dias}{" "}
-                          {selo.duracao_dias === 1 ? "dia" : "dias"}
-                        </div>
+                {finalizadosAgrupados
+                  .slice(0, visibleFinalizadosGroupsCount)
+                  .map((group) => (
+                    <div
+                      key={group.localizacao}
+                      className="rounded-xl border border-slate-200 overflow-hidden"
+                    >
+                      <div className="bg-emerald-50/70 border-b border-slate-200 px-3.5 py-2 flex items-center justify-between gap-2">
+                        <span className="text-xs sm:text-sm font-bold text-[#176b4d] truncate">
+                          {group.localizacao}
+                        </span>
+                        <span className="text-[11px] font-mono-tabular font-semibold text-[#176b4d] shrink-0">
+                          {group.items.length} {group.items.length === 1 ? "selo" : "selos"}
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
-                {data.finalizados.length > visibleFinalizadosCount && (
+                      <div className="divide-y divide-slate-100 px-3.5">
+                        {group.items.map((selo, idx) => {
+                          const compTheme = getConstrutoraTheme(selo.construtora);
+                          return (
+                            <div
+                              key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}
+                              className="py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-bold font-mono-tabular text-slate-900">
+                                  Selo {selo.numero_selo}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                                >
+                                  <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                                  <span>{selo.construtora}</span>
+                                </span>
+                                <span className="text-xs text-slate-500">
+                                  Polig. {selo.poligonal}
+                                </span>
+                              </div>
+                              <div className="text-xs text-slate-600 font-mono-tabular shrink-0">
+                                {formatDateBR(selo.data_inicio)} → {formatDateBR(selo.data_fim)}{" "}
+                                <span aria-hidden="true">·</span> {selo.duracao_dias}{" "}
+                                {selo.duracao_dias === 1 ? "dia" : "dias"}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                {finalizadosAgrupados.length > visibleFinalizadosGroupsCount && (
                   <button
                     type="button"
-                    onClick={() => setVisibleFinalizadosCount((c) => c + LIST_PAGE_SIZE)}
+                    onClick={() => setVisibleFinalizadosGroupsCount((c) => c + 12)}
                     className="w-full min-h-[40px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700"
                   >
-                    Mostrar mais ({data.finalizados.length - visibleFinalizadosCount} restantes)
+                    Mostrar mais localizações ({finalizadosAgrupados.length - visibleFinalizadosGroupsCount} restantes)
                   </button>
                 )}
               </div>
@@ -2573,6 +2715,98 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                           {loc.mediaDias !== null ? formatDecimal(loc.mediaDias, 1) : "—"}
                         </td>
                       </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {emAndamentoAgrupados.length > 0 && (
+              <div>
+                <h2 className="text-sm font-bold mb-1.5">
+                  Selos em Andamento ({emAndamentoDetalhados.length})
+                </h2>
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100">
+                      <th className="py-1.5 px-2">Selo</th>
+                      <th className="py-1.5 px-2">Localização</th>
+                      <th className="py-1.5 px-2">Polig.</th>
+                      <th className="py-1.5 px-2">Início</th>
+                      <th className="py-1.5 px-2">Situação</th>
+                      <th className="py-1.5 px-2 text-right">Dias</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {emAndamentoAgrupados.map((group) => (
+                      <React.Fragment key={group.localizacao}>
+                        <tr className="bg-blue-50 border-y border-slate-300">
+                          <td colSpan={5} className="py-1 px-2 font-bold text-blue-950">
+                            {group.localizacao}
+                          </td>
+                          <td className="py-1 px-2 text-right font-mono-tabular font-semibold text-blue-900">
+                            {group.items.length} {group.items.length === 1 ? "selo" : "selos"}
+                          </td>
+                        </tr>
+                        {group.items.map((selo, idx) => (
+                          <tr key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}>
+                            <td className="py-1 px-2 font-bold font-mono-tabular">{selo.numero_selo}</td>
+                            <td className="py-1 px-2">{selo.localizacao}</td>
+                            <td className="py-1 px-2">{selo.poligonal}</td>
+                            <td className="py-1 px-2 font-mono-tabular">
+                              {selo.data_inicio ? formatDateBR(selo.data_inicio) : "—"}
+                            </td>
+                            <td className="py-1 px-2">Em and.</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">
+                              {selo.dias_em_andamento !== null ? selo.dias_em_andamento : "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </React.Fragment>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {finalizadosAgrupados.length > 0 && (
+              <div>
+                <h2 className="text-sm font-bold mb-1.5">
+                  Selos Finalizados ({data.finalizados.length})
+                </h2>
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-300 bg-slate-100">
+                      <th className="py-1.5 px-2">Selo</th>
+                      <th className="py-1.5 px-2">Localização</th>
+                      <th className="py-1.5 px-2">Polig.</th>
+                      <th className="py-1.5 px-2">Início</th>
+                      <th className="py-1.5 px-2">Fim</th>
+                      <th className="py-1.5 px-2 text-right">Dias</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {finalizadosAgrupados.map((group) => (
+                      <React.Fragment key={group.localizacao}>
+                        <tr className="bg-emerald-50 border-y border-slate-300">
+                          <td colSpan={5} className="py-1 px-2 font-bold text-[#176b4d]">
+                            {group.localizacao}
+                          </td>
+                          <td className="py-1 px-2 text-right font-mono-tabular font-semibold text-[#176b4d]">
+                            {group.items.length} {group.items.length === 1 ? "selo" : "selos"}
+                          </td>
+                        </tr>
+                        {group.items.map((selo, idx) => (
+                          <tr key={`${selo.localizacao}-${selo.poligonal}-${selo.numero_selo}-${idx}`}>
+                            <td className="py-1 px-2 font-bold font-mono-tabular">{selo.numero_selo}</td>
+                            <td className="py-1 px-2">{selo.localizacao}</td>
+                            <td className="py-1 px-2">{selo.poligonal}</td>
+                            <td className="py-1 px-2 font-mono-tabular">{formatDateBR(selo.data_inicio)}</td>
+                            <td className="py-1 px-2 font-mono-tabular">{formatDateBR(selo.data_fim)}</td>
+                            <td className="py-1 px-2 text-right font-mono-tabular">{selo.duracao_dias}</td>
+                          </tr>
+                        ))}
+                      </React.Fragment>
                     ))}
                   </tbody>
                 </table>

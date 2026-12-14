@@ -115,7 +115,7 @@ export interface SyncTransport {
   updateSeloLegacyId?(id: string, legacyId: string): Promise<void>;
 }
 
-function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem {
+export function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSeloItem {
   const rowNumber = Number(raw.legacy_row_number ?? raw.row_number ?? 0) || 0;
   const adicao = raw.adicao !== null && raw.adicao !== undefined ? Number(raw.adicao) : 0;
   const supressao =
@@ -2017,6 +2017,23 @@ export async function createLocalServicoSeloAndEnqueue(
   const areaKey = normalizeArea(loc);
   const polyKey = normalizeText(poly);
   const sealKey = normalizeSeal(numeroSelo);
+  const tipoNorm = normalizeArea(tipoServico);
+  const servNorm = normalizeArea(servico);
+
+  const dupLocalPending = await targetDb.servicos_selos
+    .where("localizacao_normalizada")
+    .equals(areaKey)
+    .filter(
+      (r) =>
+        Boolean(r._pending) &&
+        normalizeSeal(r.seloConcatenado || `${r.colunaI || ""}${r.colunaJ || ""}`) === sealKey &&
+        normalizeArea(r.colM?.valorFormatado || "") === tipoNorm &&
+        normalizeArea(r.colO?.valorFormatado || "") === servNorm,
+    )
+    .first();
+  if (dupLocalPending) {
+    return dupLocalPending;
+  }
 
   const matchedSelo = await targetDb.selos
     .where("localizacao_normalizada")
@@ -2024,7 +2041,9 @@ export async function createLocalServicoSeloAndEnqueue(
     .filter(
       (s) =>
         !s.deleted_at &&
-        s.poligonal_normalizada === polyKey &&
+        (s.poligonal_normalizada === polyKey ||
+          s.poligonal_normalizada.replace(/^(?:poligonal|polig|pol)\s*/i, "") ===
+            polyKey.replace(/^(?:poligonal|polig|pol)\s*/i, "")) &&
         s.numero_selo_normalizado === sealKey,
     )
     .first();
