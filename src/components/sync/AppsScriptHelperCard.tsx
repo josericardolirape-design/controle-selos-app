@@ -28,6 +28,21 @@ interface AppsScriptHelperCardProps {
   onScriptValidated?: (parserVersion: number, detectedVersion?: string) => void;
 }
 
+const APPS_SCRIPT_MANIFEST_JSON = `{
+  "timeZone": "America/Recife",
+  "dependencies": {},
+  "exceptionLogging": "STACKDRIVER",
+  "runtimeVersion": "V8",
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive"
+  ],
+  "webapp": {
+    "executeAs": "USER_DEPLOYING",
+    "access": "ANYONE_ANONYMOUS"
+  }
+}`;
+
 export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
   gasUrl,
   isOnline = true,
@@ -37,6 +52,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
   onScriptValidated,
 }) => {
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedManifest, setCopiedManifest] = useState(false);
   const [customGasUrl, setCustomGasUrl] = useState(gasUrl);
   const [testingUrl, setTestingUrl] = useState(false);
   const [testingDrive, setTestingDrive] = useState(false);
@@ -203,6 +219,16 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
     }
   };
 
+  const handleCopyManifest = async () => {
+    try {
+      await navigator.clipboard.writeText(APPS_SCRIPT_MANIFEST_JSON);
+      setCopiedManifest(true);
+      window.setTimeout(() => setCopiedManifest(false), 2500);
+    } catch {
+      setCopiedManifest(false);
+    }
+  };
+
   const handleDownloadScript = async () => {
     const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../../data/optimizedAppsScript");
     const blob = new Blob([OPTIMIZED_APPS_SCRIPT_CODE], {
@@ -346,6 +372,15 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
 
         <button
           type="button"
+          onClick={() => void handleCopyManifest()}
+          className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+        >
+          {copiedManifest ? <Check className="w-3.5 h-3.5 text-[#176b4d]" /> : <Copy className="w-3.5 h-3.5" />}
+          <span>{copiedManifest ? "appsscript.json copiado!" : "Copiar appsscript.json"}</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setShowRawScript((prev) => !prev)}
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
         >
@@ -368,23 +403,43 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
             </p>
           )}
           {!driveTestResult.ok && (
-            <ul className="list-disc pl-4 text-[11px] space-y-0.5 text-red-900">
-              <li>
-                Copie o <strong>Script v2.14</strong> acima, cole em <strong>Extensões &gt; Apps Script</strong> e salve.
-              </li>
-              <li>
-                Execute a função <strong>autorizarDrive</strong> no editor: na tela de permissão do Google, marque a caixa{" "}
-                <strong>&ldquo;Ver, editar, criar e excluir todos os seus arquivos do Google Drive&rdquo;</strong> (se ficar só leitura, o envio falha em <code>createFolder</code>).
-              </li>
-              <li>
-                Em <strong>Configurações do projeto</strong> (engrenagem) &gt; se o manifesto{" "}
-                <code>appsscript.json</code> estiver visível com <code>oauthScopes</code>, remova{" "}
-                <code>drive.readonly</code> ou inclua <code>https://www.googleapis.com/auth/drive</code>.
-              </li>
-              <li>
-                Por fim: <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis) &gt; Executar como: Eu &gt; Quem pode acessar: Qualquer pessoa &gt; Versão: Nova versão &gt; Implantar</strong>.
-              </li>
-            </ul>
+            <div className="space-y-2 pt-1">
+              <ul className="list-disc pl-4 text-[11px] space-y-1 text-red-900">
+                <li>
+                  Se <strong>autorizarDrive</strong> deu erro direto no editor sem abrir a janela de permissão do Google, o acesso anterior está salvo sem a caixa do Drive marcada (ou há outro arquivo <code>.gs</code> no projeto com <code>@OnlyCurrentDoc</code> / <code>oauthScopes</code> limitado).
+                </li>
+                <li>
+                  No editor do Apps Script, vá em <strong>Configurações do projeto (engrenagem)</strong> &gt; marque{" "}
+                  <strong>&ldquo;Mostrar o arquivo de manifesto appsscript.json no editor&rdquo;</strong>, abra o arquivo{" "}
+                  <code>appsscript.json</code>, substitua pelo conteúdo abaixo e salve (<code>Ctrl+S</code>).
+                </li>
+                <li>
+                  Se ainda não pedir permissão, acesse{" "}
+                  <a
+                    href="https://myaccount.google.com/connections"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    referrerPolicy="no-referrer"
+                    className="underline font-bold"
+                  >
+                    myaccount.google.com/connections
+                  </a>
+                  , remova o acesso deste projeto do Apps Script, volte ao editor e execute{" "}
+                  <strong>autorizarDrive</strong> marcando <strong>Selecionar tudo</strong> (incluindo Drive).
+                </li>
+                <li>
+                  Depois publique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>.
+                </li>
+              </ul>
+              <button
+                type="button"
+                onClick={() => void handleCopyManifest()}
+                className="min-h-[32px] px-3 py-1 rounded-lg bg-white border border-red-300 hover:bg-red-100 text-red-900 text-[11px] font-bold inline-flex items-center gap-1.5"
+              >
+                {copiedManifest ? <Check className="w-3.5 h-3.5 text-[#176b4d]" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedManifest ? "appsscript.json copiado!" : "Copiar appsscript.json (permissão total Drive)"}</span>
+              </button>
+            </div>
           )}
         </div>
       )}

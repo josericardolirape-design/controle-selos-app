@@ -1930,25 +1930,34 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     )}
                     <ul className="list-disc pl-4 space-y-1 text-[11px] text-slate-700 leading-relaxed">
                       <li>
-                        Copie o <strong>Script v2.14</strong> acima, cole em{" "}
-                        <strong>Extensões &gt; Apps Script</strong> e salve (<code>Ctrl+S</code>).
+                        Se <code>autorizarDrive</code> der erro de permissão direto no editor sem abrir a
+                        janela de consentimento do Google: ative <strong>Configurações do projeto &gt;
+                        Mostrar &ldquo;appsscript.json&rdquo;</strong> e confira se{" "}
+                        <code>oauthScopes</code> inclui{" "}
+                        <code>https://www.googleapis.com/auth/drive</code> (e confirme que nenhum
+                        outro arquivo <code>.gs</code> no projeto tem <code>@OnlyCurrentDoc</code>).
                       </li>
                       <li>
-                        Execute a função <strong>autorizarDrive</strong> com a{" "}
-                        <strong>mesma conta Google</strong> dona da planilha e, na janela de permissão,
-                        marque a caixa{" "}
-                        <strong>&ldquo;Ver, editar, criar e excluir todos os seus arquivos do Google Drive&rdquo;</strong>{" "}
-                        (se ficar só leitura, falha em <code>createFolder</code>).
+                        Se você já autorizou antes sem marcar a caixa do Drive, remova o acesso antigo
+                        do script em{" "}
+                        <a
+                          href="https://myaccount.google.com/connections"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          referrerPolicy="no-referrer"
+                          className="underline font-bold text-red-800"
+                        >
+                          myaccount.google.com/connections
+                        </a>
+                        , execute <code>autorizarDrive</code> novamente e marque{" "}
+                        <strong>Selecionar tudo</strong> (acesso completo ao Drive).
                       </li>
                       <li>
-                        Se em <strong>Configurações do projeto</strong> existir <code>appsscript.json</code>{" "}
-                        com <code>oauthScopes</code>, remova <code>drive.readonly</code> ou inclua{" "}
-                        <code>https://www.googleapis.com/auth/drive</code>.
-                      </li>
-                      <li>
-                        Publique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>{" "}
-                        com <strong>Executar como: Eu</strong>, <strong>Quem pode acessar: Qualquer pessoa</strong>{" "}
-                        e <strong>Versão: Nova versão</strong>.
+                        Por fim, publique em{" "}
+                        <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>{" "}
+                        com <strong>Executar como: Eu</strong>,{" "}
+                        <strong>Quem pode acessar: Qualquer pessoa</strong> e{" "}
+                        <strong>Versão: Nova versão</strong>.
                       </li>
                     </ul>
                     {driveQuickTestResult && (
