@@ -160,3 +160,56 @@ describe("Desambiguação de PDFs repetidos por CPF único (moradores_cpf)", () 
     expect(result[0].matchedSelo).toBeNull();
   });
 });
+
+describe("Apps Script v2.14 e diagnóstico real de gravação no Google Drive", () => {
+  it("gera código JS sintaticamente válido na versão 2.14 com rota real de teste e autorizarDrive de gravação", async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
+    expect(() => new Function(OPTIMIZED_APPS_SCRIPT_CODE)).not.toThrow();
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("2.14-supabase-local-sync");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("supportsTestDrive: true");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("/api/selos/test-drive");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("function autorizarDrive()");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("rootFolder.createFolder");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("rootFolder.createFile");
+  });
+
+  it("não retorna falso positivo quando a implantação (ex.: 2.13) responde apenas leitura em list-pdfs sem /api/selos/test-drive", async () => {
+    const { testGasDriveAccess } = await import("../services/checklistClient");
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const parsedBody = JSON.parse(String(init?.body || "{}"));
+      if (parsedBody.route === "/api/selos/test-drive") {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: { message: "Rota não encontrada", code: "route_not_found" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          folderFound: false,
+          folderName: "Checklist de Obras - Laudos PDF",
+          folderUrl: null,
+          files: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    try {
+      const res = await testGasDriveAccess(
+        "https://script.google.com/macros/s/AKfycbzTest/exec",
+        true,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.readOnlyVerified).toBe(true);
+      expect(res.needsScriptUpdate).toBe(true);
+      expect(res.needsDriveAuth).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

@@ -1,6 +1,6 @@
-// Código otimizado do Google Apps Script (v2.11) — compatível 100% com a planilha atual
+// Código otimizado do Google Apps Script (v2.14) — compatível 100% com a planilha atual
 // com reconciliação Supabase -> Planilha Google, atualização/criação automática das abas "Local - ...",
-// laudos PDF no Drive, Coluna W, catálogo e quantidades previstas na aba Poligonais.
+// laudos PDF no Drive com teste real de gravação, Coluna W, catálogo e quantidades previstas na aba Poligonais.
 
 export const OPTIMIZED_APPS_SCRIPT_CODE = `const SELOS_HEADERS = [
   "id",
@@ -416,10 +416,11 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.11-supabase-local-sync",
+      version: "2.14-supabase-local-sync",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
       supportsDrivePdfUpload: true,
+      supportsTestDrive: true,
       supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
     };
@@ -478,9 +479,10 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosEmAndamento: openSelos,
       selosTodos: allSelos,
       supportsServicosSelos: true,
+      supportsTestDrive: true,
       supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.11-supabase-local-sync",
+      versaoScript: "2.14-supabase-local-sync",
     };
   }
 
@@ -2512,7 +2514,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.11-supabase-local-sync",
+      versaoScript: "2.14-supabase-local-sync",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2566,7 +2568,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 5,
-    versaoScript: "2.11-supabase-local-sync",
+    versaoScript: "2.14-supabase-local-sync",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2972,6 +2974,19 @@ function getOrCreateRootPdfFolder_() {
   return DriveApp.createFolder(ROOT_FOLDER_NAME);
 }
 
+function isDriveAuthScopeError_(err) {
+  const msg = String((err && err.message) || err || "").toLowerCase();
+  return (
+    msg.indexOf("auth/drive") >= 0 ||
+    msg.indexOf("permissões necessárias") >= 0 ||
+    msg.indexOf("permissoes necessarias") >= 0 ||
+    msg.indexOf("authorization") >= 0 ||
+    msg.indexOf("autorização") >= 0 ||
+    msg.indexOf("autorizacao") >= 0 ||
+    msg.indexOf("createfolder") >= 0
+  );
+}
+
 function testDriveAccess_(checkWrite) {
   const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
   const existing = findActiveChildFolder_(null, ROOT_FOLDER_NAME);
@@ -2981,22 +2996,64 @@ function testDriveAccess_(checkWrite) {
       writable: Boolean(existing),
       folderFound: Boolean(existing),
       folderName: ROOT_FOLDER_NAME,
+      versaoScript: "2.14-supabase-local-sync",
       message: existing
         ? "Leitura do Google Drive autorizada!"
-        : "Google Drive autorizado (pasta raiz será criada no primeiro envio).",
+        : "Leitura do Google Drive autorizada (pasta raiz será criada no primeiro envio).",
     };
   }
-  const rootFolder = existing || DriveApp.createFolder(ROOT_FOLDER_NAME);
-  const probe = rootFolder.createFile(
-    Utilities.newBlob("ok", "text/plain", "_teste_permissao_drive.txt"),
-  );
-  probe.setTrashed(true);
+
+  let rootFolder = existing;
+  if (!rootFolder) {
+    try {
+      rootFolder = DriveApp.createFolder(ROOT_FOLDER_NAME);
+    } catch (createErr) {
+      throw apiError_(
+        (createErr && createErr.message) || "Sem permissão para criar pasta no Google Drive.",
+        "drive_auth_error",
+      );
+    }
+  }
+
+  try {
+    const probeFolder = rootFolder.createFolder("_teste_permissao_drive");
+    probeFolder.setTrashed(true);
+    const probe = rootFolder.createFile(
+      Utilities.newBlob("ok", "text/plain", "_teste_permissao_drive.txt"),
+    );
+    probe.setTrashed(true);
+  } catch (writeErr) {
+    // Se a pasta encontrada for somente leitura de outro usuário (não erro global de escopo OAuth), cria pasta própria gravável
+    if (existing && !isDriveAuthScopeError_(writeErr)) {
+      try {
+        rootFolder = DriveApp.createFolder(ROOT_FOLDER_NAME);
+        const probeFolder = rootFolder.createFolder("_teste_permissao_drive");
+        probeFolder.setTrashed(true);
+        const probe = rootFolder.createFile(
+          Utilities.newBlob("ok", "text/plain", "_teste_permissao_drive.txt"),
+        );
+        probe.setTrashed(true);
+      } catch (retryErr) {
+        throw apiError_(
+          (retryErr && retryErr.message) || "Sem permissão de gravação no Google Drive.",
+          "drive_auth_error",
+        );
+      }
+    } else {
+      throw apiError_(
+        (writeErr && writeErr.message) || "Sem permissão de gravação no Google Drive.",
+        "drive_auth_error",
+      );
+    }
+  }
+
   return {
     ok: true,
     writable: true,
     folderFound: true,
     folderName: ROOT_FOLDER_NAME,
-    message: "Google Drive autorizado com leitura e gravação nesta implantação!",
+    versaoScript: "2.14-supabase-local-sync",
+    message: "Google Drive autorizado com leitura, criação de pastas e gravação de PDFs!",
   };
 }
 
@@ -3077,8 +3134,8 @@ function uploadSeloPdfToDrive_(payload) {
 
 function listSeloPdfsInDrive_() {
   const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
-  const rootFolders = DriveApp.getFoldersByName(ROOT_FOLDER_NAME);
-  if (!rootFolders.hasNext()) {
+  const rootFolder = findActiveChildFolder_(null, ROOT_FOLDER_NAME);
+  if (!rootFolder) {
     return {
       ok: true,
       folderFound: false,
@@ -3088,7 +3145,6 @@ function listSeloPdfsInDrive_() {
     };
   }
 
-  const rootFolder = rootFolders.next();
   const collected = [];
   const seenIds = new Set();
   const MAX_FILES = 1500;
@@ -3414,7 +3470,7 @@ function reconcileSupabaseAuthority_(spreadsheet, data, payload, _tz) {
 
   return {
     ok: true,
-    versaoScript: "2.11-supabase-local-sync",
+    versaoScript: "2.14-supabase-local-sync",
     stats: {
       areasCreated,
       areasUpdated,
@@ -3456,6 +3512,6 @@ function myFunction() {
 
 function autorizarDrive() {
   const res = testDriveAccess_(true);
-  Logger.log(res.message);
+  Logger.log(res.message + " Agora publique em Implantar > Gerenciar implantações > Editar > Versão: Nova versão > Implantar.");
   return res;
 }`;

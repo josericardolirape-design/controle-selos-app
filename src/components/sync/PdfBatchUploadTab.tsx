@@ -1215,7 +1215,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.11.gs";
+    a.download = "checklist-obras-apps-script-v2.14.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1891,21 +1891,37 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                   <div className="mt-2 rounded-lg border border-red-200 bg-white/80 p-3 text-xs text-red-900 space-y-2">
                     <div className="font-bold flex flex-wrap items-center justify-between gap-2">
                       <span>Por que o Drive ainda bloqueou o envio:</span>
-                      <button
-                        type="button"
-                        onClick={() => void handleQuickTestDrive()}
-                        disabled={driveQuickTestBusy || !isOnline}
-                        className="px-2.5 py-1 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-800 text-[11px] font-bold inline-flex items-center gap-1.5"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${driveQuickTestBusy ? "animate-spin" : ""}`}
-                        />
-                        <span>
-                          {driveQuickTestBusy
-                            ? "Testando Drive..."
-                            : "Testar permissão do Drive nesta URL"}
-                        </span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUpdatedGasScript()}
+                          className="px-2.5 py-1 rounded-lg bg-[#176b4d] hover:bg-[#13583f] text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                        >
+                          {copiedGasScript ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>
+                            {copiedGasScript ? "Script v2.14 copiado!" : "Copiar Script v2.14"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickTestDrive()}
+                          disabled={driveQuickTestBusy || !isOnline}
+                          className="px-2.5 py-1 rounded-lg border border-red-300 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-800 text-[11px] font-bold inline-flex items-center gap-1.5"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${driveQuickTestBusy ? "animate-spin" : ""}`}
+                          />
+                          <span>
+                            {driveQuickTestBusy
+                              ? "Testando Drive..."
+                              : "Testar permissão do Drive nesta URL"}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                     {uploadSummary.driveErrorDetail && (
                       <p className="text-[11px] font-mono bg-red-50 border border-red-200 rounded px-2 py-1 text-red-900 break-words">
@@ -1914,20 +1930,25 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     )}
                     <ul className="list-disc pl-4 space-y-1 text-[11px] text-slate-700 leading-relaxed">
                       <li>
-                        Em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>,
-                        verifique: <strong>Executar como: Eu</strong> e{" "}
-                        <strong>Quem pode acessar: Qualquer pessoa</strong>.
+                        Copie o <strong>Script v2.14</strong> acima, cole em{" "}
+                        <strong>Extensões &gt; Apps Script</strong> e salve (<code>Ctrl+S</code>).
                       </li>
                       <li>
-                        Se clicou em <strong>Nova implantação</strong> em vez de editar a existente,
-                        foi gerada uma <strong>nova URL /exec</strong> — cole essa URL nova na
-                        seção <em>Apps Script</em> desta aba antes de reenviar.
+                        Execute a função <strong>autorizarDrive</strong> com a{" "}
+                        <strong>mesma conta Google</strong> dona da planilha e, na janela de permissão,
+                        marque a caixa{" "}
+                        <strong>&ldquo;Ver, editar, criar e excluir todos os seus arquivos do Google Drive&rdquo;</strong>{" "}
+                        (se ficar só leitura, falha em <code>createFolder</code>).
                       </li>
                       <li>
-                        Ao editar a implantação existente, lembre de trocar{" "}
-                        <strong>Versão</strong> para <strong>Nova versão</strong> antes de clicar
-                        em <strong>Implantar</strong>, e execute <code>autorizarDrive</code> com a{" "}
-                        <strong>mesma conta Google</strong> dona da planilha.
+                        Se em <strong>Configurações do projeto</strong> existir <code>appsscript.json</code>{" "}
+                        com <code>oauthScopes</code>, remova <code>drive.readonly</code> ou inclua{" "}
+                        <code>https://www.googleapis.com/auth/drive</code>.
+                      </li>
+                      <li>
+                        Publique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>{" "}
+                        com <strong>Executar como: Eu</strong>, <strong>Quem pode acessar: Qualquer pessoa</strong>{" "}
+                        e <strong>Versão: Nova versão</strong>.
                       </li>
                     </ul>
                     {driveQuickTestResult && (
@@ -2572,8 +2593,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                         )}
                         <span>
                           {copiedGasScript
-                            ? "Código v2.11 copiado!"
-                            : "Copiar Script Atualizado (v2.11)"}
+                            ? "Código v2.14 copiado!"
+                            : "Copiar Script Atualizado (v2.14)"}
                         </span>
                       </button>
                       <button
@@ -2597,7 +2618,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     </div>
                     <ol className="list-decimal list-inside space-y-1 text-slate-600">
                       <li>
-                        Clique em <strong>Copiar Script Atualizado (v2.11)</strong> acima.
+                        Clique em <strong>Copiar Script Atualizado (v2.14)</strong> acima.
                       </li>
                       <li>
                         Abra sua planilha no Google Sheets &gt;{" "}

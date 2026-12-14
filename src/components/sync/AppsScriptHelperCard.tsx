@@ -98,34 +98,32 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
         }
 
         const semver = parseAppsScriptSemver(health.version);
-        const isStrictlyNewerThanBase = Boolean(
-          semver && (semver.major > 2 || (semver.major === 2 && semver.minor > 11)),
+        const isLatestV214 = Boolean(
+          health.supportsTestDrive ||
+            (semver && (semver.major > 2 || (semver.major === 2 && semver.minor >= 14))),
         );
-        const isUpToDate =
-          isAppsScriptVersionAtLeast(health.version, 2, 11) ||
-          Boolean(health.supportsReconcileSupabase);
         const isCompatible =
-          isUpToDate ||
+          isLatestV214 ||
+          isAppsScriptVersionAtLeast(health.version, 2, 11) ||
+          Boolean(health.supportsReconcileSupabase) ||
           isAppsScriptVersionAtLeast(health.version, 2, 5) ||
           Boolean(health.supportsCreateServicoSelo);
 
         setDetectedVersion(health.version);
-        setDetectedIsUpToDate(isUpToDate);
+        setDetectedIsUpToDate(isLatestV214);
 
         setUrlStatusMsg({
           ok: isCompatible,
-          text: isStrictlyNewerThanBase
-            ? `Conectado com sucesso na versão ${health.version} (mais recente que o modelo base v2.11 — nenhuma atualização necessária${isNewUrl ? "; nova URL salva e compartilhada" : ""}).`
-            : isUpToDate
-              ? `Conectado com sucesso na versão ${health.version}${isNewUrl ? " (nova URL salva e compartilhada)" : ""}.`
-              : isCompatible
-                ? `Conectado na versão anterior (${health.version}). Copie o modelo base v2.11 abaixo e publique uma Nova versão para ativar todos os recursos.`
-                : `Esta URL está respondendo na versão "${health.version}". Atualize para a versão 2.11+ (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
+          text: isLatestV214
+            ? `Conectado com sucesso na versão ${health.version} (com teste real de gravação no Drive ativo${isNewUrl ? "; nova URL salva e compartilhada" : ""}).`
+            : isCompatible
+              ? `Conectado na versão ${health.version}. Falta atualizar para a v2.14 abaixo para liberar o teste real de gravação no Drive (createFolder) e os novos ajustes de permissão.`
+              : `Esta URL está respondendo na versão "${health.version}". Atualize para a v2.14 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
         });
 
         if (isCompatible) {
           const parserVer =
-            isUpToDate || isAppsScriptVersionAtLeast(health.version, 2, 7) ? 5 : 4;
+            isLatestV214 || isAppsScriptVersionAtLeast(health.version, 2, 7) ? 5 : 4;
           onScriptValidated?.(parserVer, health.version);
         }
       } catch (err) {
@@ -213,7 +211,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.11.gs";
+    a.download = "checklist-obras-apps-script-v2.14.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -272,22 +270,24 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
             </div>
             <p className={`text-xs leading-relaxed ${bodyColor}`}>
               {isConfirmedCurrent
-                ? `Conexão ativa e compatível na versão ${detectedVersion}. Caso você já rode uma versão personalizada mais recente (como 2.13+), não precisa substituir pelo modelo base v2.11.`
-                : "Gerencie aqui a URL /exec do Apps Script (para envio de PDFs no Drive, Coluna W e abas Local - ...) ou copie o modelo base v2.11 se precisar implantar em outra planilha."}
+                ? `Conexão ativa e atualizada na versão ${detectedVersion} com gravação e teste real de PDFs no Google Drive.`
+                : "Gerencie aqui a URL /exec do Apps Script (envio de PDFs no Drive, Coluna W e abas Local - ...) ou copie a versão v2.14 atualizada para colar na planilha."}
             </p>
             {showOutdatedWarning && (
               <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5 pt-0.5">
                 <li>
-                  Copie o código abaixo, abra <strong>Extensões &gt; Apps Script</strong> na
-                  planilha, substitua tudo e salve.
+                  Clique em <strong>Copiar script v2.14</strong> abaixo, abra{" "}
+                  <strong>Extensões &gt; Apps Script</strong> na planilha, substitua tudo e salve.
+                </li>
+                <li>
+                  No editor, selecione a função <strong>autorizarDrive</strong>, clique em{" "}
+                  <strong>Executar</strong> e marque a caixa{" "}
+                  <strong>&ldquo;Ver, editar, criar e excluir todos os seus arquivos do Google Drive&rdquo;</strong>.
                 </li>
                 <li>
                   Para manter a mesma URL: <strong>Implantar &gt; Gerenciar implantações &gt;
-                  Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>.
-                </li>
-                <li>
-                  Se você clicou em <em>Nova implantação</em>, cole a nova URL{" "}
-                  <code className="font-mono-tabular">/exec</code> abaixo.
+                  Editar (lápis) &gt; Versão: Nova versão &gt; Implantar</strong>. (Se criar{" "}
+                  <em>Nova implantação</em>, cole a nova URL <code className="font-mono-tabular">/exec</code> abaixo.)
                 </li>
               </ol>
             )}
@@ -332,7 +332,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
           {copiedCode ? <Check className="w-3.5 h-3.5 text-[#176b4d]" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copiedCode ? "Modelo v2.11 copiado!" : "Copiar modelo base (v2.11)"}</span>
+          <span>{copiedCode ? "Script v2.14 copiado!" : "Copiar script v2.14"}</span>
         </button>
 
         <button
@@ -341,7 +341,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
           <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-          <span>Baixar .gs (v2.11)</span>
+          <span>Baixar .gs (v2.14)</span>
         </button>
 
         <button
@@ -362,16 +362,27 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           }`}
         >
           <p className="font-bold">{driveTestResult.message}</p>
+          {driveTestResult.rawError && !driveTestResult.ok && (
+            <p className="font-mono text-[11px] bg-white/80 border border-red-200 rounded px-2 py-1 break-words">
+              Detalhe: {driveTestResult.rawError}
+            </p>
+          )}
           {!driveTestResult.ok && (
             <ul className="list-disc pl-4 text-[11px] space-y-0.5 text-red-900">
               <li>
-                No editor do Apps Script: clique em <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis)</strong>.
+                Copie o <strong>Script v2.14</strong> acima, cole em <strong>Extensões &gt; Apps Script</strong> e salve.
               </li>
               <li>
-                Confirme: <strong>Executar como: Eu</strong> e <strong>Quem pode acessar: Qualquer pessoa</strong>, e mude <strong>Versão</strong> para <strong>Nova versão</strong> antes de clicar em <strong>Implantar</strong>.
+                Execute a função <strong>autorizarDrive</strong> no editor: na tela de permissão do Google, marque a caixa{" "}
+                <strong>&ldquo;Ver, editar, criar e excluir todos os seus arquivos do Google Drive&rdquo;</strong> (se ficar só leitura, o envio falha em <code>createFolder</code>).
               </li>
               <li>
-                Se você clicou em <em>Nova implantação</em>, copie a nova URL <code className="font-mono-tabular">/exec</code> gerada e cole abaixo.
+                Em <strong>Configurações do projeto</strong> (engrenagem) &gt; se o manifesto{" "}
+                <code>appsscript.json</code> estiver visível com <code>oauthScopes</code>, remova{" "}
+                <code>drive.readonly</code> ou inclua <code>https://www.googleapis.com/auth/drive</code>.
+              </li>
+              <li>
+                Por fim: <strong>Implantar &gt; Gerenciar implantações &gt; Editar (lápis) &gt; Executar como: Eu &gt; Quem pode acessar: Qualquer pessoa &gt; Versão: Nova versão &gt; Implantar</strong>.
               </li>
             </ul>
           )}
