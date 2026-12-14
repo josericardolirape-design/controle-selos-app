@@ -178,6 +178,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef(false);
+  const inFlightTitularLoadRef = useRef<Promise<{
+    servicos: ServicoTitularSource[];
+    moradores: MoradorCpfItem[];
+  }> | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
   const [matchingBusy, setMatchingBusy] = useState(false);
@@ -258,112 +262,123 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const loadTitularIndexRows = useCallback(
     async (
       preferRemote: boolean,
+      forceReload = false,
     ): Promise<{ servicos: ServicoTitularSource[]; moradores: MoradorCpfItem[] }> => {
-      setTitularesLoading(true);
-      try {
-        const supabase = getSupabaseClient();
-        const [localRows, moradoresRes] = await Promise.all([
-          db.servicos_selos.toArray().catch(() => []),
-          loadMoradoresCpfRegistry({
-            supabase,
-            preferRemote: Boolean(preferRemote && isOnline),
-          }),
-        ]);
-        const deduped = new Map<string, ServicoTitularSource>();
-
-        const addEntry = (entry: ServicoTitularSource) => {
-          const owner = String(entry.proprietario || "").trim();
-          if (!owner) return;
-          const dedupeKey = [
-            entry.selo_id || "",
-            entry.localizacao_normalizada || entry.localizacaoTratada || "",
-            entry.poligonal_normalizada || entry.poligonalTratada || "",
-            entry.selo_normalizado || entry.seloConcatenado || "",
-            owner.toLowerCase(),
-          ].join("::");
-          if (!deduped.has(dedupeKey)) {
-            deduped.set(dedupeKey, entry);
-          }
-        };
-
-        let fetchedFromSupabase = false;
-        if (preferRemote && isOnline) {
-          try {
-            if (supabase) {
-              const PAGE_LIMIT = 1000;
-              let includeNormCols = true;
-              for (let pageIdx = 0; pageIdx < 60; pageIdx += 1) {
-                const from = pageIdx * PAGE_LIMIT;
-                const to = from + PAGE_LIMIT - 1;
-                const selectCols = includeNormCols
-                  ? "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j"
-                  : "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j";
-                const { data, error } = await supabase
-                  .from("servicos_selos")
-                  .select(selectCols)
-                  .neq("proprietario", "")
-                  .order("id", { ascending: true })
-                  .range(from, to);
-
-                if (error) {
-                  if (
-                    includeNormCols &&
-                    /(localizacao_normalizada|poligonal_normalizada|selo_normalizado)/i.test(
-                      error.message,
-                    )
-                  ) {
-                    includeNormCols = false;
-                    pageIdx -= 1;
-                    continue;
-                  }
-                  break;
-                }
-                const rows = (Array.isArray(data) ? data : []) as unknown as Array<
-                  Record<string, unknown>
-                >;
-                fetchedFromSupabase = true;
-                for (const row of rows) {
-                  addEntry({
-                    selo_id: row.selo_id ? String(row.selo_id) : null,
-                    localizacaoTratada: String(row.localizacao_tratada || ""),
-                    localizacao_normalizada: String(row.localizacao_normalizada || ""),
-                    poligonalTratada: String(row.poligonal_tratada || ""),
-                    poligonal_normalizada: String(row.poligonal_normalizada || ""),
-                    colunaG: String(row.coluna_g || ""),
-                    seloConcatenado: String(row.selo_concatenado || ""),
-                    selo_normalizado: String(row.selo_normalizado || ""),
-                    chaveConcatenada: String(row.chave_concatenada || ""),
-                    proprietario: String(row.proprietario || ""),
-                    colunaI: String(row.coluna_i || ""),
-                    colunaJ: String(row.coluna_j || ""),
-                  });
-                }
-                if (rows.length < PAGE_LIMIT) break;
-              }
-            }
-          } catch {
-            // Mantém fallback local Dexie
-          }
-        }
-
-        for (const r of localRows) {
-          addEntry(r);
-        }
-
-        const merged = Array.from(deduped.values());
-        setServicosSnapshot(merged);
-        setMoradoresSnapshot(moradoresRes.items);
-        setMissingMoradoresTable(moradoresRes.missingTable);
-        setMissingMoradoresPdfCols(Boolean(moradoresRes.missingPdfTitleColumns));
-        setMoradoresErrorMsg(moradoresRes.errorMessage || null);
-        setMoradoresOriginSupabase(moradoresRes.origin === "supabase");
-        setTitularOrigin(
-          fetchedFromSupabase || moradoresRes.origin === "supabase" ? "supabase" : "local",
-        );
-        return { servicos: merged, moradores: moradoresRes.items };
-      } finally {
-        setTitularesLoading(false);
+      if (!forceReload && inFlightTitularLoadRef.current) {
+        return inFlightTitularLoadRef.current;
       }
+
+      const promise = (async () => {
+        setTitularesLoading(true);
+        try {
+          const supabase = getSupabaseClient();
+          const [localRows, moradoresRes] = await Promise.all([
+            db.servicos_selos.toArray().catch(() => []),
+            loadMoradoresCpfRegistry({
+              supabase,
+              preferRemote: Boolean(preferRemote && isOnline),
+            }),
+          ]);
+          const deduped = new Map<string, ServicoTitularSource>();
+
+          const addEntry = (entry: ServicoTitularSource) => {
+            const owner = String(entry.proprietario || "").trim();
+            if (!owner) return;
+            const dedupeKey = [
+              entry.selo_id || "",
+              entry.localizacao_normalizada || entry.localizacaoTratada || "",
+              entry.poligonal_normalizada || entry.poligonalTratada || "",
+              entry.selo_normalizado || entry.seloConcatenado || "",
+              owner.toLowerCase(),
+            ].join("::");
+            if (!deduped.has(dedupeKey)) {
+              deduped.set(dedupeKey, entry);
+            }
+          };
+
+          let fetchedFromSupabase = false;
+          if (preferRemote && isOnline) {
+            try {
+              if (supabase) {
+                const PAGE_LIMIT = 1000;
+                let includeNormCols = true;
+                for (let pageIdx = 0; pageIdx < 120; pageIdx += 1) {
+                  const from = pageIdx * PAGE_LIMIT;
+                  const to = from + PAGE_LIMIT - 1;
+                  const selectCols = includeNormCols
+                    ? "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j"
+                    : "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j";
+                  const { data, error } = await supabase
+                    .from("servicos_selos")
+                    .select(selectCols)
+                    .neq("proprietario", "")
+                    .order("id", { ascending: true })
+                    .range(from, to);
+
+                  if (error) {
+                    if (
+                      includeNormCols &&
+                      /(localizacao_normalizada|poligonal_normalizada|selo_normalizado)/i.test(
+                        error.message,
+                      )
+                    ) {
+                      includeNormCols = false;
+                      pageIdx -= 1;
+                      continue;
+                    }
+                    break;
+                  }
+                  const rows = (Array.isArray(data) ? data : []) as unknown as Array<
+                    Record<string, unknown>
+                  >;
+                  fetchedFromSupabase = true;
+                  for (const row of rows) {
+                    addEntry({
+                      selo_id: row.selo_id ? String(row.selo_id) : null,
+                      localizacaoTratada: String(row.localizacao_tratada || ""),
+                      localizacao_normalizada: String(row.localizacao_normalizada || ""),
+                      poligonalTratada: String(row.poligonal_tratada || ""),
+                      poligonal_normalizada: String(row.poligonal_normalizada || ""),
+                      colunaG: String(row.coluna_g || ""),
+                      seloConcatenado: String(row.selo_concatenado || ""),
+                      selo_normalizado: String(row.selo_normalizado || ""),
+                      chaveConcatenada: String(row.chave_concatenada || ""),
+                      proprietario: String(row.proprietario || ""),
+                      colunaI: String(row.coluna_i || ""),
+                      colunaJ: String(row.coluna_j || ""),
+                    });
+                  }
+                  if (rows.length < PAGE_LIMIT) break;
+                }
+              }
+            } catch {
+              // Mantém fallback local Dexie
+            }
+          }
+
+          for (const r of localRows) {
+            addEntry(r);
+          }
+
+          const merged = Array.from(deduped.values());
+          setServicosSnapshot(merged);
+          setMoradoresSnapshot(moradoresRes.items);
+          setMissingMoradoresTable(moradoresRes.missingTable);
+          setMissingMoradoresPdfCols(Boolean(moradoresRes.missingPdfTitleColumns));
+          setMoradoresErrorMsg(moradoresRes.errorMessage || null);
+          setMoradoresOriginSupabase(moradoresRes.origin === "supabase");
+          setTitularOrigin(
+            fetchedFromSupabase || moradoresRes.origin === "supabase" ? "supabase" : "local",
+          );
+          return { servicos: merged, moradores: moradoresRes.items };
+        } finally {
+          setTitularesLoading(false);
+          inFlightTitularLoadRef.current = null;
+        }
+      })();
+
+      inFlightTitularLoadRef.current = promise;
+      return promise;
     },
     [isOnline],
   );
@@ -505,11 +520,28 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       setMatchingBusy(true);
       try {
         if (
+          inFlightTitularLoadRef.current ||
           servicosSnapshot.length === 0 ||
-          moradoresSnapshot.length === 0 ||
-          (isOnline && (titularOrigin !== "supabase" || !moradoresOriginSupabase))
+          (isOnline && titularOrigin !== "supabase")
         ) {
           const loaded = await loadTitularIndexRows(isOnline);
+          currentServicos = loaded.servicos;
+          currentMoradores = loaded.moradores;
+        } else if (isOnline) {
+          // Sempre atualiza moradores_cpf do Supabase (consulta leve) para refletir Excel recém-enviado
+          const supabase = getSupabaseClient();
+          const freshMoradores = await loadMoradoresCpfRegistry({
+            supabase,
+            preferRemote: true,
+          });
+          currentMoradores = freshMoradores.items;
+          setMoradoresSnapshot(freshMoradores.items);
+          setMissingMoradoresTable(freshMoradores.missingTable);
+          setMissingMoradoresPdfCols(Boolean(freshMoradores.missingPdfTitleColumns));
+          setMoradoresErrorMsg(freshMoradores.errorMessage || null);
+          setMoradoresOriginSupabase(freshMoradores.origin === "supabase");
+        } else if (moradoresSnapshot.length === 0) {
+          const loaded = await loadTitularIndexRows(false);
           currentServicos = loaded.servicos;
           currentMoradores = loaded.moradores;
         }
@@ -934,10 +966,53 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     return map;
   }, [driveFilesFound]);
 
+  const moradoresWithCpfCount = useMemo(
+    () => moradoresSnapshot.filter((m) => (m.cpf_digits || "").length >= 11).length,
+    [moradoresSnapshot],
+  );
+
   const moradoresWithPdfTitleCount = useMemo(
     () => moradoresSnapshot.filter((m) => Boolean((m.pdf_titulo || "").trim())).length,
     [moradoresSnapshot],
   );
+
+  const handleRefreshTitularBaseAndRematch = useCallback(async () => {
+    if (titularesLoading || uploading) return;
+    await onRefreshData().catch(() => {});
+    const loaded = await loadTitularIndexRows(isOnline, true);
+    if (matches.length > 0) {
+      const inputs: PdfBatchInputFile[] = matches.map((m) => ({
+        id: m.id,
+        fileName: m.fileName,
+        relativePath: m.relativePath,
+        sizeBytes: m.sizeBytes,
+        file: m.file,
+        pdfContentCpf: m.effectiveCpfOrigin === "primeira_pagina" ? m.effectiveCpfDigits : undefined,
+        pdfContentOwner:
+          m.effectiveCpfOrigin === "primeira_pagina" ? m.clues.extractedOwnerName : undefined,
+        pdfPage1Status: m.pdfPage1Status,
+      }));
+      const freshSelos = (await db.selos.toArray().catch(() => [])).filter((s) => !s.deleted_at);
+      const selosPool = freshSelos.length >= activeSelos.length && freshSelos.length > 0 ? freshSelos : activeSelos;
+      const rematched = matchPdfBatchToSelos({
+        files: inputs,
+        selos: selosPool,
+        areas,
+        servicos: loaded.servicos,
+        moradoresCpf: loaded.moradores,
+      });
+      setMatches(rematched);
+    }
+  }, [
+    activeSelos,
+    areas,
+    isOnline,
+    loadTitularIndexRows,
+    matches,
+    onRefreshData,
+    titularesLoading,
+    uploading,
+  ]);
 
   const driveLinkableItems = useMemo(() => {
     const list: Array<{
@@ -1019,14 +1094,29 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
     setDriveScanLoading(true);
     try {
-      const needsLoad =
+      const needsFullLoad =
         servicosSnapshot.length === 0 ||
-        moradoresSnapshot.length === 0 ||
         titularOrigin !== "supabase" ||
         !moradoresOriginSupabase;
-      const loaded = needsLoad ? await loadTitularIndexRows(true) : null;
-      const currentServicos = loaded ? loaded.servicos : servicosSnapshot;
-      const currentMoradores = loaded ? loaded.moradores : moradoresSnapshot;
+      let currentServicos = servicosSnapshot;
+      let currentMoradores = moradoresSnapshot;
+      if (needsFullLoad) {
+        const loaded = await loadTitularIndexRows(true);
+        currentServicos = loaded.servicos;
+        currentMoradores = loaded.moradores;
+      } else {
+        const supabase = getSupabaseClient();
+        const freshMoradores = await loadMoradoresCpfRegistry({
+          supabase,
+          preferRemote: true,
+        });
+        currentMoradores = freshMoradores.items;
+        setMoradoresSnapshot(freshMoradores.items);
+        setMissingMoradoresTable(freshMoradores.missingTable);
+        setMissingMoradoresPdfCols(Boolean(freshMoradores.missingPdfTitleColumns));
+        setMoradoresErrorMsg(freshMoradores.errorMessage || null);
+        setMoradoresOriginSupabase(freshMoradores.origin === "supabase");
+      }
 
       const res = await listDriveSeloPdfs(targetGasUrl);
       setDriveFolderUrl(res.folderUrl || null);
@@ -1294,13 +1384,13 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
                 {titularesLoading
                   ? "Carregando base de CPFs e titulares..."
-                  : `${titularBySeloId.size} selo(s) com titular · ${cpfBySeloId.size} com CPF · ${moradoresWithPdfTitleCount} OS catalogada(s)`}
+                  : `${moradoresWithCpfCount.toLocaleString("pt-BR")} CPF(s) salvos · ${titularBySeloId.size.toLocaleString("pt-BR")} selo(s) c/ titular (${cpfBySeloId.size.toLocaleString("pt-BR")} c/ CPF) · ${moradoresWithPdfTitleCount.toLocaleString("pt-BR")} OS catalogada(s)`}
               </span>
               {isOnline && (
                 <button
                   type="button"
                   disabled={titularesLoading || uploading}
-                  onClick={() => void loadTitularIndexRows(true)}
+                  onClick={() => void handleRefreshTitularBaseAndRematch()}
                   className="px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 font-semibold text-slate-700 inline-flex items-center gap-1"
                 >
                   <RefreshCw className={`w-3 h-3 ${titularesLoading ? "animate-spin" : ""}`} />

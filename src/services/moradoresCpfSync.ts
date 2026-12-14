@@ -109,13 +109,34 @@ export interface MoradoresCpfLoadResult {
   errorMessage?: string;
 }
 
+function normalizeLocationFuzzyRoman(locNorm: string): string {
+  return locNorm
+    .replace(/^\d+\s+/, "")
+    .replace(/\biii\b/g, "3")
+    .replace(/\bii\b/g, "2")
+    .replace(/\biv\b/g, "4")
+    .replace(/\bi\b/g, "1")
+    .trim();
+}
+
 function matchLocFlexible(locA: string, locB: string): boolean {
   const normA = normalizeArea(locA);
   const normB = normalizeArea(locB);
   if (!normA || !normB) return false;
   if (normA === normB) return true;
-  if (normA.length >= 4 && normB.includes(normA)) return true;
-  if (normB.length >= 4 && normA.includes(normB)) return true;
+  const fuzzyA = normalizeLocationFuzzyRoman(normA);
+  const fuzzyB = normalizeLocationFuzzyRoman(normB);
+  if (fuzzyA && fuzzyB && fuzzyA === fuzzyB) return true;
+
+  const numsA = fuzzyA.match(/\b\d+\b/g) || [];
+  const numsB = fuzzyB.match(/\b\d+\b/g) || [];
+  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
+    return false;
+  }
+
+  if (fuzzyA.length >= 4 && fuzzyB.length >= 4 && (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))) {
+    return true;
+  }
   return false;
 }
 
@@ -743,16 +764,6 @@ export async function loadMoradoresCpfRegistry(params: {
   };
 }
 
-function normalizeLocationFuzzyRoman(locNorm: string): string {
-  return locNorm
-    .replace(/^\d+\s+/, "")
-    .replace(/\biii\b/g, "3")
-    .replace(/\bii\b/g, "2")
-    .replace(/\biv\b/g, "4")
-    .replace(/\bi\b/g, "1")
-    .trim();
-}
-
 function locationsMatchForChecklistSeed(locA: string, locB: string): boolean {
   const normA = normalizeArea(locA);
   const normB = normalizeArea(locB);
@@ -767,7 +778,11 @@ function locationsMatchForChecklistSeed(locA: string, locB: string): boolean {
   if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
     return false;
   }
-  if (fuzzyA.length >= 5 && fuzzyB.length >= 5 && (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))) {
+  if (
+    fuzzyA.length >= 5 &&
+    fuzzyB.length >= 5 &&
+    (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))
+  ) {
     return true;
   }
   return false;
@@ -780,10 +795,49 @@ export interface EnsureChecklistSelosResult {
   errorMessage?: string;
 }
 
+function isUniqueConstraintError(errMsg: string, errCode?: string): boolean {
+  if (String(errCode || "") === "23505") return true;
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.includes("duplicate key") ||
+    lower.includes("unique constraint") ||
+    lower.includes("uq_")
+  );
+}
+
+function yieldBatchThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function mapRemoteSeloRow(
+  r: Record<string, unknown>,
+  fallback: Partial<SeloItem> = {},
+): SeloItem {
+  const todayIso = new Date().toISOString().slice(0, 10);
+  return {
+    id: String(r.id),
+    legacy_id: r.legacy_id ? String(r.legacy_id) : null,
+    area_id: r.area_id ? String(r.area_id) : (fallback.area_id ?? null),
+    numero_selo: String(r.numero_selo || fallback.numero_selo || ""),
+    localizacao: String(r.localizacao || fallback.localizacao || ""),
+    poligonal: String(r.poligonal || fallback.poligonal || ""),
+    data_inicio: String(r.data_inicio || fallback.data_inicio || todayIso),
+    data_fim: r.data_fim ? String(r.data_fim) : null,
+    status: r.status === "finalizado" ? "finalizado" : "em_andamento",
+    pendencia: String(r.pendencia || ""),
+    laudo_pdf_url: r.laudo_pdf_url
+      ? String(r.laudo_pdf_url)
+      : (fallback.laudo_pdf_url ?? null),
+    deleted_at: null,
+    version: typeof r.version === "number" ? r.version : 1,
+    updated_at: r.updated_at ? String(r.updated_at) : undefined,
+  };
+}
+
 /**
- * Garante que selos extraídos das planilhas Excel (ou vinculados via PDF) existam na tabela
- * `public.selos` (página inicial do checklist), criando áreas/poligonais apenas quando ausentes
- * e evitando duplicidades com selos já existentes.
+ * Garante em lotes rápidos que selos extraídos das planilhas Excel (ou vinculados via PDF)
+ * existam na tabela `public.selos` (página inicial do checklist), criando áreas/poligonais apenas
+ * quando ausentes e evitando duplicidades com selos já existentes.
  */
 export async function ensureChecklistSelosExist(params: {
   supabase: SupabaseClient | null;
@@ -795,12 +849,20 @@ export async function ensureChecklistSelosExist(params: {
     cpf_digits?: string;
     laudo_pdf_url?: string | null;
   }>;
+  onProgress?: (progress: { current: number; total: number; detail: string }) => void;
+  skipMoradoresLink?: boolean;
 }): Promise<EnsureChecklistSelosResult> {
-  const { supabase, items } = params;
+  const { supabase, items, onProgress, skipMoradoresLink } = params;
   const resolvedByChave = new Map<string, SeloItem>();
   if (items.length === 0) {
     return { createdSelosCount: 0, reusedSelosCount: 0, resolvedByChave };
   }
+
+  onProgress?.({
+    current: 0,
+    total: items.length,
+    detail: "Consultando áreas, poligonais e selos existentes no Checklist...",
+  });
 
   let areasList: AreaItem[] = [];
   let polysList: PoligonalItem[] = [];
@@ -826,9 +888,19 @@ export async function ensureChecklistSelosExist(params: {
 
     try {
       const [areasRaw, polysRaw, selosRaw] = await Promise.all([
-        fetchAll("areas", "id, legacy_id, nome, construtora, link_localizacao, version, updated_at"),
-        fetchAll("poligonais", "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at"),
-        fetchAll("selos", "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, laudo_pdf_url, deleted_at, version, updated_at", true),
+        fetchAll(
+          "areas",
+          "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+        ),
+        fetchAll(
+          "poligonais",
+          "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at",
+        ),
+        fetchAll(
+          "selos",
+          "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, laudo_pdf_url, deleted_at, version, updated_at",
+          true,
+        ),
       ]);
       areasList = areasRaw.map((r) => ({
         id: String(r.id),
@@ -849,22 +921,7 @@ export async function ensureChecklistSelosExist(params: {
         version: typeof r.version === "number" ? r.version : 1,
         updated_at: r.updated_at ? String(r.updated_at) : undefined,
       }));
-      selosList = selosRaw.map((r) => ({
-        id: String(r.id),
-        legacy_id: r.legacy_id ? String(r.legacy_id) : null,
-        area_id: r.area_id ? String(r.area_id) : null,
-        numero_selo: String(r.numero_selo || ""),
-        localizacao: String(r.localizacao || ""),
-        poligonal: String(r.poligonal || ""),
-        data_inicio: String(r.data_inicio || ""),
-        data_fim: r.data_fim ? String(r.data_fim) : null,
-        status: r.status === "finalizado" ? "finalizado" : "em_andamento",
-        pendencia: String(r.pendencia || ""),
-        laudo_pdf_url: r.laudo_pdf_url ? String(r.laudo_pdf_url) : null,
-        deleted_at: null,
-        version: typeof r.version === "number" ? r.version : 1,
-        updated_at: r.updated_at ? String(r.updated_at) : undefined,
-      }));
+      selosList = selosRaw.map((r) => mapRemoteSeloRow(r));
     } catch {
       areasList = await db.areas.toArray().catch(() => []);
       polysList = await db.poligonais.toArray().catch(() => []);
@@ -880,20 +937,66 @@ export async function ensureChecklistSelosExist(params: {
   let reusedSelosCount = 0;
   let lastError: string | undefined;
   const todayIso = new Date().toISOString().slice(0, 10);
+  const nowIso = new Date().toISOString();
+
+  // Índices rápidos em memória para evitar varredura O(N*M)
+  const selosBySealNorm = new Map<string, SeloItem[]>();
+  const registerSeloInIndex = (selo: SeloItem) => {
+    const sNorm = normalizeSeal(selo.numero_selo);
+    if (!sNorm) return;
+    const list = selosBySealNorm.get(sNorm) || [];
+    if (!list.some((x) => x.id === selo.id)) {
+      list.push(selo);
+      selosBySealNorm.set(sNorm, list);
+    }
+  };
+  for (const s of selosList) {
+    if (!s.deleted_at) registerSeloInIndex(s);
+  }
 
   const findExistingSelo = (loc: string, poly: string, numeroSelo: string): SeloItem | undefined => {
     const targetSeal = normalizeSeal(numeroSelo);
     if (!targetSeal) return undefined;
+    const candidates = selosBySealNorm.get(targetSeal) || [];
     const targetPolyCore = extractPolyCore(poly || "");
-    return selosList.find((s) => {
+    return candidates.find((s) => {
       if (s.deleted_at) return false;
-      if (normalizeSeal(s.numero_selo) !== targetSeal) return false;
       if (!locationsMatchForChecklistSeed(s.localizacao, loc)) return false;
       const sPolyCore = extractPolyCore(s.poligonal || "");
       if (targetPolyCore && sPolyCore && targetPolyCore !== sPolyCore) return false;
       return true;
     });
   };
+
+  interface PendingSealItem {
+    itemKey: string;
+    cleanLoc: string;
+    cleanPoly: string;
+    cleanSeal: string;
+    laudoPdfUrl: string | null;
+    sealBatchKey: string;
+    area?: AreaItem;
+    polyText?: string;
+  }
+
+  const pendingItems: PendingSealItem[] = [];
+  const plannedAreasByKey = new Map<string, AreaItem>();
+  const findAreaForLoc = (loc: string): AreaItem | undefined => {
+    const exact = areasList.find((a) => locationsMatchForChecklistSeed(a.nome, loc));
+    if (exact) return exact;
+    const locNorm = normalizeArea(loc);
+    const fuzzy = normalizeLocationFuzzyRoman(locNorm);
+    const fromPlanned =
+      plannedAreasByKey.get(fuzzy) || plannedAreasByKey.get(locNorm);
+    if (fromPlanned) return fromPlanned;
+    for (const a of plannedAreasByKey.values()) {
+      if (locationsMatchForChecklistSeed(a.nome, loc)) return a;
+    }
+    return undefined;
+  };
+
+  const pendingSealByBatchKey = new Map<string, PendingSealItem>();
+  const duplicatePendingAliases: Array<{ itemKey: string; batchKey: string }> = [];
 
   for (const item of items) {
     const cleanLoc = String(item.localizacao || "").trim();
@@ -903,6 +1006,7 @@ export async function ensureChecklistSelosExist(params: {
 
     const itemKey =
       item.chave_unica || buildExcelSealMatchKey(cleanLoc, cleanPoly, cleanSeal);
+
     const existing = findExistingSelo(cleanLoc, cleanPoly, cleanSeal);
     if (existing) {
       reusedSelosCount += 1;
@@ -910,149 +1014,353 @@ export async function ensureChecklistSelosExist(params: {
       continue;
     }
 
-    // 1. Garante Área
-    let area = areasList.find((a) => locationsMatchForChecklistSeed(a.nome, cleanLoc));
+    let area = findAreaForLoc(cleanLoc);
     if (!area) {
-      const draftArea: AreaItem = {
+      const locNorm = normalizeArea(cleanLoc);
+      const fuzzy = normalizeLocationFuzzyRoman(locNorm) || locNorm;
+      area = {
         id: generateUuid(),
         nome: cleanLoc,
         construtora: "Sem construtora",
         link_localizacao: "",
         version: 1,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
       };
-      if (supabase) {
-        const { data: areaData, error: areaErr } = await supabase
+      plannedAreasByKey.set(fuzzy, area);
+    }
+
+    const canonicalLocNorm = normalizeArea(area.nome);
+    const polyCore = extractPolyCore(cleanPoly) || normalizeText(cleanPoly);
+    const sealBatchKey = `${canonicalLocNorm}::${polyCore}::${normalizeSeal(cleanSeal)}`;
+
+    if (pendingSealByBatchKey.has(sealBatchKey)) {
+      duplicatePendingAliases.push({ itemKey, batchKey: sealBatchKey });
+      continue;
+    }
+
+    const entry: PendingSealItem = {
+      itemKey,
+      cleanLoc,
+      cleanPoly,
+      cleanSeal,
+      laudoPdfUrl: item.laudo_pdf_url || null,
+      sealBatchKey,
+      area,
+    };
+    pendingSealByBatchKey.set(sealBatchKey, entry);
+    pendingItems.push(entry);
+  }
+
+  // 1. Cria Áreas ausentes em lote
+  const missingAreas = Array.from(plannedAreasByKey.values());
+  const areaIdRemap = new Map<string, AreaItem>();
+  if (missingAreas.length > 0) {
+    onProgress?.({
+      current: 0,
+      total: items.length,
+      detail: `Cadastrando ${missingAreas.length} área(s) nova(s)...`,
+    });
+
+    const resolvedAreas: AreaItem[] = [];
+    if (supabase) {
+      const insertAreasChunk = async (chunk: AreaItem[]): Promise<void> => {
+        if (chunk.length === 0) return;
+        const { data, error } = await supabase
           .from("areas")
-          .insert({
-            id: draftArea.id,
-            nome: draftArea.nome,
-            construtora: draftArea.construtora,
-          })
-          .select("*")
-          .maybeSingle();
-        if (areaErr) {
-          const retryArea = await supabase
+          .insert(
+            chunk.map((a) => ({
+              id: a.id,
+              nome: a.nome,
+              construtora: a.construtora,
+            })),
+          )
+          .select("*");
+
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            const mapped: AreaItem = {
+              id: String(row.id),
+              nome: String(row.nome || ""),
+              construtora: String(row.construtora || "Sem construtora"),
+              link_localizacao: String(row.link_localizacao || ""),
+              version: typeof row.version === "number" ? row.version : 1,
+              updated_at: row.updated_at ? String(row.updated_at) : nowIso,
+            };
+            resolvedAreas.push(mapped);
+            const draft = chunk.find(
+              (c) =>
+                c.id === mapped.id ||
+                locationsMatchForChecklistSeed(c.nome, mapped.nome),
+            );
+            if (draft) areaIdRemap.set(draft.id, mapped);
+          }
+          return;
+        }
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length > 1) {
+          const mid = Math.ceil(chunk.length / 2);
+          await insertAreasChunk(chunk.slice(0, mid));
+          await insertAreasChunk(chunk.slice(mid));
+          return;
+        }
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length === 1) {
+          const single = chunk[0];
+          const retry = await supabase
             .from("areas")
             .select("*")
-            .eq("nome_normalizado", normalizeArea(cleanLoc))
+            .eq("nome_normalizado", normalizeArea(single.nome))
             .maybeSingle();
-          if (retryArea.data) {
-            area = {
-              id: String(retryArea.data.id),
-              nome: String(retryArea.data.nome || cleanLoc),
-              construtora: String(retryArea.data.construtora || "Sem construtora"),
-              link_localizacao: String(retryArea.data.link_localizacao || ""),
+          if (retry.data) {
+            const mapped: AreaItem = {
+              id: String(retry.data.id),
+              nome: String(retry.data.nome || single.nome),
+              construtora: String(retry.data.construtora || "Sem construtora"),
+              link_localizacao: String(retry.data.link_localizacao || ""),
+              version: typeof retry.data.version === "number" ? retry.data.version : 1,
+              updated_at: retry.data.updated_at ? String(retry.data.updated_at) : nowIso,
             };
-          } else {
-            lastError = areaErr.message;
-            continue;
+            resolvedAreas.push(mapped);
+            areaIdRemap.set(single.id, mapped);
+            return;
           }
-        } else if (areaData) {
-          area = {
-            id: String(areaData.id),
-            nome: String(areaData.nome || cleanLoc),
-            construtora: String(areaData.construtora || "Sem construtora"),
-            link_localizacao: String(areaData.link_localizacao || ""),
-          };
         }
-      } else {
-        area = draftArea;
+
+        if (error) {
+          lastError = error.message;
+        }
+      };
+
+      for (let start = 0; start < missingAreas.length; start += 100) {
+        await insertAreasChunk(missingAreas.slice(start, start + 100));
+        await yieldBatchThread();
       }
-      if (area) {
-        areasList.push(area);
-        await db.areas.put(toAreaRecord(area)).catch(() => {});
+    } else {
+      for (const a of missingAreas) {
+        resolvedAreas.push(a);
+        areaIdRemap.set(a.id, a);
       }
     }
-    if (!area) continue;
 
-    // 2. Garante Poligonal
-    const targetPolyNorm = normalizeText(cleanPoly);
-    const targetPolyCore = extractPolyCore(cleanPoly);
-    let poly = polysList.find(
-      (p) =>
-        p.area_id === area!.id &&
-        (normalizeText(p.poligonal) === targetPolyNorm ||
-          (targetPolyCore && extractPolyCore(p.poligonal) === targetPolyCore)),
-    );
-    if (!poly) {
-      const draftPoly: PoligonalItem = {
-        id: generateUuid(),
-        area_id: area.id,
-        localizacao: area.nome,
-        poligonal: cleanPoly,
-        version: 1,
-        updated_at: new Date().toISOString(),
-      };
-      if (supabase) {
-        const { data: polyData, error: polyErr } = await supabase
+    if (resolvedAreas.length > 0) {
+      for (const a of resolvedAreas) {
+        if (!areasList.some((x) => x.id === a.id)) {
+          areasList.push(a);
+        }
+      }
+      await db.areas.bulkPut(resolvedAreas.map(toAreaRecord)).catch(() => {});
+    }
+  }
+
+  // Atualiza referência real das áreas nos itens pendentes e planeja Poligonais ausentes
+  const polysByKey = new Map<string, PoligonalItem>();
+  for (const p of polysList) {
+    polysByKey.set(`${p.area_id}::${normalizeText(p.poligonal)}`, p);
+  }
+
+  const missingPolysMap = new Map<string, PoligonalItem>();
+  const activePendingItems: PendingSealItem[] = [];
+
+  for (const pItem of pendingItems) {
+    const resolvedArea = pItem.area
+      ? areaIdRemap.get(pItem.area.id) ||
+        areasList.find((a) => a.id === pItem.area!.id || locationsMatchForChecklistSeed(a.nome, pItem.cleanLoc))
+      : undefined;
+    if (!resolvedArea) continue;
+    pItem.area = resolvedArea;
+
+    const targetPolyNorm = normalizeText(pItem.cleanPoly);
+    const targetPolyCore = extractPolyCore(pItem.cleanPoly);
+    const existingPoly =
+      polysByKey.get(`${resolvedArea.id}::${targetPolyNorm}`) ||
+      polysList.find(
+        (p) =>
+          p.area_id === resolvedArea.id &&
+          (normalizeText(p.poligonal) === targetPolyNorm ||
+            (targetPolyCore && extractPolyCore(p.poligonal) === targetPolyCore)),
+      );
+
+    if (existingPoly) {
+      pItem.polyText = existingPoly.poligonal || pItem.cleanPoly;
+    } else {
+      const missingKey = `${resolvedArea.id}::${targetPolyNorm}`;
+      let plannedPoly = missingPolysMap.get(missingKey);
+      if (!plannedPoly) {
+        plannedPoly = {
+          id: generateUuid(),
+          area_id: resolvedArea.id,
+          localizacao: resolvedArea.nome,
+          poligonal: pItem.cleanPoly,
+          version: 1,
+          updated_at: nowIso,
+        };
+        missingPolysMap.set(missingKey, plannedPoly);
+      }
+      pItem.polyText = plannedPoly.poligonal;
+    }
+
+    activePendingItems.push(pItem);
+  }
+
+  // 2. Cria Poligonais ausentes em lote
+  const missingPolys = Array.from(missingPolysMap.values());
+  if (missingPolys.length > 0) {
+    onProgress?.({
+      current: 0,
+      total: items.length,
+      detail: `Cadastrando ${missingPolys.length} poligonal(is) nova(s)...`,
+    });
+
+    const resolvedPolys: PoligonalItem[] = [];
+    if (supabase) {
+      const insertPolysChunk = async (chunk: PoligonalItem[]): Promise<void> => {
+        if (chunk.length === 0) return;
+        const { data, error } = await supabase
           .from("poligonais")
-          .insert({
-            id: draftPoly.id,
-            area_id: draftPoly.area_id,
-            localizacao: draftPoly.localizacao,
-            poligonal: draftPoly.poligonal,
-          })
-          .select("*")
-          .maybeSingle();
-        if (polyErr) {
-          const retryPoly = await supabase
+          .insert(
+            chunk.map((p) => ({
+              id: p.id,
+              area_id: p.area_id,
+              localizacao: p.localizacao,
+              poligonal: p.poligonal,
+            })),
+          )
+          .select("*");
+
+        if (!error && Array.isArray(data)) {
+          for (const row of data) {
+            resolvedPolys.push({
+              id: String(row.id),
+              area_id: String(row.area_id),
+              localizacao: String(row.localizacao || ""),
+              poligonal: String(row.poligonal || ""),
+              version: typeof row.version === "number" ? row.version : 1,
+              updated_at: row.updated_at ? String(row.updated_at) : nowIso,
+            });
+          }
+          return;
+        }
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length > 1) {
+          const mid = Math.ceil(chunk.length / 2);
+          await insertPolysChunk(chunk.slice(0, mid));
+          await insertPolysChunk(chunk.slice(mid));
+          return;
+        }
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length === 1) {
+          const single = chunk[0];
+          const retry = await supabase
             .from("poligonais")
             .select("*")
-            .eq("area_id", area.id)
-            .eq("poligonal_normalizada", targetPolyNorm)
+            .eq("area_id", single.area_id)
+            .eq("poligonal_normalizada", normalizeText(single.poligonal))
             .maybeSingle();
-          if (retryPoly.data) {
-            poly = {
-              id: String(retryPoly.data.id),
-              area_id: String(retryPoly.data.area_id),
-              localizacao: String(retryPoly.data.localizacao || area.nome),
-              poligonal: String(retryPoly.data.poligonal || cleanPoly),
-            };
-          } else {
-            lastError = polyErr.message;
-            continue;
+          if (retry.data) {
+            resolvedPolys.push({
+              id: String(retry.data.id),
+              area_id: String(retry.data.area_id),
+              localizacao: String(retry.data.localizacao || single.localizacao),
+              poligonal: String(retry.data.poligonal || single.poligonal),
+              version: typeof retry.data.version === "number" ? retry.data.version : 1,
+              updated_at: retry.data.updated_at ? String(retry.data.updated_at) : nowIso,
+            });
+            return;
           }
-        } else if (polyData) {
-          poly = {
-            id: String(polyData.id),
-            area_id: String(polyData.area_id),
-            localizacao: String(polyData.localizacao || area.nome),
-            poligonal: String(polyData.poligonal || cleanPoly),
-          };
         }
-      } else {
-        poly = draftPoly;
-      }
-      if (poly) {
-        polysList.push(poly);
-        await db.poligonais.put(toPoligonalRecord(poly)).catch(() => {});
-      }
-    }
-    const finalPolyText = poly?.poligonal || cleanPoly;
 
-    // 3. Insere Selo na página inicial do checklist (public.selos)
+        if (error) {
+          lastError = error.message;
+        }
+      };
+
+      for (let start = 0; start < missingPolys.length; start += 100) {
+        await insertPolysChunk(missingPolys.slice(start, start + 100));
+        await yieldBatchThread();
+      }
+    } else {
+      resolvedPolys.push(...missingPolys);
+    }
+
+    if (resolvedPolys.length > 0) {
+      for (const p of resolvedPolys) {
+        if (!polysList.some((x) => x.id === p.id)) polysList.push(p);
+        polysByKey.set(`${p.area_id}::${normalizeText(p.poligonal)}`, p);
+      }
+      await db.poligonais.bulkPut(resolvedPolys.map(toPoligonalRecord)).catch(() => {});
+    }
+  }
+
+  // 3. Revalida quais selos realmente faltam (caso a área oficial tenha mudado de apelido para nome canônico)
+  const sealsToCreate: Array<{ item: PendingSealItem; draftSelo: SeloItem }> = [];
+  const createdByBatchKey = new Map<string, SeloItem>();
+
+  for (const pItem of activePendingItems) {
+    const area = pItem.area!;
+    const polyMatch = polysList.find(
+      (p) =>
+        p.area_id === area.id &&
+        (normalizeText(p.poligonal) === normalizeText(pItem.cleanPoly) ||
+          (extractPolyCore(pItem.cleanPoly) &&
+            extractPolyCore(p.poligonal) === extractPolyCore(pItem.cleanPoly))),
+    );
+    const finalPolyText = polyMatch?.poligonal || pItem.polyText || pItem.cleanPoly;
+
+    const existing = findExistingSelo(area.nome, finalPolyText, pItem.cleanSeal);
+    if (existing) {
+      reusedSelosCount += 1;
+      resolvedByChave.set(pItem.itemKey, existing);
+      createdByBatchKey.set(pItem.sealBatchKey, existing);
+      continue;
+    }
+
     const draftSelo: SeloItem = {
       id: generateUuid(),
       area_id: area.id,
-      numero_selo: cleanSeal,
+      numero_selo: pItem.cleanSeal,
       localizacao: area.nome,
       poligonal: finalPolyText,
       data_inicio: todayIso,
       data_fim: null,
       status: "em_andamento",
       pendencia: "",
-      laudo_pdf_url: item.laudo_pdf_url || null,
+      laudo_pdf_url: pItem.laudoPdfUrl,
       deleted_at: null,
       version: 1,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
-    let createdSelo: SeloItem | undefined;
+    sealsToCreate.push({ item: pItem, draftSelo });
+  }
+
+  // 4. Insere selos faltantes em lotes de 100
+  const selosToPersistLocal: SeloItem[] = [];
+  if (sealsToCreate.length > 0) {
+    let processedSeals = 0;
+
+    const handleResolvedCreatedSelo = (
+      entry: { item: PendingSealItem; draftSelo: SeloItem },
+      resolved: SeloItem,
+      wasNewlyInserted: boolean,
+    ) => {
+      if (wasNewlyInserted) {
+        createdSelosCount += 1;
+      } else {
+        reusedSelosCount += 1;
+      }
+      selosList.push(resolved);
+      registerSeloInIndex(resolved);
+      selosToPersistLocal.push(resolved);
+      resolvedByChave.set(entry.item.itemKey, resolved);
+      createdByBatchKey.set(entry.item.sealBatchKey, resolved);
+    };
+
     if (supabase) {
-      const { data: seloData, error: seloErr } = await supabase
-        .from("selos")
-        .insert({
+      const insertSealsChunk = async (
+        chunk: Array<{ item: PendingSealItem; draftSelo: SeloItem }>,
+      ): Promise<void> => {
+        if (chunk.length === 0) return;
+        const payloads = chunk.map(({ item, draftSelo }) => ({
           id: draftSelo.id,
           area_id: draftSelo.area_id,
           numero_selo: draftSelo.numero_selo,
@@ -1062,89 +1370,139 @@ export async function ensureChecklistSelosExist(params: {
           data_fim: null,
           status: "em_andamento",
           pendencia: "",
-          ...(item.laudo_pdf_url ? { laudo_pdf_url: item.laudo_pdf_url } : {}),
-        })
-        .select("*")
-        .maybeSingle();
+          ...(item.laudoPdfUrl ? { laudo_pdf_url: item.laudoPdfUrl } : {}),
+        }));
 
-      if (seloErr) {
-        const retrySelo = await supabase
-          .from("selos")
-          .select("*")
-          .eq("localizacao_normalizada", normalizeArea(draftSelo.localizacao))
-          .eq("poligonal_normalizada", normalizeText(draftSelo.poligonal))
-          .eq("numero_selo_normalizado", normalizeSeal(draftSelo.numero_selo))
-          .is("deleted_at", null)
-          .limit(1)
-          .maybeSingle();
-        if (retrySelo.data) {
-          createdSelo = {
-            id: String(retrySelo.data.id),
-            area_id: retrySelo.data.area_id ? String(retrySelo.data.area_id) : area.id,
-            numero_selo: String(retrySelo.data.numero_selo || draftSelo.numero_selo),
-            localizacao: String(retrySelo.data.localizacao || draftSelo.localizacao),
-            poligonal: String(retrySelo.data.poligonal || draftSelo.poligonal),
-            data_inicio: String(retrySelo.data.data_inicio || todayIso),
-            data_fim: retrySelo.data.data_fim ? String(retrySelo.data.data_fim) : null,
-            status: retrySelo.data.status === "finalizado" ? "finalizado" : "em_andamento",
-            pendencia: String(retrySelo.data.pendencia || ""),
-            laudo_pdf_url: retrySelo.data.laudo_pdf_url ? String(retrySelo.data.laudo_pdf_url) : null,
-            deleted_at: null,
-            version: typeof retrySelo.data.version === "number" ? retrySelo.data.version : 1,
-            updated_at: retrySelo.data.updated_at ? String(retrySelo.data.updated_at) : undefined,
-          };
-        } else {
-          lastError = seloErr.message;
-          continue;
+        const { data, error } = await supabase.from("selos").insert(payloads).select("*");
+        if (!error && Array.isArray(data)) {
+          const byId = new Map<string, Record<string, unknown>>(
+            data.map((r) => [String(r.id), r as unknown as Record<string, unknown>]),
+          );
+          for (const entry of chunk) {
+            const srv = byId.get(entry.draftSelo.id);
+            const mapped = srv ? mapRemoteSeloRow(srv, entry.draftSelo) : entry.draftSelo;
+            handleResolvedCreatedSelo(entry, mapped, true);
+          }
+          return;
         }
-      } else if (seloData) {
-        createdSelosCount += 1;
-        createdSelo = {
-          id: String(seloData.id),
-          area_id: seloData.area_id ? String(seloData.area_id) : area.id,
-          numero_selo: String(seloData.numero_selo || draftSelo.numero_selo),
-          localizacao: String(seloData.localizacao || draftSelo.localizacao),
-          poligonal: String(seloData.poligonal || draftSelo.poligonal),
-          data_inicio: String(seloData.data_inicio || todayIso),
-          data_fim: seloData.data_fim ? String(seloData.data_fim) : null,
-          status: seloData.status === "finalizado" ? "finalizado" : "em_andamento",
-          pendencia: String(seloData.pendencia || ""),
-          laudo_pdf_url: seloData.laudo_pdf_url ? String(seloData.laudo_pdf_url) : null,
-          deleted_at: null,
-          version: typeof seloData.version === "number" ? seloData.version : 1,
-          updated_at: seloData.updated_at ? String(seloData.updated_at) : undefined,
-        };
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length > 1) {
+          const mid = Math.ceil(chunk.length / 2);
+          await insertSealsChunk(chunk.slice(0, mid));
+          await insertSealsChunk(chunk.slice(mid));
+          return;
+        }
+
+        if (error && isUniqueConstraintError(error.message, error.code) && chunk.length === 1) {
+          const entry = chunk[0];
+          const retry = await supabase
+            .from("selos")
+            .select("*")
+            .eq("localizacao_normalizada", normalizeArea(entry.draftSelo.localizacao))
+            .eq("numero_selo_normalizado", normalizeSeal(entry.draftSelo.numero_selo))
+            .is("deleted_at", null)
+            .limit(20);
+          const rows = (Array.isArray(retry.data) ? retry.data : []) as Array<
+            Record<string, unknown>
+          >;
+          const draftPolyNorm = normalizeText(entry.draftSelo.poligonal);
+          const draftPolyCore = extractPolyCore(entry.draftSelo.poligonal);
+          const matchedRow =
+            rows.find(
+              (r) => normalizeText(String(r.poligonal || "")) === draftPolyNorm,
+            ) ||
+            rows.find(
+              (r) =>
+                Boolean(draftPolyCore) &&
+                extractPolyCore(String(r.poligonal || "")) === draftPolyCore,
+            ) ||
+            rows[0];
+          if (matchedRow) {
+            const mapped = mapRemoteSeloRow(matchedRow, entry.draftSelo);
+            handleResolvedCreatedSelo(entry, mapped, false);
+            return;
+          }
+        }
+
+        if (error) {
+          lastError = error.message;
+        }
+      };
+
+      for (let start = 0; start < sealsToCreate.length; start += 100) {
+        const chunk = sealsToCreate.slice(start, start + 100);
+        await insertSealsChunk(chunk);
+        processedSeals += chunk.length;
+        onProgress?.({
+          current: processedSeals,
+          total: sealsToCreate.length,
+          detail: `Incluindo selos novos no Checklist (${Math.min(processedSeals, sealsToCreate.length).toLocaleString("pt-BR")}/${sealsToCreate.length.toLocaleString("pt-BR")})...`,
+        });
+        await yieldBatchThread();
       }
     } else {
-      createdSelosCount += 1;
-      createdSelo = draftSelo;
-    }
-
-    if (createdSelo) {
-      selosList.push(createdSelo);
-      await db.selos.put(toSeloRecord(createdSelo)).catch(() => {});
-      resolvedByChave.set(itemKey, createdSelo);
-
-      // Atualiza selo_id no moradores_cpf local e remoto
-      const localMoradores = await db.moradores_cpf
-        .where("chave_unica")
-        .equals(itemKey)
-        .toArray()
-        .catch(() => []);
-      if (localMoradores.length > 0) {
-        await db.moradores_cpf
-          .bulkPut(localMoradores.map((m) => toMoradorCpfRecord({ ...m, selo_id: createdSelo!.id })))
-          .catch(() => {});
-      }
-      if (supabase) {
-        await supabase
-          .from("moradores_cpf")
-          .update({ selo_id: createdSelo.id })
-          .eq("chave_unica", itemKey)
-          .is("selo_id", null);
+      for (const entry of sealsToCreate) {
+        handleResolvedCreatedSelo(entry, entry.draftSelo, true);
       }
     }
   }
+
+  for (const alias of duplicatePendingAliases) {
+    const resolved = createdByBatchKey.get(alias.batchKey);
+    if (resolved) {
+      reusedSelosCount += 1;
+      resolvedByChave.set(alias.itemKey, resolved);
+    }
+  }
+
+  if (selosToPersistLocal.length > 0) {
+    await db.selos.bulkPut(selosToPersistLocal.map(toSeloRecord)).catch(() => {});
+  }
+
+  // 5. Atualiza selo_id em moradores_cpf (local em lote e remoto apenas para os que ainda estão sem selo_id)
+  if (!skipMoradoresLink && resolvedByChave.size > 0) {
+    const localMoradores = await db.moradores_cpf.toArray().catch(() => []);
+    const localUpdates: MoradorCpfItem[] = [];
+    const keysNeedingRemoteLink: Array<{ itemKey: string; seloId: string }> = [];
+
+    for (const m of localMoradores) {
+      const target = resolvedByChave.get(m.chave_unica);
+      if (target && m.selo_id !== target.id) {
+        localUpdates.push({ ...m, selo_id: target.id });
+        if (!m.selo_id) {
+          keysNeedingRemoteLink.push({ itemKey: m.chave_unica, seloId: target.id });
+        }
+      }
+    }
+
+    if (localUpdates.length > 0) {
+      await db.moradores_cpf
+        .bulkPut(localUpdates.map(toMoradorCpfRecord))
+        .catch(() => {});
+    }
+
+    if (supabase && keysNeedingRemoteLink.length > 0) {
+      const concurrency = 12;
+      for (let i = 0; i < keysNeedingRemoteLink.length; i += concurrency) {
+        const batch = keysNeedingRemoteLink.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map(({ itemKey, seloId }) =>
+            supabase
+              .from("moradores_cpf")
+              .update({ selo_id: seloId })
+              .eq("chave_unica", itemKey)
+              .is("selo_id", null),
+          ),
+        );
+      }
+    }
+  }
+
+  onProgress?.({
+    current: items.length,
+    total: items.length,
+    detail: "Checklist atualizado.",
+  });
 
   return {
     createdSelosCount,
@@ -1153,4 +1511,5 @@ export async function ensureChecklistSelosExist(params: {
     errorMessage: lastError,
   };
 }
+
 

@@ -54,13 +54,34 @@ function todayDateBR(): string {
   return `${d}/${m}/${y}`;
 }
 
+function normalizeLocationFuzzyRoman(locNorm: string): string {
+  return locNorm
+    .replace(/^\d+\s+/, "")
+    .replace(/\biii\b/g, "3")
+    .replace(/\bii\b/g, "2")
+    .replace(/\biv\b/g, "4")
+    .replace(/\bi\b/g, "1")
+    .trim();
+}
+
 function matchLocFlexible(locA: string, locB: string): boolean {
   const normA = normalizeArea(locA);
   const normB = normalizeArea(locB);
   if (!normA || !normB) return false;
   if (normA === normB) return true;
-  if (normA.length >= 4 && normB.includes(normA)) return true;
-  if (normB.length >= 4 && normA.includes(normB)) return true;
+  const fuzzyA = normalizeLocationFuzzyRoman(normA);
+  const fuzzyB = normalizeLocationFuzzyRoman(normB);
+  if (fuzzyA && fuzzyB && fuzzyA === fuzzyB) return true;
+
+  const numsA = fuzzyA.match(/\b\d+\b/g) || [];
+  const numsB = fuzzyB.match(/\b\d+\b/g) || [];
+  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
+    return false;
+  }
+
+  if (fuzzyA.length >= 4 && fuzzyB.length >= 4 && (fuzzyA.includes(fuzzyB) || fuzzyB.includes(fuzzyA))) {
+    return true;
+  }
   return false;
 }
 

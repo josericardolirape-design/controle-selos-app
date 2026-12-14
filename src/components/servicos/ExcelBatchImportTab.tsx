@@ -238,7 +238,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setExistingSources(existing.sources);
       setRawParsedRows(parsed.rows);
 
-      // Grava automaticamente Moradores + CPF (Dexie + Supabase) mesmo que todas as linhas de serviço já existam
+      // Grava automaticamente Selos do Checklist + Moradores/CPF + Serviços novos sem travar
       const knownAreaNamesList = areas.map((a) => a.nome);
       const builtMoradores = buildMoradoresCpfFromExcelRows(
         parsed.rows,
@@ -247,23 +247,79 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         knownAreaNamesList,
       );
       let shouldRefreshApp = false;
+      let finishedAutoSync = false;
+      let forceFullPull = false;
+      let pendingCpfRes: MoradoresCpfSyncResult | null = null;
+      let pendingCreatedSelosCount = 0;
+      let effectiveSelosRef = selosReferencia;
+      let enrichedMoradores = builtMoradores;
 
-      if (builtMoradores.length > 0) {
-        setProgressPct(72);
+      if (autoSyncOnDrop && builtMoradores.length > 0) {
+        setPhase("syncing");
+        setProgressPct(65);
         setProgressText(
-          `Salvando ${builtMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com OS...`,
+          `Verificando e incluindo selos novos no Checklist (${builtMoradores.length.toLocaleString("pt-BR")} moradores)...`,
+        );
+        try {
+          const seedRes = await ensureChecklistSelosExist({
+            supabase: isOnline ? supabase : null,
+            items: builtMoradores.map((m) => ({
+              localizacao: m.localizacao,
+              poligonal: m.poligonal,
+              numero_selo: m.numero_selo,
+              chave_unica: m.chave_unica,
+              cpf_digits: m.cpf_digits,
+            })),
+            skipMoradoresLink: true,
+            onProgress: ({ current, total, detail }) => {
+              const ratio = total > 0 ? current / total : 1;
+              setProgressPct(65 + Math.round(ratio * 10));
+              setProgressText(detail);
+            },
+          });
+          pendingCreatedSelosCount = seedRes.createdSelosCount;
+          if (seedRes.createdSelosCount > 0) {
+            shouldRefreshApp = true;
+            finishedAutoSync = true;
+          }
+          if (seedRes.errorMessage && !seedRes.resolvedByChave.size) {
+            setVerifyWarning((prev) => prev || `Aviso Checklist: ${seedRes.errorMessage}`);
+          }
+          if (seedRes.resolvedByChave.size > 0) {
+            enrichedMoradores = builtMoradores.map((m) => {
+              const resolved = seedRes.resolvedByChave.get(m.chave_unica);
+              return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
+            });
+            const byId = new Map(selosReferencia.map((s) => [s.id, s]));
+            for (const s of seedRes.resolvedByChave.values()) {
+              if (!byId.has(s.id)) byId.set(s.id, s);
+            }
+            effectiveSelosRef = Array.from(byId.values());
+          }
+        } catch {
+          // Selos também serão garantidos no upload dos PDFs se necessário
+        }
+      }
+
+      if (enrichedMoradores.length > 0) {
+        setProgressPct(76);
+        setProgressText(
+          `Salvando ${enrichedMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com OS...`,
         );
         try {
           const autoCpfRes = await syncMoradoresCpfRegistry({
             supabase: isOnline ? supabase : null,
-            items: builtMoradores,
+            items: enrichedMoradores,
           });
-          setCpfSyncResult(autoCpfRes);
-          if (autoCpfRes.remoteSavedCount > 0) shouldRefreshApp = true;
+          pendingCpfRes = autoCpfRes;
+          if (autoCpfRes.remoteSavedCount > 0) {
+            shouldRefreshApp = true;
+            finishedAutoSync = true;
+          }
         } catch (err) {
-          setCpfSyncResult({
-            totalPrepared: builtMoradores.length,
-            withCpfCount: builtMoradores.filter((m) => m.cpf_digits.length >= 11).length,
+          pendingCpfRes = {
+            totalPrepared: enrichedMoradores.length,
+            withCpfCount: enrichedMoradores.filter((m) => m.cpf_digits.length >= 11).length,
             withPdfTitleCount: 0,
             localSavedCount: 0,
             remoteSavedCount: 0,
@@ -272,12 +328,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               err instanceof Error
                 ? `Falha na gravação automática de moradores_cpf: ${err.message}`
                 : "Falha ao gravar moradores_cpf automaticamente.",
-          });
+          };
         }
       }
 
-      let finishedAutoSync = false;
-      let forceFullPull = false;
       if (autoSyncOnDrop) {
         const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
           ignoreLegacySheetRows: priorizarExcel,
@@ -287,22 +341,22 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
         if (isOnline && supabase && classified.novos.length > 0) {
           setPhase("syncing");
-          setProgressPct(78);
+          setProgressPct(81);
           setProgressText(
-            `Sincronizando automaticamente ${classified.novos.length.toLocaleString("pt-BR")} serviços novos no Supabase...`,
+            `Sincronizando ${classified.novos.length.toLocaleString("pt-BR")} serviços novos no Supabase...`,
           );
           try {
             const autoSyncRes = await syncVerifiedExcelRowsToSupabase({
               supabase,
               rows: classified.novos,
               responsavel,
-              selosReferencia,
+              selosReferencia: effectiveSelosRef,
               replaceLegacySheetRowsForUploadedSeals: priorizarExcel,
               replaceExistingExcelRowsForUploadedSeals: substituirExcelAnterior,
               existingSourcesSnapshot: existing.sources,
               onProgress: ({ sent, total }) => {
-                const pct = 78 + Math.round((sent / Math.max(1, total)) * 14);
-                setProgressPct(Math.min(92, pct));
+                const pct = 81 + Math.round((sent / Math.max(1, total)) * 15);
+                setProgressPct(Math.min(96, pct));
                 setProgressText(
                   `Sincronizando ${sent.toLocaleString("pt-BR")} de ${total.toLocaleString("pt-BR")} serviços no Supabase...`,
                 );
@@ -330,38 +384,19 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             );
           }
         }
-
-        if (builtMoradores.length > 0) {
-          setProgressPct(95);
-          setProgressText("Incluindo selos novos na página inicial do Checklist...");
-          try {
-            const seedRes = await ensureChecklistSelosExist({
-              supabase: isOnline ? supabase : null,
-              items: builtMoradores.map((m) => ({
-                localizacao: m.localizacao,
-                poligonal: m.poligonal,
-                numero_selo: m.numero_selo,
-                chave_unica: m.chave_unica,
-                cpf_digits: m.cpf_digits,
-              })),
-            });
-            setCreatedChecklistSelosCount(seedRes.createdSelosCount);
-            if (seedRes.createdSelosCount > 0) {
-              shouldRefreshApp = true;
-            }
-          } catch {
-            // Selos serão garantidos no upload dos PDFs
-          }
-        }
       }
 
       if (shouldRefreshApp) {
+        setProgressPct(98);
+        setProgressText("Atualizando painel do aplicativo...");
         await Promise.all([
           refreshStorageCapacity(),
           Promise.resolve(onBatchSyncComplete?.(forceFullPull)),
         ]);
       }
 
+      setCreatedChecklistSelosCount(pendingCreatedSelosCount);
+      if (pendingCpfRes) setCpfSyncResult(pendingCpfRes);
       setPhase(finishedAutoSync ? "done" : "ready");
       setProgressPct(100);
       setProgressText("");
@@ -509,16 +544,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       });
 
       if (moradoresCpfItems.length > 0) {
-        setProgressPct(96);
+        setProgressPct(93);
         setProgressText(
-          `Gravando cadastro de ${moradoresCpfItems.length} morador(es) e CPF para cruzamento com OS...`,
+          `Incluindo selos novos na página inicial do Checklist (${moradoresCpfItems.length.toLocaleString("pt-BR")} moradores)...`,
         );
-        const cpfRes = await syncMoradoresCpfRegistry({
-          supabase,
-          items: moradoresCpfItems,
-        });
-        setCpfSyncResult(cpfRes);
-
         const seedRes = await ensureChecklistSelosExist({
           supabase,
           items: moradoresCpfItems.map((m) => ({
@@ -528,8 +557,29 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             chave_unica: m.chave_unica,
             cpf_digits: m.cpf_digits,
           })),
+          skipMoradoresLink: true,
+          onProgress: ({ current, total, detail }) => {
+            const ratio = total > 0 ? current / total : 1;
+            setProgressPct(93 + Math.round(ratio * 4));
+            setProgressText(detail);
+          },
         });
         setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
+
+        const enrichedItems = moradoresCpfItems.map((m) => {
+          const resolved = seedRes.resolvedByChave.get(m.chave_unica);
+          return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
+        });
+
+        setProgressPct(98);
+        setProgressText(
+          `Gravando cadastro de ${enrichedItems.length} morador(es) e CPF para cruzamento com OS...`,
+        );
+        const cpfRes = await syncMoradoresCpfRegistry({
+          supabase,
+          items: enrichedItems,
+        });
+        setCpfSyncResult(cpfRes);
       }
 
       setSyncResult(res);
@@ -896,7 +946,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           </div>
         )}
 
-        {(syncResult || createdChecklistSelosCount > 0 || (cpfSyncResult && cpfSyncResult.remoteSavedCount > 0)) && (
+        {phase !== "parsing" &&
+          phase !== "verifying" &&
+          phase !== "syncing" &&
+          (syncResult ||
+            createdChecklistSelosCount > 0 ||
+            (cpfSyncResult && cpfSyncResult.remoteSavedCount > 0)) && (
           <div className="rounded-2xl border border-emerald-300 bg-emerald-50/85 p-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />

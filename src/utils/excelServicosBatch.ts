@@ -89,6 +89,16 @@ export interface ClassifyBatchOptions {
   knownAreaNames?: string[];
 }
 
+function normalizeLocationFuzzyRoman(locNorm: string): string {
+  return locNorm
+    .replace(/^\d+\s+/, "")
+    .replace(/\biii\b/g, "3")
+    .replace(/\bii\b/g, "2")
+    .replace(/\biv\b/g, "4")
+    .replace(/\bi\b/g, "1")
+    .trim();
+}
+
 export function resolveCanonicalAreaName(
   locRaw: string,
   knownAreaNames?: string[],
@@ -97,15 +107,20 @@ export function resolveCanonicalAreaName(
   if (!trimmed || !knownAreaNames || knownAreaNames.length === 0) return trimmed;
 
   const knownMap = new Map<string, string>();
+  const knownFuzzyMap = new Map<string, string>();
   for (const name of knownAreaNames) {
     const norm = normalizeArea(name);
     if (norm && !knownMap.has(norm)) knownMap.set(norm, name);
+    const fuzzy = normalizeLocationFuzzyRoman(norm);
+    if (fuzzy && !knownFuzzyMap.has(fuzzy)) knownFuzzyMap.set(fuzzy, name);
   }
 
   const locKey = normalizeArea(trimmed);
   if (!locKey) return trimmed;
   const exact = knownMap.get(locKey);
   if (exact) return exact;
+  const exactFuzzy = knownFuzzyMap.get(normalizeLocationFuzzyRoman(locKey));
+  if (exactFuzzy) return exactFuzzy;
 
   const segments = trimmed
     .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
@@ -115,7 +130,8 @@ export function resolveCanonicalAreaName(
   for (let i = segments.length - 1; i >= 0; i -= 1) {
     const segKey = normalizeArea(segments[i]);
     if (!segKey) continue;
-    const matched = knownMap.get(segKey);
+    const matched =
+      knownMap.get(segKey) || knownFuzzyMap.get(normalizeLocationFuzzyRoman(segKey));
     if (matched) return matched;
   }
 
@@ -125,16 +141,23 @@ export function resolveCanonicalAreaName(
     ...segments
       .slice()
       .reverse()
-      .map((s) => normalizeArea(s))
+      .map((s) => normalizeLocationFuzzyRoman(normalizeArea(s)))
       .filter((k) => k.length >= 4),
-    ...(locKey.length >= 4 ? [locKey] : []),
+    ...(normalizeLocationFuzzyRoman(locKey).length >= 4
+      ? [normalizeLocationFuzzyRoman(locKey)]
+      : []),
   ];
 
   for (const cand of candidateKeys) {
+    const candNums = cand.match(/\b\d+\b/g) || [];
     for (const areaName of knownAreaNames) {
-      const aNorm = normalizeArea(areaName);
+      const aNorm = normalizeLocationFuzzyRoman(normalizeArea(areaName));
       if (!aNorm || aNorm.length < 4) continue;
       if (aNorm === cand) return areaName;
+      const aNums = aNorm.match(/\b\d+\b/g) || [];
+      if (candNums.length > 0 && aNums.length > 0 && candNums[0] !== aNums[0]) {
+        continue;
+      }
       if (aNorm.includes(cand) || cand.includes(aNorm)) {
         const ratio = Math.min(aNorm.length, cand.length) / Math.max(aNorm.length, cand.length);
         if (ratio >= 0.45 && ratio > bestScore) {
@@ -430,6 +453,7 @@ interface ColumnMap {
   setor: number;
   quadra: number;
   unidade: number;
+  selo: number;
   lote: number;
   item: number;
   tipoServico: number;
@@ -464,6 +488,7 @@ function detectHeaderAndColumns(matrix: unknown[][]): {
     "setor",
     "quadra",
     "unidade",
+    "selo",
     "lote",
     "item",
     "tipo de servico",
@@ -523,11 +548,24 @@ function detectHeaderAndColumns(matrix: unknown[][]): {
       [(h) => h === "unidade", (h) => h.includes("unidade") && !h.includes("medida")],
       9,
     ),
+    selo: findCol(
+      [(h) => h === "selo" || h === "numero selo" || h.includes("selo concatenado")],
+      -1,
+    ),
     lote: findCol([(h) => h === "lote" || h.includes("lote")], 10),
     item: findCol([(h) => h === "item"], 11),
     tipoServico: findCol([(h) => h.includes("tipo de servico") || h === "tipo"], 12),
     codigoSinapi: findCol([(h) => h.includes("sinapi") || h.includes("codigo")], 13),
-    servico: findCol([(h) => h === "servico" || (h.includes("servico") && !h.includes("tipo"))], 14),
+    servico: findCol(
+      [
+        (h) =>
+          h === "servico" ||
+          (h.includes("servico") && !h.includes("tipo")) ||
+          h.includes("descricao") ||
+          h.includes("discriminacao"),
+      ],
+      14,
+    ),
     unidadeMedida: findCol([(h) => h.includes("unidade medida") || h === "unid" || h === "un"], 15),
     quantidade: findCol([(h) => h === "quantidade" || h.includes("quant") || h === "qtd"], 16),
     precoUnitario: findCol([(h) => h.includes("preco unitario") || h.includes("valor unitario")], 17),
@@ -580,13 +618,14 @@ export function parseServicosRowsFromMatrix(
     const setor = cleanCellString(getCell(cols.setor));
     const quadra = cleanCellString(getCell(cols.quadra));
     const unidade = cleanCellString(getCell(cols.unidade));
+    const directSelo = cols.selo >= 0 ? cleanCellString(getCell(cols.selo)) : "";
     const lote = cleanCellString(getCell(cols.lote));
     const itemNumero = cleanCellString(getCell(cols.item));
     const codigoSinapi = cleanCellString(getCell(cols.codigoSinapi));
     const unidadeMedida = cleanCellString(getCell(cols.unidadeMedida)) || "UN";
 
     const parsedG = parseColunaGWithNucleo(rawColG, nucleo, knownAreaNames);
-    const seloConcatenado = `${quadra}${unidade}`.trim();
+    const seloConcatenado = `${quadra}${unidade}`.trim() || directSelo;
 
     if (!seloConcatenado && !parsedG.localizacaoTratada) continue;
 
@@ -871,24 +910,33 @@ export async function parseExcelFilesBatch(
         dense: false,
       });
 
-      const sheetName = pickBestWorksheetName(workbook.SheetNames);
-      if (!sheetName) {
+      const firstSheet = pickBestWorksheetName(workbook.SheetNames);
+      if (!firstSheet) {
         errors.push({ fileName: file.name, message: "Arquivo sem abas legíveis." });
         continue;
       }
 
-      const sheet = workbook.Sheets[sheetName];
-      const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-        header: 1,
-        defval: "",
-        raw: true,
-      });
+      const candidateSheets = [
+        firstSheet,
+        ...workbook.SheetNames.filter((s) => s !== firstSheet),
+      ];
+      let parsed: ExcelParsedServicoRow[] = [];
+      for (const candidateSheetName of candidateSheets) {
+        const sheet = workbook.Sheets[candidateSheetName];
+        if (!sheet) continue;
+        const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
+          header: 1,
+          defval: "",
+          raw: true,
+        });
+        parsed = parseServicosRowsFromMatrix(matrix, file.name, knownAreaNames);
+        if (parsed.length > 0) break;
+      }
 
-      const parsed = parseServicosRowsFromMatrix(matrix, file.name, knownAreaNames);
       if (parsed.length === 0) {
         errors.push({
           fileName: file.name,
-          message: `Nenhum item de serviço reconhecido na aba "${sheetName}".`,
+          message: `Nenhum item de serviço reconhecido na aba "${firstSheet}".`,
         });
         continue;
       }
