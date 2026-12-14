@@ -770,6 +770,7 @@ function locationsMatchForChecklistSeed(locA: string, locB: string): boolean {
 export interface EnsureChecklistSelosResult {
   createdSelosCount: number;
   reusedSelosCount: number;
+  skippedWithoutDateCount: number;
   resolvedByChave: Map<string, SeloItem>;
   errorMessage?: string;
 }
@@ -792,7 +793,6 @@ function mapRemoteSeloRow(
   r: Record<string, unknown>,
   fallback: Partial<SeloItem> = {},
 ): SeloItem {
-  const todayIso = new Date().toISOString().slice(0, 10);
   return {
     id: String(r.id),
     legacy_id: r.legacy_id ? String(r.legacy_id) : null,
@@ -800,7 +800,7 @@ function mapRemoteSeloRow(
     numero_selo: String(r.numero_selo || fallback.numero_selo || ""),
     localizacao: String(r.localizacao || fallback.localizacao || ""),
     poligonal: String(r.poligonal || fallback.poligonal || ""),
-    data_inicio: String(r.data_inicio || fallback.data_inicio || todayIso),
+    data_inicio: String(r.data_inicio || fallback.data_inicio || ""),
     data_fim: r.data_fim ? String(r.data_fim) : null,
     status: r.status === "finalizado" ? "finalizado" : "em_andamento",
     pendencia: String(r.pendencia || ""),
@@ -836,7 +836,7 @@ export async function ensureChecklistSelosExist(params: {
   const { supabase, items, defaultDataInicio, onProgress, skipMoradoresLink } = params;
   const resolvedByChave = new Map<string, SeloItem>();
   if (items.length === 0) {
-    return { createdSelosCount: 0, reusedSelosCount: 0, resolvedByChave };
+    return { createdSelosCount: 0, reusedSelosCount: 0, skippedWithoutDateCount: 0, resolvedByChave };
   }
 
   onProgress?.({
@@ -916,8 +916,8 @@ export async function ensureChecklistSelosExist(params: {
 
   let createdSelosCount = 0;
   let reusedSelosCount = 0;
+  let skippedWithoutDateCount = 0;
   let lastError: string | undefined;
-  const todayIso = new Date().toISOString().slice(0, 10);
   const nowIso = new Date().toISOString();
 
   // Índices rápidos em memória para evitar varredura O(N*M)
@@ -1023,6 +1023,14 @@ export async function ensureChecklistSelosExist(params: {
       continue;
     }
 
+    const resolvedStartDate =
+      parseFlexibleDateToIso(item.data_inicio) ||
+      parseFlexibleDateToIso(defaultDataInicio);
+    if (!resolvedStartDate) {
+      skippedWithoutDateCount += 1;
+      continue;
+    }
+
     if (!area) {
       const locNorm = normalizeArea(cleanLoc);
       const fuzzy = normalizeLocationFuzzyRoman(locNorm) || locNorm;
@@ -1045,11 +1053,6 @@ export async function ensureChecklistSelosExist(params: {
       duplicatePendingAliases.push({ itemKey, batchKey: sealBatchKey });
       continue;
     }
-
-    const resolvedStartDate =
-      parseFlexibleDateToIso(item.data_inicio) ||
-      parseFlexibleDateToIso(defaultDataInicio) ||
-      todayIso;
 
     const entry: PendingSealItem = {
       itemKey,
@@ -1334,7 +1337,7 @@ export async function ensureChecklistSelosExist(params: {
       numero_selo: pItem.cleanSeal,
       localizacao: area.nome,
       poligonal: finalPolyText,
-      data_inicio: pItem.dataInicioIso || todayIso,
+      data_inicio: pItem.dataInicioIso,
       data_fim: null,
       status: "em_andamento",
       pendencia: "",
@@ -1521,6 +1524,7 @@ export async function ensureChecklistSelosExist(params: {
   return {
     createdSelosCount,
     reusedSelosCount,
+    skippedWithoutDateCount,
     resolvedByChave,
     errorMessage: lastError,
   };

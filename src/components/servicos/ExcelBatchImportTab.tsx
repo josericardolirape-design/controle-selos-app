@@ -295,6 +295,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             },
           });
           pendingCreatedSelosCount = seedRes.createdSelosCount;
+          if (seedRes.skippedWithoutDateCount > 0) {
+            setVerifyWarning(`${seedRes.skippedWithoutDateCount} selo(s) novo(s) não foram criados porque a planilha não informa uma data de visita válida.`);
+          }
           if (seedRes.createdSelosCount > 0) {
             shouldRefreshApp = true;
             finishedAutoSync = true;
@@ -597,6 +600,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             },
           });
           setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
+          if (seedRes.skippedWithoutDateCount > 0) {
+            setVerifyWarning(`${seedRes.skippedWithoutDateCount} selo(s) novo(s) não foram criados porque a planilha não informa uma data de visita válida.`);
+          }
 
           enrichedItems = moradoresCpfItems.map((m) => {
             const resolved = seedRes.resolvedByChave.get(m.chave_unica);
@@ -973,7 +979,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                 className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
               />
               <span>
-                Incluir também selos inéditos como &quot;Em andamento&quot; na página inicial do Checklist (desmarcado por padrão para não inflar o Resumo)
+                Autorizar selos inéditos no Checklist somente quando a planilha tiver data de visita; sem data, nada é criado
               </span>
             </label>
           </div>

@@ -199,7 +199,9 @@ export async function executeSequentialPdfBatchUpload(params: {
           if (!createdOrFound) {
             throw new Error(
               seedRes.errorMessage ||
-                `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}) na página inicial.`,
+                (seedRes.skippedWithoutDateCount > 0
+                  ? `O selo ${resolvedSelo.numero_selo} não foi criado porque a planilha não informa uma data de visita válida.`
+                  : `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}) na página inicial.`),
             );
           }
           resolvedSeloByTempId.set(item.targetSelo.id, createdOrFound);
@@ -628,7 +630,9 @@ export async function linkExistingDrivePdfsToSelosBatch(params: {
           if (!createdOrFound) {
             throw new Error(
               seedRes.errorMessage ||
-                `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}).`,
+                (seedRes.skippedWithoutDateCount > 0
+                  ? `O selo ${resolvedSelo.numero_selo} não foi vinculado porque a planilha não informa uma data de visita válida.`
+                  : `Não foi possível criar o selo ${resolvedSelo.numero_selo} (${resolvedSelo.localizacao}).`),
             );
           }
           resolvedSeloByTempId.set(selo.id, createdOrFound);

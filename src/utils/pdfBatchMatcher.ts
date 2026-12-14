@@ -1283,7 +1283,6 @@ export function matchPdfBatchToSelos(params: {
     });
   };
 
-  const todayIso = new Date().toISOString().slice(0, 10);
   const addPendingExcelSeal = (loc: string, poly: string, numeroSelo: string, keyHint?: string) => {
     const cleanLoc = String(loc || "").trim();
     const cleanSeal = String(numeroSelo || "").trim();
@@ -1306,7 +1305,9 @@ export function matchPdfBatchToSelos(params: {
       numero_selo: cleanSeal.toUpperCase(),
       localizacao: matchedArea?.nome || cleanLoc,
       poligonal: String(poly || "").trim() || "1",
-      data_inicio: todayIso,
+      // Um PDF/planilha sem data não comprova início de obra. A data real é buscada
+      // somente se o administrador autorizar explicitamente a criação do selo.
+      data_inicio: "",
       data_fim: null,
       status: "em_andamento",
       pendencia: "",

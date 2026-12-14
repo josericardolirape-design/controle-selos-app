@@ -1,3 +1,4 @@
+// @vitest-environment node
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -4654,6 +4655,7 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(matchRes[0].matchedSelo?.id).toBe("pending-excel::mustardinha::1::a52");
     expect(matchRes[0].willCreateSeloInChecklist).toBe(true);
     expect(matchRes[0].isAutoMatch100).toBe(true);
+    expect(matchRes[0].matchedSelo?.data_inicio).toBe("");
 
     expect(matchRes[1].status).toBe("matched");
     expect(matchRes[1].matchedSelo?.id).toBe("selo-b6-existente");
@@ -4676,6 +4678,7 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
           numero_selo: "A52",
           chave_unica: "mustardinha::1::a52",
           cpf_digits: "09893708443",
+          data_inicio: "2026-01-15",
         },
       ],
     });
@@ -4694,6 +4697,57 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
 
     const updatedMorador = await db.moradores_cpf.get("morador-jaqueline-a52");
     expect(updatedMorador?.selo_id).toBe(createdA52?.id);
+  });
+
+  it("não inventa a data de hoje e preserva finalização de selo antigo ao cruzar importações", async () => {
+    await db.areas.clear();
+    await db.poligonais.clear();
+    await db.selos.clear();
+
+    const finalizado = {
+      id: "selo-antigo-finalizado",
+      area_id: "area-antiga",
+      numero_selo: "H8",
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      data_inicio: "2025-08-10",
+      data_fim: "2025-09-20",
+      status: "finalizado" as const,
+      pendencia: "Registro histórico preservado",
+      laudo_pdf_url: null,
+      deleted_at: null,
+    };
+    await db.selos.put(toSeloRecord(finalizado));
+
+    const result = await ensureChecklistSelosExist({
+      supabase: null,
+      items: [
+        {
+          localizacao: "Mustardinha",
+          poligonal: "1",
+          numero_selo: "H8",
+          chave_unica: "mustardinha::1::h8",
+        },
+        {
+          localizacao: "Mustardinha",
+          poligonal: "1",
+          numero_selo: "H9",
+          chave_unica: "mustardinha::1::h9",
+        },
+      ],
+    });
+
+    expect(result.reusedSelosCount).toBe(1);
+    expect(result.createdSelosCount).toBe(0);
+    expect(result.skippedWithoutDateCount).toBe(1);
+    expect(result.resolvedByChave.get("mustardinha::1::h8")?.data_fim).toBe("2025-09-20");
+    expect(result.resolvedByChave.has("mustardinha::1::h9")).toBe(false);
+
+    const selosDepois = await db.selos.toArray();
+    expect(selosDepois).toHaveLength(1);
+    expect(selosDepois[0].data_inicio).toBe("2025-08-10");
+    expect(selosDepois[0].data_fim).toBe("2025-09-20");
+    expect(selosDepois[0].status).toBe("finalizado");
   });
 
   it("reconhece versões do Apps Script iguais ou superiores a v2.11 (como 2.13-supabase-local-sync) sem gerar conflito", () => {

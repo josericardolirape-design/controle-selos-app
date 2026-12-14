@@ -622,7 +622,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </h1>
           <p className="text-sm text-slate-600 max-w-2xl">
             {isAdmin && isDesktop
-              ? "Fluxo automático: 1. Insira as planilhas Excel → 2. Envie todas as OS (PDFs) → 3. O Checklist inicial é atualizado."
+              ? "Importe planilhas, confira os PDFs e envie somente depois de revisar. Selos existentes mantêm suas datas."
               : "Sincronização offline-first e fila de envio do dispositivo."}
           </p>
         </div>
@@ -645,55 +645,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       {/* Navegação em fluxo limpo (Desktop Admin) */}
       {isAdmin && isDesktop && (
         <div className="space-y-2.5">
-          <div className="grid grid-cols-3 gap-2">
-            <button
-              type="button"
-              onClick={() => setSyncSubTab("importar_excel")}
-              className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
-                syncSubTab === "importar_excel"
-                  ? "border-[#5b21b6] bg-violet-50/80 ring-1 ring-[#5b21b6]/30"
-                  : "border-slate-200 bg-white hover:bg-slate-50"
-              }`}
-            >
-              <div className="text-[11px] font-bold uppercase text-[#5b21b6]">Passo 1</div>
-              <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                Inserir Planilhas Excel
-              </div>
-              <div className="text-[11px] text-slate-500 truncate">
-                Extrai Titular, CPF e Selo (I+J)
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSyncSubTab("upload_pdfs")}
-              className={`rounded-xl border px-3 py-2.5 text-left transition-colors ${
-                syncSubTab === "upload_pdfs"
-                  ? "border-red-600 bg-red-50/70 ring-1 ring-red-600/30"
-                  : "border-slate-200 bg-white hover:bg-slate-50"
-              }`}
-            >
-              <div className="text-[11px] font-bold uppercase text-red-700">Passo 2</div>
-              <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                Enviar Todas as OS (PDFs)
-              </div>
-              <div className="text-[11px] text-slate-500 truncate">
-                Envio automático nos 100% match
-              </div>
-            </button>
-
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2.5 text-left">
-              <div className="text-[11px] font-bold uppercase text-[#176b4d]">Passo 3 (Automático)</div>
-              <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
-                Checklist Atualizado
-              </div>
-              <div className="text-[11px] text-slate-600 truncate">
-                {selosReferencia.filter((s) => !s.deleted_at).length} selos ativos na base
-              </div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
+          <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-200/70">
             <button
               type="button"
               onClick={() => setSyncSubTab("fila")}
@@ -737,7 +689,13 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <FileText className="w-4 h-4 text-red-600 shrink-0" />
               <span className="truncate">2. Enviar OS (PDFs)</span>
             </button>
+          </div>
 
+          <details className="rounded-xl border border-slate-200 bg-white px-3 py-2">
+            <summary className="cursor-pointer text-xs font-bold text-slate-600 select-none">
+              Ferramentas avançadas (quantidades, padronização e mapas)
+            </summary>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-2">
             <button
               type="button"
               onClick={() => setSyncSubTab("previstos")}
@@ -776,7 +734,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <MapIcon className="w-4 h-4 text-[#176b4d] shrink-0" />
               <span className="truncate">Mapa da Região</span>
             </button>
-          </div>
+            </div>
+          </details>
         </div>
       )}
 

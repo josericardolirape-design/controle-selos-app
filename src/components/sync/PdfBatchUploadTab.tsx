@@ -52,6 +52,7 @@ import type { AreaItem, MoradorCpfItem, SeloItem } from "../../types/checklist";
 import {
   type PdfBatchInputFile,
   type PdfBatchMatchResult,
+  type PdfLocationScope,
   type ServicoTitularSource,
   buildSeloTitularIndex,
   matchPdfBatchToSelos,
@@ -203,7 +204,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [manualOverrides, setManualOverrides] = useState<Record<string, SeloItem | null>>({});
   const [rowStates, setRowStates] = useState<Record<string, RowUploadState>>({});
 
-  const [autoUploadExactMatches, setAutoUploadExactMatches] = useState(true);
+  const [autoUploadExactMatches, setAutoUploadExactMatches] = useState(false);
+  const [includeNewSealsInChecklist, setIncludeNewSealsInChecklist] = useState(false);
+  const [scopeLocalizacao, setScopeLocalizacao] = useState("");
+  const [scopePoligonal, setScopePoligonal] = useState("");
+  const locationScopeRef = useRef<PdfLocationScope>({});
   const [skipExisting, setSkipExisting] = useState(true);
   const [replaceDriveDuplicate, setReplaceDriveDuplicate] = useState(true);
   const [listFilter, setListFilter] = useState<ListFilter>("todos");
@@ -396,6 +401,23 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     [selosReferencia],
   );
 
+  const scopeLocalizacaoOptions = useMemo(
+    () => Array.from(new Set(activeSelos.map((s) => String(s.localizacao || "").trim()).filter(Boolean))).sort(
+      (a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }),
+    ),
+    [activeSelos],
+  );
+
+  const scopePoligonalOptions = useMemo(() => {
+    if (!scopeLocalizacao) return [];
+    return Array.from(new Set(
+      activeSelos
+        .filter((s) => String(s.localizacao || "").trim() === scopeLocalizacao)
+        .map((s) => String(s.poligonal || "").trim())
+        .filter(Boolean),
+    )).sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base", numeric: true }));
+  }, [activeSelos, scopeLocalizacao]);
+
   const { titularBySeloId, cpfBySeloId } = useMemo(() => {
     const idx = buildSeloTitularIndex(servicosSnapshot, moradoresSnapshot);
     const tMap = new Map<string, string>();
@@ -556,6 +578,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           areas,
           servicos: currentServicos,
           moradoresCpf: currentMoradores,
+          locationScope: locationScopeRef.current,
         });
 
         setMatches(initialResults);
@@ -579,6 +602,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           if (
             !row.isAutoMatch100 ||
             !row.matchedSelo ||
+            (!includeNewSealsInChecklist && row.matchedSelo.id.startsWith("pending-excel::")) ||
             !row.file ||
             row.sizeBytes > MAX_PDF_BYTES ||
             !row.isPrimaryVariant ||
@@ -606,6 +630,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       autoUploadExactMatches,
       executeUploadQueue,
       gasUrl,
+      includeNewSealsInChecklist,
       isOnline,
       loadTitularIndexRows,
       moradoresOriginSupabase,
@@ -615,6 +640,37 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       titularOrigin,
     ],
   );
+
+  const applyLocationScope = (nextLocalizacao: string, nextPoligonal: string) => {
+    setScopeLocalizacao(nextLocalizacao);
+    setScopePoligonal(nextPoligonal);
+    const scope: PdfLocationScope = {};
+    if (nextLocalizacao) scope.localizacao = nextLocalizacao;
+    if (nextPoligonal) scope.poligonal = nextPoligonal;
+    locationScopeRef.current = scope;
+    if (matches.length === 0) return;
+
+    const inputs: PdfBatchInputFile[] = matches.map((m) => ({
+      id: m.id,
+      fileName: m.fileName,
+      relativePath: m.relativePath,
+      sizeBytes: m.sizeBytes,
+      file: m.file,
+      pdfContentCpf: m.effectiveCpfOrigin === "primeira_pagina" ? m.effectiveCpfDigits : undefined,
+      pdfContentOwner: m.clues.extractedOwnerName,
+      pdfPage1Status: m.pdfPage1Status,
+    }));
+    setMatches(matchPdfBatchToSelos({
+      files: inputs,
+      selos: activeSelos,
+      areas,
+      servicos: servicosSnapshot,
+      moradoresCpf: moradoresSnapshot,
+      locationScope: scope,
+    }));
+    setManualOverrides({});
+    setPage(1);
+  };
 
   const handleFileListSelected = async (fileList: FileList) => {
     const items: FileWithRelPath[] = Array.from(fileList).map((file) => ({
@@ -725,6 +781,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
       if (
         item.effectiveSelo &&
+        (includeNewSealsInChecklist || !item.effectiveSelo.id.startsWith("pending-excel::")) &&
         item.row.file &&
         !item.oversize &&
         !item.isSecondaryVariant &&
@@ -745,7 +802,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       errorCount,
       uploadedCount,
     };
-  }, [resolvedRows, skipExisting]);
+  }, [includeNewSealsInChecklist, resolvedRows, skipExisting]);
 
   const divergenceReport = useMemo(
     () => summarizePdfBatchDivergences(matches),
@@ -1004,6 +1061,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         areas,
         servicos: loaded.servicos,
         moradoresCpf: loaded.moradores,
+        locationScope: locationScopeRef.current,
       });
       setMatches(rematched);
     }
@@ -1030,6 +1088,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const seenSeloIds = new Set<string>();
     for (const r of driveMatchResults) {
       if (r.status !== "matched" || !r.matchedSelo) continue;
+      if (!includeNewSealsInChecklist && r.matchedSelo.id.startsWith("pending-excel::")) continue;
       // Documentos diferentes no mesmo selo: nunca vincula automaticamente
       if (r.duplicateTargetInBatch || seenSeloIds.has(r.matchedSelo.id)) continue;
       // Do mesmo laudo (cópias/versões), só a variante principal é vinculada
@@ -1050,7 +1109,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       });
     }
     return list;
-  }, [driveEntryById, driveMatchResults]);
+  }, [driveEntryById, driveMatchResults, includeNewSealsInChecklist]);
 
   // Um item por laudo: cópias `(1)` e versões `(01)` ficam agrupadas no mesmo documento
   const driveDocumentGroups = useMemo(
@@ -1155,6 +1214,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           areas,
           servicos: currentServicos,
           moradoresCpf: currentMoradores,
+          locationScope: locationScopeRef.current,
         });
         setDriveMatchResults(matched);
       }
@@ -1337,6 +1397,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const conflictingDuplicateSeals = new Set<string>();
     for (const item of resolvedRows) {
       if (!item.effectiveSelo || !item.row.file || item.oversize) continue;
+      if (!includeNewSealsInChecklist && item.effectiveSelo.id.startsWith("pending-excel::")) continue;
       // Do mesmo laudo, só o arquivo principal (versão mais recente) é enviado
       if (item.isSecondaryVariant) continue;
       if (onlyFailedRows) {
@@ -1395,7 +1456,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <span>Passo 2 · Enviar Todas as OS (PDFs)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Arraste todos os PDFs de uma só vez (sem separar pastas). O sistema lê o CPF e selo no nome do arquivo, envia automaticamente os <strong>100% confirmados</strong> e cria na página inicial do Checklist os selos novos vindos do Excel.
+              Arraste os PDFs para cruzar com os selos já cadastrados. A seleção apenas analisa os arquivos; o envio e a criação de selos novos exigem sua confirmação.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
               <span className="px-2 py-0.5 rounded-lg border border-slate-200 bg-slate-50 font-semibold">
@@ -1560,6 +1621,53 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           }}
         />
 
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-2.5">
+          <div className="space-y-0.5">
+            <p className="text-xs font-bold text-emerald-950">Localização deste lote</p>
+            <p className="text-[11px] text-emerald-900">
+              Escolha o Núcleo e, se necessário, a Poligonal. Assim Quadra + Unidade identificam o selo sem exigir CPF ou leitura do PDF.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] gap-2 items-end">
+            <label className="space-y-1 min-w-0">
+              <span className="block text-[11px] font-semibold text-slate-700">Núcleo (localização)</span>
+              <select
+                aria-label="Núcleo (localização) do lote"
+                value={scopeLocalizacao}
+                disabled={uploading || matchingBusy}
+                onChange={(e) => applyLocationScope(e.target.value, "")}
+                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900"
+              >
+                <option value="">Todos os núcleos (identificação automática)</option>
+                {scopeLocalizacaoOptions.map((loc) => <option key={loc} value={loc}>{loc}</option>)}
+              </select>
+            </label>
+            <label className="space-y-1 min-w-0">
+              <span className="block text-[11px] font-semibold text-slate-700">Poligonal</span>
+              <select
+                aria-label="Poligonal do lote"
+                value={scopePoligonal}
+                disabled={!scopeLocalizacao || uploading || matchingBusy}
+                onChange={(e) => applyLocationScope(scopeLocalizacao, e.target.value)}
+                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900 disabled:opacity-50"
+              >
+                <option value="">Todas</option>
+                {scopePoligonalOptions.map((pol) => <option key={pol} value={pol}>{pol}</option>)}
+              </select>
+            </label>
+            {scopeLocalizacao && (
+              <button
+                type="button"
+                disabled={uploading || matchingBusy}
+                onClick={() => applyLocationScope("", "")}
+                className="min-h-[38px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800"
+              >
+                Limpar
+              </button>
+            )}
+          </div>
+        </div>
+
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -1605,18 +1713,28 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             </button>
           </div>
 
-          <label className="inline-flex items-center justify-center gap-2 pt-1 text-xs text-slate-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={autoUploadExactMatches}
-              disabled={uploading}
-              onChange={(e) => setAutoUploadExactMatches(e.target.checked)}
-              className="rounded border-slate-300 text-[#176b4d] focus:ring-[#176b4d]"
-            />
-            <span>
-              Enviar automaticamente todos os PDFs <strong>100% confirmados</strong> assim que selecionar
-            </span>
-          </label>
+          <div className="flex flex-col items-center gap-2 pt-1">
+            <label className="inline-flex items-center justify-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={autoUploadExactMatches}
+                disabled={uploading}
+                onChange={(e) => setAutoUploadExactMatches(e.target.checked)}
+                className="rounded border-slate-300 text-[#176b4d] focus:ring-[#176b4d]"
+              />
+              <span>Enviar automaticamente os PDFs 100% confirmados ao selecionar (opcional)</span>
+            </label>
+            <label className="inline-flex items-center justify-center gap-2 text-xs font-semibold text-amber-900 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeNewSealsInChecklist}
+                disabled={uploading}
+                onChange={(e) => setIncludeNewSealsInChecklist(e.target.checked)}
+                className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
+              />
+              <span>Autorizar criação de selos novos no Checklist, somente com data de início conhecida</span>
+            </label>
+          </div>
         </div>
 
         {ignoredNonPdfCount > 0 && (
@@ -2120,7 +2238,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                           {(row.willCreateSeloInChecklist ||
                             effectiveSelo?.id.startsWith("pending-excel::")) && (
                             <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
-                              Novo selo p/ Checklist
+                              {includeNewSealsInChecklist ? "Novo selo autorizado p/ Checklist" : "Selo novo: não será criado nem enviado"}
                             </span>
                           )}
                           {row.catalogMatch && (
