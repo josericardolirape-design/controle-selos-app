@@ -21,12 +21,15 @@ import {
   type AcompanhamentoSyncSummary,
   type Rnl2ColunaAAreaUpdate,
   type Rnl2ColunaASyncResult,
+  cleanupRnl2AIniciarFalseSelos,
   fetchLiveSelosAndAreasFromSupabase,
+  fetchProtectedSeloIdsForRnl2,
   loadCommunityAliases,
   saveCommunityAliases,
   syncAcompanhamentoSelosToSupabase,
   syncRnl2ColunaAToSupabase,
 } from "../../services/acompanhamentoSelosSync";
+import type { ConflictCleanupSummary } from "../../services/checklistConflictRecovery";
 import {
   type DriveRnl2FileEntry,
   formatDateBR,
@@ -44,6 +47,7 @@ import {
   buildAcompanhamentoFromMatrices,
   buildCommunityMappings,
   construtorasMatch,
+  findRnl2AIniciarConflicts,
   parseAcompanhamentoWorkbookBuffer,
   parseAcompanhamentoWorkbookFile,
   reconcileAcompanhamentoSelos,
@@ -126,6 +130,14 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   const [copiedColASql, setCopiedColASql] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
+  const [protectedSeloIds, setProtectedSeloIds] = useState<Set<string>>(() => new Set());
+  const [cleanupSelectionOverrides, setCleanupSelectionOverrides] = useState<Record<string, boolean>>({});
+  const [cleaningAIniciar, setCleaningAIniciar] = useState(false);
+  const [cleanupAIniciarProgress, setCleanupAIniciarProgress] = useState("");
+  const [cleanupAIniciarSummary, setCleanupAIniciarSummary] = useState<ConflictCleanupSummary | null>(null);
+  const [confirmCleanupAIniciar, setConfirmCleanupAIniciar] = useState(false);
+  const [aIniciarAreaFilter, setAIniciarAreaFilter] = useState<string>("__ALL__");
+
   useEffect(() => {
     setLiveAreas(areas);
     setLivePolysPorArea(poligonaisPorArea);
@@ -137,23 +149,36 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   }, []);
 
   useEffect(() => {
-    const busy = syncing || savingColunaA || loadingFromDrive || loadingFile;
-    const label = syncing
-      ? syncProgressText || "Conciliando RNL2..."
-      : savingColunaA
-        ? "Salvando Coluna A da RNL2..."
-        : loadingFromDrive || loadingFile
-          ? "Lendo planilha RNL2..."
-          : undefined;
+    const busy = syncing || savingColunaA || loadingFromDrive || loadingFile || cleaningAIniciar;
+    const label = cleaningAIniciar
+      ? cleanupAIniciarProgress || "Limpando selos 'A iniciar' do Checklist..."
+      : syncing
+        ? syncProgressText || "Conciliando RNL2..."
+        : savingColunaA
+          ? "Salvando Coluna A da RNL2..."
+          : loadingFromDrive || loadingFile
+            ? "Lendo planilha RNL2..."
+            : undefined;
     onBusyChange?.(busy, label);
     return () => {
       onBusyChange?.(false);
     };
-  }, [loadingFile, loadingFromDrive, onBusyChange, savingColunaA, syncProgressText, syncing]);
+  }, [
+    cleaningAIniciar,
+    cleanupAIniciarProgress,
+    loadingFile,
+    loadingFromDrive,
+    onBusyChange,
+    savingColunaA,
+    syncProgressText,
+    syncing,
+  ]);
 
   const refreshLiveBase = useCallback(async () => {
     if (!supabase || !isOnline) {
       setUsingLiveServer(false);
+      const localProtected = await fetchProtectedSeloIdsForRnl2(null).catch(() => new Set<string>());
+      setProtectedSeloIds(localProtected);
       return {
         areas,
         poligonaisPorArea,
@@ -161,7 +186,10 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       };
     }
     try {
-      const live = await fetchLiveSelosAndAreasFromSupabase(supabase);
+      const [live, remoteProtected] = await Promise.all([
+        fetchLiveSelosAndAreasFromSupabase(supabase),
+        fetchProtectedSeloIdsForRnl2(supabase).catch(() => new Set<string>()),
+      ]);
       const polyMap: Record<string, string[]> = {};
       for (const p of live.poligonais) {
         const k = normalizeArea(p.localizacao);
@@ -174,6 +202,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setLiveAreas(live.areas);
       setLivePolysPorArea(polyMap);
       setLiveSelos(live.selos);
+      setProtectedSeloIds(remoteProtected);
       setUsingLiveServer(true);
       return {
         areas: live.areas,
@@ -200,7 +229,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setSavedAliases(aliases);
       setLoadedSourceLabel(sourceLabel);
 
-      if (parsed.rows.length === 0) {
+      if (parsed.rows.length === 0 && parsed.aIniciarRows.length === 0) {
         setParsedWorkbook(parsed);
         setParseError(
           "Nenhum selo com Data de Início ou Data de Conclusão preenchida foi encontrado nas abas R2 LOTE.",
@@ -209,7 +238,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       }
 
       const mappings = buildCommunityMappings({
-        rows: parsed.rows,
+        rows: parsed.rows.length > 0 ? parsed.rows : parsed.aIniciarRows,
         areas: liveBase.areas,
         savedAliases: aliases,
         colunaAByComunidadeKey: parsed.colunaAByComunidadeKey,
@@ -245,6 +274,10 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setColunaASyncResult(null);
       setSyncError(null);
       setSelectionOverrides({});
+      setCleanupSelectionOverrides({});
+      setCleanupAIniciarSummary(null);
+      setConfirmCleanupAIniciar(false);
+      setAIniciarAreaFilter("__ALL__");
       setPolyOverrideByRowKey({});
       setPage(1);
 
@@ -313,6 +346,10 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setColunaASyncResult(null);
     setSyncError(null);
     setSelectionOverrides({});
+    setCleanupSelectionOverrides({});
+    setCleanupAIniciarSummary(null);
+    setConfirmCleanupAIniciar(false);
+    setAIniciarAreaFilter("__ALL__");
     setPolyOverrideByRowKey({});
     setPage(1);
 
@@ -498,6 +535,61 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     };
   }, [reconciledRows]);
 
+  const aIniciarConflicts = useMemo(() => {
+    if (!parsedWorkbook || parsedWorkbook.aIniciarRows.length === 0) return [];
+    const base = findRnl2AIniciarConflicts({
+      aIniciarRows: parsedWorkbook.aIniciarRows,
+      areas: liveAreas,
+      selos: liveSelos,
+      communityMappingByKey: communityMap,
+      protectedSeloIds,
+    });
+    return base.map((item) => ({
+      ...item,
+      selectedForCleanup:
+        item.conflictKey in cleanupSelectionOverrides
+          ? cleanupSelectionOverrides[item.conflictKey]
+          : item.selectedForCleanup,
+    }));
+  }, [cleanupSelectionOverrides, communityMap, liveAreas, liveSelos, parsedWorkbook, protectedSeloIds]);
+
+  const aIniciarStats = useMemo(() => {
+    let selectedCount = 0;
+    let protectedCount = 0;
+    const byArea = new Map<
+      string,
+      { areaName: string; removable: number; protectedCount: number; selected: number }
+    >();
+    for (const c of aIniciarConflicts) {
+      if (c.selectedForCleanup) selectedCount += 1;
+      if (c.hasFieldProtection) protectedCount += 1;
+      const entry = byArea.get(c.mappedAreaName) || {
+        areaName: c.mappedAreaName,
+        removable: 0,
+        protectedCount: 0,
+        selected: 0,
+      };
+      if (c.hasFieldProtection) entry.protectedCount += 1;
+      else entry.removable += 1;
+      if (c.selectedForCleanup) entry.selected += 1;
+      byArea.set(c.mappedAreaName, entry);
+    }
+    return {
+      total: aIniciarConflicts.length,
+      selectedCount,
+      protectedCount,
+      removableCount: aIniciarConflicts.length - protectedCount,
+      areas: Array.from(byArea.values()).sort(
+        (a, b) => b.removable + b.protectedCount - (a.removable + a.protectedCount),
+      ),
+    };
+  }, [aIniciarConflicts]);
+
+  const visibleAIniciarConflicts = useMemo(() => {
+    if (aIniciarAreaFilter === "__ALL__") return aIniciarConflicts;
+    return aIniciarConflicts.filter((c) => c.mappedAreaName === aIniciarAreaFilter);
+  }, [aIniciarAreaFilter, aIniciarConflicts]);
+
   const handleChangeCommunityAlias = async (mappingKey: string, areaName: string) => {
     const chosen = areaName || null;
     setCommunityMap((prev) => ({
@@ -611,6 +703,52 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     }
   };
 
+  const handleToggleAIniciarSelection = (onlyUnprotected: boolean) => {
+    setConfirmCleanupAIniciar(false);
+    setCleanupSelectionOverrides((prev) => {
+      const next = { ...prev };
+      for (const c of aIniciarConflicts) {
+        next[c.conflictKey] = onlyUnprotected ? !c.hasFieldProtection : false;
+      }
+      return next;
+    });
+  };
+
+  const handleCleanupAIniciar = async () => {
+    if (aIniciarStats.selectedCount === 0) return;
+    if (isOnline && !supabase) {
+      setSyncError("Supabase não está configurado neste ambiente.");
+      return;
+    }
+
+    setCleaningAIniciar(true);
+    setSyncError(null);
+    setCleanupAIniciarSummary(null);
+    setCleanupAIniciarProgress("Preparando limpeza segura dos selos 'A iniciar'...");
+    setConfirmCleanupAIniciar(false);
+
+    try {
+      const summary = await cleanupRnl2AIniciarFalseSelos({
+        supabase: isOnline ? supabase : null,
+        conflicts: aIniciarConflicts,
+        onProgress: (detail) => setCleanupAIniciarProgress(detail),
+      });
+      setCleanupAIniciarSummary(summary);
+      if (summary.errors.length > 0) {
+        setSyncError(`Alguns registros retornaram aviso: ${summary.errors[0]}`);
+      }
+      setCleanupSelectionOverrides({});
+      await Promise.all([refreshLiveBase(), Promise.resolve(onBatchSyncComplete?.())]);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : "Falha ao limpar selos 'A iniciar' do Checklist.",
+      );
+    } finally {
+      setCleaningAIniciar(false);
+      setCleanupAIniciarProgress("");
+    }
+  };
+
   const handleReset = () => {
     setParsedWorkbook(null);
     setLoadedSourceLabel(null);
@@ -621,6 +759,10 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setCommunityMap({});
     setPolyOverrideByRowKey({});
     setSelectionOverrides({});
+    setCleanupSelectionOverrides({});
+    setCleanupAIniciarSummary(null);
+    setConfirmCleanupAIniciar(false);
+    setAIniciarAreaFilter("__ALL__");
     setSearchText("");
     setPage(1);
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -1076,6 +1218,236 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
               </tbody>
             </table>
           </div>
+        </section>
+      )}
+
+      {/* 2B. Auditoria RNL2 ("A iniciar") vs Selos "Em andamento" no Checklist */}
+      {parsedWorkbook && (aIniciarConflicts.length > 0 || cleanupAIniciarSummary) && (
+        <section className="bg-white rounded-2xl border border-amber-300 p-4 sm:p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  Divergência: {aIniciarStats.total} selo(s) &ldquo;Em andamento&rdquo; no App marcados como &ldquo;A iniciar&rdquo; na RNL2
+                </span>
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Unidades listadas como <strong>A iniciar</strong> (sem data de início/conclusão) na RNL2 aparecem abertas no Checklist (comum após importações antigas com data do dia).{" "}
+                <strong>CPFs, orçamentos e links de PDF (OS) são preservados</strong> antes de remover. Itens com pendência, legado ou edição de campo vêm desmarcados por proteção.
+              </p>
+            </div>
+            {aIniciarConflicts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={cleaningAIniciar || aIniciarStats.removableCount === 0}
+                  onClick={() => handleToggleAIniciarSelection(true)}
+                  className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-800"
+                >
+                  Marcar sem proteção ({aIniciarStats.removableCount})
+                </button>
+                <button
+                  type="button"
+                  disabled={cleaningAIniciar || aIniciarStats.selectedCount === 0}
+                  onClick={() => handleToggleAIniciarSelection(false)}
+                  className="min-h-[34px] px-3 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-700"
+                >
+                  Desmarcar todos
+                </button>
+              </div>
+            )}
+          </div>
+
+          {cleanupAIniciarSummary && (
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50/85 p-3.5 flex items-start gap-2.5 text-xs text-emerald-950">
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold">
+                  Limpeza concluída: {cleanupAIniciarSummary.softDeletedSelosCount} selo(s) removido(s) do Checklist.
+                </p>
+                <p>
+                  {cleanupAIniciarSummary.preservedPdfUrlsCount} link(s) de PDF (OS) salvos no cadastro do morador ·{" "}
+                  {cleanupAIniciarSummary.relinkedMoradoresCount + cleanupAIniciarSummary.unlinkedMoradoresCount} CPF(s) preservados ·{" "}
+                  {cleanupAIniciarSummary.relinkedServicosCount + cleanupAIniciarSummary.unlinkedServicosCount} orçamento(s) preservados
+                  {cleanupAIniciarSummary.deletedPoligonaisCount > 0 &&
+                    ` · ${cleanupAIniciarSummary.deletedPoligonaisCount} poligonal(is) órfã(s) removida(s)`}.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {aIniciarConflicts.length > 0 && (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                {aIniciarStats.areas.map((area) => {
+                  const isActive = aIniciarAreaFilter === area.areaName;
+                  return (
+                    <button
+                      key={area.areaName}
+                      type="button"
+                      onClick={() =>
+                        setAIniciarAreaFilter((prev) =>
+                          prev === area.areaName ? "__ALL__" : area.areaName,
+                        )
+                      }
+                      className={`text-left rounded-xl border px-3 py-2 text-xs transition-colors ${
+                        isActive
+                          ? "border-amber-500 bg-amber-50 text-amber-950"
+                          : "border-slate-200 bg-slate-50/70 hover:bg-slate-100/70 text-slate-800"
+                      }`}
+                    >
+                      <div className="font-bold truncate">{area.areaName}</div>
+                      <div className="text-[11px] text-slate-600 font-mono-tabular mt-0.5">
+                        {area.removable} removível(is)
+                        {area.protectedCount > 0 ? ` · ${area.protectedCount} protegido(s)` : ""}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  {aIniciarStats.areas.length > 1 && (
+                    <select
+                      value={aIniciarAreaFilter}
+                      onChange={(e) => setAIniciarAreaFilter(e.target.value)}
+                      className="min-h-[36px] px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-800"
+                    >
+                      <option value="__ALL__">
+                        Todas as localizações ({aIniciarConflicts.length})
+                      </option>
+                      {aIniciarStats.areas.map((area) => (
+                        <option key={area.areaName} value={area.areaName}>
+                          {area.areaName} ({area.removable + area.protectedCount})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <span className="font-mono-tabular">
+                    Selecionados para limpeza: <strong>{aIniciarStats.selectedCount}</strong>
+                    {aIniciarStats.protectedCount > 0 &&
+                      ` · ${aIniciarStats.protectedCount} protegido(s)`}
+                  </span>
+                </div>
+
+                {!confirmCleanupAIniciar ? (
+                  <button
+                    type="button"
+                    disabled={aIniciarStats.selectedCount === 0 || cleaningAIniciar}
+                    onClick={() => setConfirmCleanupAIniciar(true)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-55 text-white text-xs font-bold inline-flex items-center gap-2"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      {cleaningAIniciar
+                        ? cleanupAIniciarProgress || "Limpando..."
+                        : `Limpar ${aIniciarStats.selectedCount} selo(s) 'A iniciar' do Checklist`}
+                    </span>
+                  </button>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2 rounded-xl border border-red-300 bg-red-50 px-3 py-1.5 text-xs">
+                    <span className="font-semibold text-red-950">
+                      Remover {aIniciarStats.selectedCount} selo(s) mantendo CPFs, orçamentos e PDFs (OS)?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={cleaningAIniciar}
+                      onClick={() => void handleCleanupAIniciar()}
+                      className="min-h-[32px] px-3 py-1 rounded-lg bg-red-700 hover:bg-red-800 text-white font-bold"
+                    >
+                      Confirmar limpeza
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cleaningAIniciar}
+                      onClick={() => setConfirmCleanupAIniciar(false)}
+                      className="min-h-[32px] px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="overflow-x-auto max-h-96 overflow-y-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 z-10">
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                      <th className="px-3 py-2 w-8">Limpar</th>
+                      <th className="px-3 py-2">Selo / Poligonal</th>
+                      <th className="px-3 py-2">Área no App ↔ Planilha</th>
+                      <th className="px-3 py-2">Início no App</th>
+                      <th className="px-3 py-2">OS (PDF)</th>
+                      <th className="px-3 py-2">Proteção / Pendência</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {visibleAIniciarConflicts.map((item) => (
+                      <tr
+                        key={item.conflictKey}
+                        className={item.hasFieldProtection ? "bg-slate-50/70" : "hover:bg-amber-50/40"}
+                      >
+                        <td className="px-3 py-2 align-top">
+                          <input
+                            type="checkbox"
+                            checked={item.selectedForCleanup}
+                            onChange={(e) => {
+                              setConfirmCleanupAIniciar(false);
+                              setCleanupSelectionOverrides((prev) => ({
+                                ...prev,
+                                [item.conflictKey]: e.target.checked,
+                              }));
+                            }}
+                            className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
+                          />
+                        </td>
+                        <td className="px-3 py-2 align-top whitespace-nowrap">
+                          <div className="font-bold text-slate-900">{item.appSelo.numero_selo}</div>
+                          <div className="text-[11px] text-slate-500">{item.appSelo.poligonal}</div>
+                        </td>
+                        <td className="px-3 py-2 align-top">
+                          <div className="font-semibold text-slate-900">{item.mappedAreaName}</div>
+                          <div className="text-[11px] text-slate-500">
+                            RNL2 ({item.sheetName} · L{item.sourceRow}): {item.statusObraPlanilha}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 align-top whitespace-nowrap font-mono-tabular text-slate-800">
+                          {formatDateBR(item.appSelo.data_inicio) || "—"}
+                        </td>
+                        <td className="px-3 py-2 align-top whitespace-nowrap text-[11px]">
+                          {item.appSelo.laudo_pdf_url ? (
+                            <span className="font-semibold text-emerald-800">Com OS (salva no CPF)</span>
+                          ) : (
+                            <span className="text-slate-400">Sem OS</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 align-top">
+                          {item.hasFieldProtection ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-200 text-slate-800 font-bold text-[11px]">
+                                Protegido: {item.protectionReason}
+                              </span>
+                              {item.appSelo.pendencia && (
+                                <div className="text-[11px] text-amber-800">
+                                  Pendência: {item.appSelo.pendencia}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="inline-flex px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[11px]">
+                              Sem proteção · seguro p/ limpar
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </section>
       )}
 

@@ -70,10 +70,27 @@ export interface AcompanhamentoParseResult {
   fileName: string;
   sheetsRead: string[];
   rows: AcompanhamentoRawRow[];
+  aIniciarRows: AcompanhamentoRawRow[];
   colunaAByComunidadeKey: Record<string, { value: string; label: string }>;
   colunaAByPairKey: Record<string, { value: string; label: string }>;
   skippedNoDatesCount: number;
   totalScannedRows: number;
+}
+
+export interface Rnl2AIniciarConflictItem {
+  conflictKey: string;
+  sheetName: string;
+  sourceRow: number;
+  comunidadePlanilha: string;
+  construtoraPlanilha: string;
+  poligonalPlanilha: string;
+  statusObraPlanilha: string;
+  mappedAreaName: string;
+  mappedAreaId: string;
+  appSelo: SeloItem;
+  hasFieldProtection: boolean;
+  protectionReason: string;
+  selectedForCleanup: boolean;
 }
 
 const STOPWORDS = new Set([
@@ -298,6 +315,7 @@ export function parseAcompanhamentoRowsFromMatrix(
   sheetName: string,
 ): {
   rows: AcompanhamentoRawRow[];
+  aIniciarRows: AcompanhamentoRawRow[];
   colunaAByComunidadeKey: Record<string, { value: string; label: string }>;
   colunaAByPairKey: Record<string, { value: string; label: string }>;
   skippedNoDatesCount: number;
@@ -306,6 +324,7 @@ export function parseAcompanhamentoRowsFromMatrix(
   if (!Array.isArray(matrix) || matrix.length === 0) {
     return {
       rows: [],
+      aIniciarRows: [],
       colunaAByComunidadeKey: {},
       colunaAByPairKey: {},
       skippedNoDatesCount: 0,
@@ -315,6 +334,7 @@ export function parseAcompanhamentoRowsFromMatrix(
 
   const { dataStartIdx, cols } = detectAcompanhamentoHeader(matrix);
   const rows: AcompanhamentoRawRow[] = [];
+  const aIniciarRows: AcompanhamentoRawRow[] = [];
   const colunaAByComunidadeKey: Record<string, { value: string; label: string }> = {};
   const colunaAByPairKey: Record<string, { value: string; label: string }> = {};
   const lastColAByPair = new Map<string, string>();
@@ -368,14 +388,7 @@ export function parseAcompanhamentoRowsFromMatrix(
 
     const dataInicioIso = parseExcelDateToIso(getCell(cols.dataInicio));
     const dataFimIso = parseExcelDateToIso(getCell(cols.dataFim));
-
-    // Considera apenas selos com data de início, conclusão ou ambas preenchidas
-    if (!dataInicioIso && !dataFimIso) {
-      skippedNoDatesCount += 1;
-      continue;
-    }
-
-    rows.push({
+    const rowObj: AcompanhamentoRawRow = {
       sheetName,
       sourceRow: r + 1,
       colunaA: resolvedColA,
@@ -391,11 +404,22 @@ export function parseAcompanhamentoRowsFromMatrix(
       dataFimIso,
       statusObraPlanilha: cleanCell(getCell(cols.statusObra)),
       somenteConclusao: !dataInicioIso && Boolean(dataFimIso),
-    });
+    };
+
+    // Mantém em `rows` apenas selos com data de início, conclusão ou ambas preenchidas,
+    // mas guarda separadamente as linhas "A iniciar" para auditoria de falsos "Em andamento".
+    if (!dataInicioIso && !dataFimIso) {
+      skippedNoDatesCount += 1;
+      aIniciarRows.push(rowObj);
+      continue;
+    }
+
+    rows.push(rowObj);
   }
 
   return {
     rows,
+    aIniciarRows,
     colunaAByComunidadeKey,
     colunaAByPairKey,
     skippedNoDatesCount,
@@ -411,6 +435,7 @@ export function buildAcompanhamentoFromMatrices(
   const entriesToRead = targetEntries.length > 0 ? targetEntries : sheetEntries.slice(0, 1);
 
   const allRows: AcompanhamentoRawRow[] = [];
+  const allAIniciarRows: AcompanhamentoRawRow[] = [];
   const colunaAByComunidadeKey: Record<string, { value: string; label: string }> = {};
   const colunaAByPairKey: Record<string, { value: string; label: string }> = {};
   let skippedNoDatesCount = 0;
@@ -419,6 +444,7 @@ export function buildAcompanhamentoFromMatrices(
   for (const entry of entriesToRead) {
     const parsed = parseAcompanhamentoRowsFromMatrix(entry.matrix, entry.name);
     allRows.push(...parsed.rows);
+    allAIniciarRows.push(...parsed.aIniciarRows);
     for (const [k, info] of Object.entries(parsed.colunaAByComunidadeKey)) {
       if (!colunaAByComunidadeKey[k] && info.value) {
         colunaAByComunidadeKey[k] = info;
@@ -437,6 +463,7 @@ export function buildAcompanhamentoFromMatrices(
     fileName,
     sheetsRead: entriesToRead.map((s) => s.name),
     rows: allRows,
+    aIniciarRows: allAIniciarRows,
     colunaAByComunidadeKey,
     colunaAByPairKey,
     skippedNoDatesCount,
@@ -1001,4 +1028,133 @@ export function reconcileAcompanhamentoSelos(params: {
   }
 
   return results;
+}
+
+export function findRnl2AIniciarConflicts(params: {
+  aIniciarRows: AcompanhamentoRawRow[];
+  areas: AreaItem[];
+  selos: SeloItem[];
+  communityMappingByKey?: Record<string, string | null>;
+  protectedSeloIds?: Set<string>;
+}): Rnl2AIniciarConflictItem[] {
+  const {
+    aIniciarRows,
+    areas,
+    selos,
+    communityMappingByKey = {},
+    protectedSeloIds = new Set<string>(),
+  } = params;
+  if (!aIniciarRows || aIniciarRows.length === 0) return [];
+
+  const areasByNorm = new Map<string, AreaItem[]>();
+  for (const a of areas) {
+    const k = normalizeArea(a.nome);
+    const list = areasByNorm.get(k) || [];
+    list.push(a);
+    areasByNorm.set(k, list);
+  }
+
+  const selosByLocAndSeal = new Map<string, SeloItem[]>();
+  for (const s of selos) {
+    if (s.deleted_at) continue;
+    if (s.status !== "em_andamento" || Boolean(s.data_fim)) continue;
+    const locKey = normalizeArea(s.localizacao);
+    const sealKey = normalizeSeal(s.numero_selo);
+    if (!locKey || !sealKey) continue;
+    const key = `${locKey}::${sealKey}`;
+    const list = selosByLocAndSeal.get(key) || [];
+    list.push(s);
+    selosByLocAndSeal.set(key, list);
+  }
+
+  const resolveAreaForRow = (row: AcompanhamentoRawRow): AreaItem | null => {
+    const mappedName =
+      communityMappingByKey[row.pairKey] ?? communityMappingByKey[row.comunidadeKey];
+    if (mappedName === null) return null;
+    if (mappedName) {
+      const exact = areasByNorm.get(normalizeArea(mappedName)) || [];
+      return (
+        exact.find((a) => construtorasMatch(row.construtora, a.construtora)) || exact[0] || null
+      );
+    }
+
+    const exact = areasByNorm.get(row.comunidadeKey) || [];
+    if (exact.length > 0) {
+      return (
+        exact.find((a) => construtorasMatch(row.construtora, a.construtora)) || exact[0]
+      );
+    }
+
+    let bestArea: AreaItem | null = null;
+    let bestScore = 0;
+    for (const a of areas) {
+      const score = computeCommunityMatchScore(row.comunidadePlanilha, row.construtora, a);
+      if (score > bestScore) {
+        bestScore = score;
+        bestArea = a;
+      }
+    }
+    return bestArea && bestScore >= 0.62 ? bestArea : null;
+  };
+
+  const seenSeloIds = new Set<string>();
+  const conflicts: Rnl2AIniciarConflictItem[] = [];
+
+  for (let idx = 0; idx < aIniciarRows.length; idx += 1) {
+    const row = aIniciarRows[idx];
+    const matchedArea = resolveAreaForRow(row);
+    if (!matchedArea) continue;
+
+    const areaNorm = normalizeArea(matchedArea.nome);
+    const sealNorm = normalizeSeal(row.selo);
+    const candidates = (selosByLocAndSeal.get(`${areaNorm}::${sealNorm}`) || []).filter(
+      (s) => !seenSeloIds.has(s.id),
+    );
+    if (candidates.length === 0) continue;
+
+    const planPolyCore = extractPolyCore(row.poligonalPlanilha);
+    const matchedSelo =
+      (planPolyCore
+        ? candidates.find((c) => extractPolyCore(c.poligonal) === planPolyCore)
+        : undefined) || (candidates.length === 1 ? candidates[0] : null);
+
+    if (!matchedSelo) continue;
+    seenSeloIds.add(matchedSelo.id);
+
+    const reasons: string[] = [];
+    if (matchedSelo.legacy_id) reasons.push("Legado (planilha)");
+    if (String(matchedSelo.pendencia || "").trim()) reasons.push("Com pendência");
+    if (protectedSeloIds.has(matchedSelo.id)) reasons.push("Registro de campo");
+
+    const hasFieldProtection = reasons.length > 0;
+    conflicts.push({
+      conflictKey: `${row.sheetName}:${row.sourceRow}:${matchedSelo.id}:${idx}`,
+      sheetName: row.sheetName,
+      sourceRow: row.sourceRow,
+      comunidadePlanilha: row.comunidadePlanilha,
+      construtoraPlanilha: row.construtora,
+      poligonalPlanilha: row.poligonalPlanilha,
+      statusObraPlanilha: row.statusObraPlanilha || "A iniciar",
+      mappedAreaName: matchedArea.nome,
+      mappedAreaId: matchedArea.id,
+      appSelo: matchedSelo,
+      hasFieldProtection,
+      protectionReason: reasons.join(" · "),
+      selectedForCleanup: !hasFieldProtection,
+    });
+  }
+
+  return conflicts.sort((a, b) => {
+    if (a.hasFieldProtection !== b.hasFieldProtection) {
+      return a.hasFieldProtection ? 1 : -1;
+    }
+    const byArea = a.mappedAreaName.localeCompare(b.mappedAreaName, "pt-BR", {
+      sensitivity: "base",
+    });
+    if (byArea !== 0) return byArea;
+    return a.appSelo.numero_selo.localeCompare(b.appSelo.numero_selo, "pt-BR", {
+      numeric: true,
+      sensitivity: "base",
+    });
+  });
 }

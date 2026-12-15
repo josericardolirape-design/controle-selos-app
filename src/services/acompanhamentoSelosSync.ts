@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  type ChecklistDexieDB,
   db,
   generateUuid,
   getMetaValue,
@@ -10,7 +11,16 @@ import {
 } from "../db/dexieDb";
 import type { AreaItem, PoligonalItem, SeloItem } from "../types/checklist";
 import { normalizeArea, normalizeSeal, normalizeText } from "./checklistClient";
-import type { ReconciledAcompanhamentoRow } from "../utils/acompanhamentoSelosBatch";
+import {
+  type ConflictCleanupSummary,
+  executeSafeSelosCleanup,
+  fetchCleanupContext,
+  fetchProtectedSeloIds,
+} from "./checklistConflictRecovery";
+import type {
+  ReconciledAcompanhamentoRow,
+  Rnl2AIniciarConflictItem,
+} from "../utils/acompanhamentoSelosBatch";
 
 const COMMUNITY_ALIAS_META_KEY = "acompanhamento_comunidade_aliases_v1";
 
@@ -134,11 +144,25 @@ export async function fetchLiveSelosAndAreasFromSupabase(
         throw err;
       }
     })(),
-    fetchPaged(
-      "selos",
-      "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
-      true,
-    ),
+    (async () => {
+      try {
+        return await fetchPaged(
+          "selos",
+          "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, laudo_pdf_url, deleted_at, version, updated_at",
+          true,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/laudo_pdf_url/i.test(msg)) {
+          return fetchPaged(
+            "selos",
+            "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, deleted_at, version, updated_at",
+            true,
+          );
+        }
+        throw err;
+      }
+    })(),
   ]);
 
   const areas: AreaItem[] = areasRaw.map((r) => ({
@@ -181,12 +205,67 @@ export async function fetchLiveSelosAndAreasFromSupabase(
     data_fim: r.data_fim ? String(r.data_fim) : null,
     status: r.status === "finalizado" ? "finalizado" : "em_andamento",
     pendencia: String(r.pendencia || ""),
+    laudo_pdf_url: r.laudo_pdf_url ? String(r.laudo_pdf_url) : null,
     deleted_at: null,
     version: typeof r.version === "number" ? r.version : 1,
     updated_at: r.updated_at ? String(r.updated_at) : undefined,
   }));
 
   return { areas, poligonais, selos };
+}
+
+export async function fetchProtectedSeloIdsForRnl2(
+  supabase: SupabaseClient | null,
+  targetDb?: ChecklistDexieDB,
+): Promise<Set<string>> {
+  return fetchProtectedSeloIds({ supabase, targetDb });
+}
+
+export async function cleanupRnl2AIniciarFalseSelos(params: {
+  supabase: SupabaseClient | null;
+  conflicts: Rnl2AIniciarConflictItem[];
+  onProgress?: (detail: string) => void;
+  targetDb?: ChecklistDexieDB;
+}): Promise<ConflictCleanupSummary> {
+  const { supabase, conflicts, onProgress, targetDb } = params;
+  const selected = conflicts.filter((c) => c.selectedForCleanup);
+  if (selected.length === 0) {
+    return {
+      softDeletedSelosCount: 0,
+      preservedPdfUrlsCount: 0,
+      relinkedMoradoresCount: 0,
+      unlinkedMoradoresCount: 0,
+      relinkedServicosCount: 0,
+      unlinkedServicosCount: 0,
+      deletedPoligonaisCount: 0,
+      deletedAreasCount: 0,
+      errors: [],
+    };
+  }
+
+  onProgress?.("Validando selos e vínculos no servidor antes da limpeza...");
+  const ctx = await fetchCleanupContext({ supabase, targetDb });
+  const liveSeloById = new Map<string, SeloItem>();
+  for (const s of ctx.selos) {
+    liveSeloById.set(s.id, s);
+  }
+
+  const selosToDelete: SeloItem[] = [];
+  for (const item of selected) {
+    const liveSelo = liveSeloById.get(item.appSelo.id) || item.appSelo;
+    if (liveSelo.status === "finalizado" || Boolean(liveSelo.data_fim) || liveSelo.deleted_at) {
+      continue;
+    }
+    selosToDelete.push(liveSelo);
+  }
+
+  return executeSafeSelosCleanup({
+    supabase,
+    selosToDelete,
+    context: ctx,
+    onProgress,
+    targetDb,
+  });
 }
 
 export async function syncRnl2ColunaAToSupabase(params: {

@@ -8,6 +8,8 @@ import {
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 import {
   normalizeSeal,
+  todayDateBR,
+  todayIsoDate,
   uploadSeloPdfToDrive,
 } from "./checklistClient";
 import {
@@ -16,13 +18,21 @@ import {
   parseFlexibleDateToIso,
 } from "./moradoresCpfSync";
 
-async function lookupExcelDataInicioForSeal(
+function extractLogImportDateIso(logRegistro: string | null | undefined): string | null {
+  const m = String(logRegistro || "").match(/\[(\d{2}\/\d{2}\/\d{4})/);
+  if (!m) return null;
+  return parseFlexibleDateToIso(m[1]);
+}
+
+export async function lookupExcelDataInicioForSeal(
   localizacao: string,
   numeroSelo: string,
 ): Promise<string | null> {
   try {
     const targetSeal = normalizeSeal(numeroSelo);
     if (!targetSeal) return null;
+    const todayIso = todayIsoDate();
+    const todayBr = todayDateBR();
     const rows = await db.servicos_selos
       .filter(
         (r) =>
@@ -31,8 +41,13 @@ async function lookupExcelDataInicioForSeal(
       )
       .toArray();
     for (const r of rows) {
-      const iso = parseFlexibleDateToIso(r.dataRegistro);
-      if (!iso) continue;
+      const rawDate = String(r.dataRegistro || "").trim();
+      if (!rawDate || rawDate === todayBr) continue;
+      const iso = parseFlexibleDateToIso(rawDate);
+      if (!iso || iso >= todayIso) continue;
+      const logImportIso = extractLogImportDateIso(r.logRegistro);
+      // Rejeita data igual à data do próprio log de importação (evita fallback todayStr ou =HOJE() do Excel)
+      if (logImportIso && iso === logImportIso) continue;
       if (
         locationsAliasMatch(r.localizacaoTratada || r.colunaG || "", localizacao)
       ) {

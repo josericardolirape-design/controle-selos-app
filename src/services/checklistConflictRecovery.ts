@@ -14,6 +14,8 @@ export interface ConflictLinkRef {
   localizacao: string;
   poligonal: string;
   numero_selo: string;
+  pdf_url?: string | null;
+  chave_unica?: string | null;
 }
 
 export interface ConflictVistoriaRef {
@@ -26,6 +28,8 @@ export interface ConflictVistoriaRef {
 export interface DetectedBulkDateStat {
   date: string;
   count: number;
+  withoutPdfCount: number;
+  withPdfCount: number;
 }
 
 export interface AutoSeededConflictGroup {
@@ -39,16 +43,19 @@ export interface AutoSeededConflictGroup {
   canonicalAreaMatch: string | null;
   hasPoligonalOverlapWithOfficial: boolean;
   existingOfficialCount: number;
+  pdfLinkedCount: number;
   candidateSelos: SeloItem[];
   selected: boolean;
 }
 
 export interface AutoSeededConflictScanResult {
   source: "supabase" | "local";
+  includePdfLinked: boolean;
   totalActiveSelos: number;
   totalFinalizados: number;
   totalEmAndamentoBefore: number;
   totalCandidates: number;
+  hiddenPdfLinkedCountOnSelectedDates: number;
   estimatedEmAndamentoAfter: number;
   protectedByFieldLogCount: number;
   semConstrutoraAreasCount: number;
@@ -67,6 +74,7 @@ export interface AutoSeededConflictScanResult {
 
 export interface ConflictCleanupSummary {
   softDeletedSelosCount: number;
+  preservedPdfUrlsCount: number;
   relinkedMoradoresCount: number;
   unlinkedMoradoresCount: number;
   relinkedServicosCount: number;
@@ -129,6 +137,7 @@ export function buildAutoSeededConflictScan(params: {
   servicosRefs: ConflictLinkRef[];
   targetDates?: string[];
   todayIso?: string;
+  includePdfLinked?: boolean;
 }): AutoSeededConflictScanResult {
   const {
     source,
@@ -140,6 +149,7 @@ export function buildAutoSeededConflictScan(params: {
     moradoresRefs,
     servicosRefs,
     targetDates,
+    includePdfLinked = false,
   } = params;
   const todayIso = params.todayIso || new Date().toISOString().slice(0, 10);
   const activeSelos = selos.filter((s) => !s.deleted_at);
@@ -157,52 +167,88 @@ export function buildAutoSeededConflictScan(params: {
     return matched?.construtora || "Sem construtora";
   };
 
-  // Structural candidates: never touch legacy_id, finalized, pendencia, laudo_pdf_url, or sync_operacoes_log seals
-  const structuralCandidates: SeloItem[] = [];
+  // Structural candidates: never touch legacy_id, finalized, pendencia, or sync_operacoes_log seals.
+  // Seals with laudo_pdf_url are tracked separately and included only when includePdfLinked is enabled.
+  const nonPdfCandidates: SeloItem[] = [];
+  const pdfLinkedCandidates: SeloItem[] = [];
   let protectedCountAll = 0;
 
   for (const s of activeSelos) {
     if (s.legacy_id) continue;
     if (s.status !== "em_andamento" || Boolean(s.data_fim)) continue;
     if (String(s.pendencia || "").trim()) continue;
-    if (String(s.laudo_pdf_url || "").trim()) {
-      protectedCountAll += 1;
-      continue;
-    }
     if (protectedSeloIds.has(s.id)) {
       protectedCountAll += 1;
       continue;
     }
-    structuralCandidates.push(s);
+    if (String(s.laudo_pdf_url || "").trim()) {
+      pdfLinkedCandidates.push(s);
+      if (!includePdfLinked) {
+        protectedCountAll += 1;
+      }
+      continue;
+    }
+    nonPdfCandidates.push(s);
   }
 
-  const dateCounts = new Map<string, number>();
-  for (const s of structuralCandidates) {
+  const structuralCandidates: SeloItem[] = includePdfLinked
+    ? [...nonPdfCandidates, ...pdfLinkedCandidates]
+    : nonPdfCandidates;
+
+  const dateBuckets = new Map<string, { withoutPdfCount: number; withPdfCount: number }>();
+  for (const s of nonPdfCandidates) {
     const d = formatIsoDateOnly(s.data_inicio);
     if (!d) continue;
-    dateCounts.set(d, (dateCounts.get(d) || 0) + 1);
+    const prev = dateBuckets.get(d) || { withoutPdfCount: 0, withPdfCount: 0 };
+    prev.withoutPdfCount += 1;
+    dateBuckets.set(d, prev);
+  }
+  for (const s of pdfLinkedCandidates) {
+    const d = formatIsoDateOnly(s.data_inicio);
+    if (!d) continue;
+    const prev = dateBuckets.get(d) || { withoutPdfCount: 0, withPdfCount: 0 };
+    prev.withPdfCount += 1;
+    dateBuckets.set(d, prev);
   }
 
-  const detectedBulkDateStats: DetectedBulkDateStat[] = Array.from(dateCounts.entries())
-    .filter(([date, count]) => count >= 5 || date === todayIso)
-    .map(([date, count]) => ({ date, count }))
+  const detectedBulkDateStats: DetectedBulkDateStat[] = Array.from(dateBuckets.entries())
+    .map(([date, b]) => ({
+      date,
+      count: b.withoutPdfCount + b.withPdfCount,
+      withoutPdfCount: b.withoutPdfCount,
+      withPdfCount: b.withPdfCount,
+    }))
+    .filter((stat) => stat.count >= 5 || stat.date === todayIso)
     .sort((a, b) => b.date.localeCompare(a.date));
+
+  const selectableCountForDate = (date: string): number => {
+    const b = dateBuckets.get(date);
+    if (!b) return 0;
+    return includePdfLinked ? b.withoutPdfCount + b.withPdfCount : b.withoutPdfCount;
+  };
 
   let selectedTargetDates: string[];
   if (targetDates && targetDates.length > 0) {
     selectedTargetDates = Array.from(
       new Set(targetDates.map((d) => formatIsoDateOnly(d)).filter(Boolean)),
     );
-  } else if ((dateCounts.get(todayIso) || 0) > 0) {
+  } else if (selectableCountForDate(todayIso) > 0) {
     selectedTargetDates = [todayIso];
-  } else if (detectedBulkDateStats.length > 0) {
-    // Pick date with largest spike (or most recent)
-    const peak = [...detectedBulkDateStats].sort(
-      (a, b) => b.count - a.count || b.date.localeCompare(a.date),
-    )[0];
-    selectedTargetDates = [peak.date];
   } else {
-    selectedTargetDates = [];
+    const statsWithCandidates = detectedBulkDateStats.filter(
+      (st) => (includePdfLinked ? st.count : st.withoutPdfCount) > 0,
+    );
+    const pool = statsWithCandidates.length > 0 ? statsWithCandidates : detectedBulkDateStats;
+    if (pool.length > 0) {
+      const peak = [...pool].sort((a, b) => {
+        const ca = includePdfLinked ? a.count : a.withoutPdfCount;
+        const cb = includePdfLinked ? b.count : b.withoutPdfCount;
+        return cb - ca || b.date.localeCompare(a.date);
+      })[0];
+      selectedTargetDates = [peak.date];
+    } else {
+      selectedTargetDates = [];
+    }
   }
 
   const targetDateSet = new Set(selectedTargetDates);
@@ -210,6 +256,9 @@ export function buildAutoSeededConflictScan(params: {
     targetDateSet.has(formatIsoDateOnly(s.data_inicio)),
   );
   const candidateIdSet = new Set(candidateSelos.map((s) => s.id));
+  const hiddenPdfLinkedCountOnSelectedDates = includePdfLinked
+    ? 0
+    : pdfLinkedCandidates.filter((s) => targetDateSet.has(formatIsoDateOnly(s.data_inicio))).length;
 
   // Count protected non-legacy em_andamento seals on the target dates specifically (or overall)
   let protectedOnTargetDates = 0;
@@ -219,7 +268,7 @@ export function buildAutoSeededConflictScan(params: {
     if (!targetDateSet.has(formatIsoDateOnly(s.data_inicio))) continue;
     if (
       protectedSeloIds.has(s.id) ||
-      Boolean(String(s.laudo_pdf_url || "").trim()) ||
+      (!includePdfLinked && Boolean(String(s.laudo_pdf_url || "").trim())) ||
       Boolean(String(s.pendencia || "").trim())
     ) {
       protectedOnTargetDates += 1;
@@ -290,6 +339,7 @@ export function buildAutoSeededConflictScan(params: {
         canonicalAreaMatch,
         hasPoligonalOverlapWithOfficial: false,
         existingOfficialCount: survivingInArea.length,
+        pdfLinkedCount: 0,
         candidateSelos: [],
         selected: true,
       };
@@ -297,6 +347,9 @@ export function buildAutoSeededConflictScan(params: {
     }
 
     g.candidateSelos.push(s);
+    if (String(s.laudo_pdf_url || "").trim()) {
+      g.pdfLinkedCount += 1;
+    }
     if (s.area_id && !g.areaIds.includes(s.area_id)) {
       g.areaIds.push(s.area_id);
     }
@@ -352,10 +405,12 @@ export function buildAutoSeededConflictScan(params: {
 
   return {
     source,
+    includePdfLinked,
     totalActiveSelos: activeSelos.length,
     totalFinalizados,
     totalEmAndamentoBefore,
     totalCandidates: candidateSelos.length,
+    hiddenPdfLinkedCountOnSelectedDates,
     estimatedEmAndamentoAfter: Math.max(0, totalEmAndamentoBefore - candidateSelos.length),
     protectedByFieldLogCount: protectedOnTargetDates || protectedCountAll,
     semConstrutoraAreasCount,
@@ -373,26 +428,88 @@ export function buildAutoSeededConflictScan(params: {
   };
 }
 
-export async function scanAutoSeededChecklistConflict(params: {
+export interface CleanupContextData {
+  source: "supabase" | "local";
+  areas: AreaItem[];
+  poligonais: PoligonalItem[];
+  selos: SeloItem[];
+  visitorias: ConflictVistoriaRef[];
+  moradoresRefs: ConflictLinkRef[];
+  servicosRefs: ConflictLinkRef[];
+  protectedSeloIds: Set<string>;
+}
+
+async function collectLocalOutboxProtected(localDb: ChecklistDexieDB): Promise<Set<string>> {
+  const ids = new Set<string>();
+  try {
+    const outbox = await localDb.fila_operacoes.toArray();
+    for (const op of outbox) {
+      if (op.op_type === "criar_selo" || op.op_type === "atualizar_selo") {
+        const id = String(op.entity_id || "").trim();
+        if (id) ids.add(id);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return ids;
+}
+
+export async function fetchProtectedSeloIds(params: {
   supabase: SupabaseClient | null;
-  targetDates?: string[];
-  todayIso?: string;
   targetDb?: ChecklistDexieDB;
-}): Promise<AutoSeededConflictScanResult> {
-  const { supabase, targetDates, todayIso } = params;
+}): Promise<Set<string>> {
+  const localDb = params.targetDb || db;
+  const outboxIds = await collectLocalOutboxProtected(localDb);
+  if (!params.supabase) return outboxIds;
+
+  try {
+    const logs: Array<{
+      op_type?: string;
+      entity_id?: string | null;
+      request_payload?: Record<string, unknown> | null;
+      response_payload?: Record<string, unknown> | null;
+    }> = [];
+    const pageSize = 1000;
+    for (let offset = 0; offset < 50000; offset += pageSize) {
+      const { data, error } = await params.supabase
+        .from("sync_operacoes_log")
+        .select("op_type, entity_id, request_payload, response_payload")
+        .in("op_type", ["criar_selo", "atualizar_selo"])
+        .order("created_at", { ascending: false })
+        .range(offset, offset + pageSize - 1);
+      if (error) break;
+      if (!data || data.length === 0) break;
+      logs.push(...(data as typeof logs));
+      if (data.length < pageSize) break;
+    }
+    const fromRemote = extractProtectedSeloIdsFromLogs(logs);
+    for (const id of outboxIds) fromRemote.add(id);
+    return fromRemote;
+  } catch {
+    return outboxIds;
+  }
+}
+
+export async function fetchCleanupContext(params: {
+  supabase: SupabaseClient | null;
+  targetDb?: ChecklistDexieDB;
+}): Promise<CleanupContextData> {
+  const { supabase } = params;
   const localDb = params.targetDb || db;
 
   if (!supabase) {
-    const [areas, poligonais, selos, visitorias, moradores, servicos] = await Promise.all([
+    const [areas, poligonais, selos, visitorias, moradores, servicos, outboxIds] = await Promise.all([
       localDb.areas.toArray(),
       localDb.poligonais.toArray(),
       localDb.selos.filter((s) => !s.deleted_at).toArray(),
       localDb.visitorias.filter((v) => !v.deleted_at).toArray(),
       localDb.moradores_cpf.toArray().catch(() => []),
       localDb.servicos_selos.toArray().catch(() => []),
+      collectLocalOutboxProtected(localDb),
     ]);
 
-    return buildAutoSeededConflictScan({
+    return {
       source: "local",
       areas,
       poligonais,
@@ -403,16 +520,16 @@ export async function scanAutoSeededChecklistConflict(params: {
         localizacao: v.localizacao,
         poligonal: v.poligonal,
       })),
-      protectedSeloIds: new Set<string>(),
-      moradoresRefs: moradores
-        .filter((m) => Boolean(m.selo_id))
-        .map((m) => ({
-          id: m.id,
-          selo_id: m.selo_id ?? null,
-          localizacao: m.localizacao,
-          poligonal: m.poligonal,
-          numero_selo: m.numero_selo,
-        })),
+      protectedSeloIds: outboxIds,
+      moradoresRefs: moradores.map((m) => ({
+        id: m.id,
+        selo_id: m.selo_id ?? null,
+        localizacao: m.localizacao,
+        poligonal: m.poligonal,
+        numero_selo: m.numero_selo,
+        pdf_url: m.pdf_url ?? null,
+        chave_unica: m.chave_unica ?? null,
+      })),
       servicosRefs: servicos
         .filter((sv) => Boolean(sv.selo_id))
         .map((sv) => ({
@@ -424,9 +541,7 @@ export async function scanAutoSeededChecklistConflict(params: {
             sv.seloConcatenado || `${sv.colunaI || ""}${sv.colunaJ || ""}`,
           ),
         })),
-      targetDates,
-      todayIso,
-    });
+    };
   }
 
   const fetchAll = async (
@@ -503,30 +618,22 @@ export async function scanAutoSeededChecklistConflict(params: {
     }));
   };
 
-  const fetchProtectedLogs = async (): Promise<Set<string>> => {
+  const fetchMoradoresRefsSafe = async (): Promise<Record<string, unknown>[]> => {
     try {
-      const logs: Array<{
-        op_type?: string;
-        entity_id?: string | null;
-        request_payload?: Record<string, unknown> | null;
-        response_payload?: Record<string, unknown> | null;
-      }> = [];
-      const pageSize = 1000;
-      for (let offset = 0; offset < 5000; offset += pageSize) {
-        const { data, error } = await supabase
-          .from("sync_operacoes_log")
-          .select("op_type, entity_id, request_payload, response_payload")
-          .in("op_type", ["criar_selo", "atualizar_selo"])
-          .order("created_at", { ascending: false })
-          .range(offset, offset + pageSize - 1);
-        if (error) break;
-        if (!data || data.length === 0) break;
-        logs.push(...(data as typeof logs));
-        if (data.length < pageSize) break;
-      }
-      return extractProtectedSeloIdsFromLogs(logs);
+      return await fetchAll(
+        "moradores_cpf",
+        "id, selo_id, localizacao, poligonal, numero_selo, pdf_url, chave_unica",
+      );
     } catch {
-      return new Set<string>();
+      try {
+        return await fetchAll(
+          "moradores_cpf",
+          "id, selo_id, localizacao, poligonal, numero_selo, chave_unica",
+          { onlyWithSeloId: true },
+        );
+      } catch {
+        return [];
+      }
     }
   };
 
@@ -544,10 +651,8 @@ export async function scanAutoSeededChecklistConflict(params: {
       ),
       fetchSelosSafe(),
       fetchAll("visitorias", "id, area_id, localizacao, poligonal", { filterDeleted: true }),
-      fetchProtectedLogs(),
-      fetchAll("moradores_cpf", "id, selo_id, localizacao, poligonal, numero_selo", {
-        onlyWithSeloId: true,
-      }).catch(() => []),
+      fetchProtectedSeloIds({ supabase, targetDb: localDb }),
+      fetchMoradoresRefsSafe(),
       fetchAll(
         "servicos_selos",
         "id, selo_id, localizacao_tratada, poligonal_tratada, selo_concatenado",
@@ -592,6 +697,8 @@ export async function scanAutoSeededChecklistConflict(params: {
     localizacao: String(r.localizacao || ""),
     poligonal: String(r.poligonal || ""),
     numero_selo: String(r.numero_selo || ""),
+    pdf_url: typeof r.pdf_url === "string" ? r.pdf_url : null,
+    chave_unica: typeof r.chave_unica === "string" ? r.chave_unica : null,
   }));
 
   const servicosRefs: ConflictLinkRef[] = servicosRaw.map((r) => ({
@@ -602,17 +709,40 @@ export async function scanAutoSeededChecklistConflict(params: {
     numero_selo: String(r.selo_concatenado || ""),
   }));
 
-  return buildAutoSeededConflictScan({
+  return {
     source: "supabase",
     areas,
     poligonais,
     selos,
     visitorias,
-    protectedSeloIds,
     moradoresRefs,
     servicosRefs,
+    protectedSeloIds,
+  };
+}
+
+export async function scanAutoSeededChecklistConflict(params: {
+  supabase: SupabaseClient | null;
+  targetDates?: string[];
+  todayIso?: string;
+  includePdfLinked?: boolean;
+  targetDb?: ChecklistDexieDB;
+}): Promise<AutoSeededConflictScanResult> {
+  const { supabase, targetDates, todayIso, includePdfLinked = false, targetDb } = params;
+  const ctx = await fetchCleanupContext({ supabase, targetDb });
+
+  return buildAutoSeededConflictScan({
+    source: ctx.source,
+    areas: ctx.areas,
+    poligonais: ctx.poligonais,
+    selos: ctx.selos,
+    visitorias: ctx.visitorias,
+    protectedSeloIds: ctx.protectedSeloIds,
+    moradoresRefs: ctx.moradoresRefs,
+    servicosRefs: ctx.servicosRefs,
     targetDates,
     todayIso,
+    includePdfLinked,
   });
 }
 
@@ -623,10 +753,39 @@ export async function cleanupAutoSeededChecklistConflict(params: {
   onProgress?: (detail: string) => void;
   targetDb?: ChecklistDexieDB;
 }): Promise<ConflictCleanupSummary> {
-  const { supabase, scan, selectedGroupKeys, onProgress } = params;
+  const { supabase, scan, selectedGroupKeys, onProgress, targetDb } = params;
+  const chosenGroups = scan.groups.filter((g) =>
+    selectedGroupKeys ? selectedGroupKeys.has(g.key) : g.selected,
+  );
+  const selosToDelete = chosenGroups.flatMap((g) => g.candidateSelos);
+  return executeSafeSelosCleanup({
+    supabase,
+    selosToDelete,
+    context: scan._context,
+    onProgress,
+    targetDb,
+  });
+}
+
+export async function executeSafeSelosCleanup(params: {
+  supabase: SupabaseClient | null;
+  selosToDelete: SeloItem[];
+  context: {
+    areas: AreaItem[];
+    poligonais: PoligonalItem[];
+    selos: SeloItem[];
+    visitorias: ConflictVistoriaRef[];
+    moradoresRefs: ConflictLinkRef[];
+    servicosRefs: ConflictLinkRef[];
+  };
+  onProgress?: (detail: string) => void;
+  targetDb?: ChecklistDexieDB;
+}): Promise<ConflictCleanupSummary> {
+  const { supabase, selosToDelete, context, onProgress } = params;
   const localDb = params.targetDb || db;
   const summary: ConflictCleanupSummary = {
     softDeletedSelosCount: 0,
+    preservedPdfUrlsCount: 0,
     relinkedMoradoresCount: 0,
     unlinkedMoradoresCount: 0,
     relinkedServicosCount: 0,
@@ -636,18 +795,20 @@ export async function cleanupAutoSeededChecklistConflict(params: {
     errors: [],
   };
 
-  const chosenGroups = scan.groups.filter((g) =>
-    selectedGroupKeys ? selectedGroupKeys.has(g.key) : g.selected,
-  );
-  const seloIdsToDelete = Array.from(
-    new Set(chosenGroups.flatMap((g) => g.candidateSelos.map((s) => s.id))),
-  );
+  const deletedSeloById = new Map<string, SeloItem>();
+  for (const s of selosToDelete) {
+    if (s && s.id) {
+      deletedSeloById.set(s.id, s);
+    }
+  }
+  const deletedSelos = Array.from(deletedSeloById.values());
+  const seloIdsToDelete = Array.from(deletedSeloById.keys());
   if (seloIdsToDelete.length === 0) {
     return summary;
   }
 
   const seloIdsToDeleteSet = new Set(seloIdsToDelete);
-  const survivingSelos = scan._context.selos.filter(
+  const survivingSelos = context.selos.filter(
     (s) => !s.deleted_at && !seloIdsToDeleteSet.has(s.id),
   );
 
@@ -677,12 +838,68 @@ export async function cleanupAutoSeededChecklistConflict(params: {
     return candidates.length === 1 ? candidates[0].id : null;
   };
 
+  // 0. Preserve laudo_pdf_url onto moradores_cpf.pdf_url before unlinking or soft-deleting
+  const deletedWithPdf = deletedSelos.filter((s) => Boolean(String(s.laudo_pdf_url || "").trim()));
+  const preservedPdfByMoradorId = new Map<string, string>();
+  if (deletedWithPdf.length > 0) {
+    onProgress?.("Preservando links de PDF (OS) no catálogo de moradores...");
+    const moradorRefsBySeloId = new Map<string, ConflictLinkRef[]>();
+    const moradorRefsBySealNorm = new Map<string, ConflictLinkRef[]>();
+    for (const m of context.moradoresRefs) {
+      if (m.selo_id) {
+        const list = moradorRefsBySeloId.get(m.selo_id) || [];
+        list.push(m);
+        moradorRefsBySeloId.set(m.selo_id, list);
+      }
+      const sNorm = normalizeSeal(m.numero_selo);
+      if (sNorm) {
+        const list = moradorRefsBySealNorm.get(sNorm) || [];
+        list.push(m);
+        moradorRefsBySealNorm.set(sNorm, list);
+      }
+    }
+
+    for (const selo of deletedWithPdf) {
+      const pdfUrl = String(selo.laudo_pdf_url || "").trim();
+      if (!pdfUrl) continue;
+      let targets = moradorRefsBySeloId.get(selo.id) || [];
+      if (targets.length === 0) {
+        const sNorm = normalizeSeal(selo.numero_selo);
+        const candidates = (moradorRefsBySealNorm.get(sNorm) || []).filter((m) =>
+          locationsAliasMatch(m.localizacao, selo.localizacao),
+        );
+        const polyExact = candidates.filter((m) => samePoligonal(m.poligonal, selo.poligonal));
+        targets = polyExact.length > 0 ? polyExact : candidates.length === 1 ? candidates : [];
+      }
+      for (const m of targets) {
+        if (!String(m.pdf_url || "").trim() && !preservedPdfByMoradorId.has(m.id)) {
+          preservedPdfByMoradorId.set(m.id, pdfUrl);
+        }
+      }
+    }
+
+    if (preservedPdfByMoradorId.size > 0) {
+      summary.preservedPdfUrlsCount = preservedPdfByMoradorId.size;
+      if (supabase) {
+        for (const [moradorId, pdfUrl] of preservedPdfByMoradorId.entries()) {
+          const { error } = await supabase
+            .from("moradores_cpf")
+            .update({ pdf_url: pdfUrl })
+            .eq("id", moradorId);
+          if (error && /pdf_url/i.test(error.message)) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
   // 1. Preserve & relink/unlink moradores_cpf
   onProgress?.("Preservando CPFs de moradores vinculados aos selos...");
-  const affectedMoradores = scan._context.moradoresRefs.filter(
+  const affectedMoradores = context.moradoresRefs.filter(
     (m) => m.selo_id && seloIdsToDeleteSet.has(m.selo_id),
   );
-  if (affectedMoradores.length > 0) {
+  if (affectedMoradores.length > 0 || preservedPdfByMoradorId.size > 0) {
     const targetBuckets = new Map<string, string[]>();
     const nextById = new Map<string, string | null>();
     for (const m of affectedMoradores) {
@@ -696,7 +913,7 @@ export async function cleanupAutoSeededChecklistConflict(params: {
       else summary.unlinkedMoradoresCount += 1;
     }
 
-    if (supabase) {
+    if (supabase && affectedMoradores.length > 0) {
       for (const [bucketKey, ids] of targetBuckets.entries()) {
         const nextSeloId = bucketKey === "__NULL__" ? null : bucketKey;
         for (let i = 0; i < ids.length; i += 100) {
@@ -714,13 +931,32 @@ export async function cleanupAutoSeededChecklistConflict(params: {
 
     const localMoradores = await localDb.moradores_cpf.toArray().catch(() => []);
     const updatedLocalMoradores = localMoradores
-      .filter((m) => nextById.has(m.id) || (m.selo_id && seloIdsToDeleteSet.has(m.selo_id)))
-      .map((m) => ({
-        ...m,
-        selo_id: nextById.has(m.id)
-          ? (nextById.get(m.id) ?? null)
-          : findSurvivingReplacementId(m.localizacao, m.poligonal, m.numero_selo),
-      }));
+      .filter(
+        (m) =>
+          nextById.has(m.id) ||
+          preservedPdfByMoradorId.has(m.id) ||
+          (m.selo_id && seloIdsToDeleteSet.has(m.selo_id)),
+      )
+      .map((m) => {
+        const deletedOwner = m.selo_id ? deletedSeloById.get(m.selo_id) : undefined;
+        const preservedPdf =
+          preservedPdfByMoradorId.get(m.id) ||
+          (!String(m.pdf_url || "").trim() ? deletedOwner?.laudo_pdf_url || "" : "");
+        const shouldUpdateSeloId =
+          nextById.has(m.id) || Boolean(m.selo_id && seloIdsToDeleteSet.has(m.selo_id));
+        const nextSeloId = shouldUpdateSeloId
+          ? nextById.has(m.id)
+            ? (nextById.get(m.id) ?? null)
+            : findSurvivingReplacementId(m.localizacao, m.poligonal, m.numero_selo)
+          : m.selo_id ?? null;
+        return {
+          ...m,
+          selo_id: nextSeloId,
+          ...(preservedPdf && !String(m.pdf_url || "").trim()
+            ? { pdf_url: preservedPdf }
+            : {}),
+        };
+      });
     if (updatedLocalMoradores.length > 0) {
       await localDb.moradores_cpf.bulkPut(updatedLocalMoradores).catch(() => {});
     }
@@ -728,7 +964,7 @@ export async function cleanupAutoSeededChecklistConflict(params: {
 
   // 2. Preserve & relink/unlink servicos_selos
   onProgress?.("Preservando serviços lançados (servicos_selos)...");
-  const affectedServicos = scan._context.servicosRefs.filter(
+  const affectedServicos = context.servicosRefs.filter(
     (sv) => sv.selo_id && seloIdsToDeleteSet.has(sv.selo_id),
   );
   if (affectedServicos.length > 0) {
@@ -815,7 +1051,7 @@ export async function cleanupAutoSeededChecklistConflict(params: {
       return sameArea && samePoligonal(s.poligonal, p.poligonal);
     });
     if (hasSelo) return true;
-    return scan._context.visitorias.some((v) => {
+    return context.visitorias.some((v) => {
       const sameArea =
         v.area_id && p.area_id
           ? v.area_id === p.area_id
@@ -824,7 +1060,7 @@ export async function cleanupAutoSeededChecklistConflict(params: {
     });
   };
 
-  const orphanPolyIds = scan._context.poligonais
+  const orphanPolyIds = context.poligonais
     .filter(
       (p) =>
         !p.legacy_id &&
@@ -852,9 +1088,9 @@ export async function cleanupAutoSeededChecklistConflict(params: {
 
   // 5. Clean empty orphan "Sem construtora" areas
   const deletedPolyIdSet = new Set(orphanPolyIds);
-  const survivingPolys = scan._context.poligonais.filter((p) => !deletedPolyIdSet.has(p.id));
+  const survivingPolys = context.poligonais.filter((p) => !deletedPolyIdSet.has(p.id));
 
-  const orphanAreaIds = scan._context.areas
+  const orphanAreaIds = context.areas
     .filter((a) => {
       if (a.legacy_id) return false;
       if (String(a.construtora || "Sem construtora").trim() !== "Sem construtora") return false;
@@ -866,7 +1102,7 @@ export async function cleanupAutoSeededChecklistConflict(params: {
         return false;
       }
       if (
-        scan._context.visitorias.some(
+        context.visitorias.some(
           (v) => v.area_id === a.id || normalizeArea(v.localizacao) === areaNorm,
         )
       ) {

@@ -279,9 +279,10 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       let enrichedMoradores = builtMoradores;
 
       const visitDateByChave = new Map<string, string>();
+      const todayIso = new Date().toISOString().slice(0, 10);
       for (const r of parsed.rows) {
         const iso = parseFlexibleDateToIso(r.dataVisita);
-        if (!iso) continue;
+        if (!iso || iso >= todayIso) continue;
         const loc = r.localizacaoTratada || r.nucleo || "";
         const seal = r.seloConcatenado || `${r.quadra}${r.unidade}`;
         if (!loc || !seal) continue;
@@ -587,10 +588,11 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         let enrichedItems = moradoresCpfItems;
         if (includeNewSealsInChecklist) {
           const visitDateByChave = new Map<string, string>();
+          const todayIso = new Date().toISOString().slice(0, 10);
           const knownNames = areas.map((a) => a.nome);
           for (const r of allRows) {
             const iso = parseFlexibleDateToIso(r.dataVisita);
-            if (!iso) continue;
+            if (!iso || iso >= todayIso) continue;
             const loc = r.localizacaoTratada || r.nucleo || "";
             const seal = r.seloConcatenado || `${r.quadra}${r.unidade}`;
             if (!loc || !seal) continue;

@@ -15,10 +15,12 @@ import {
   extractProtectedSeloIdsFromLogs,
   scanAutoSeededChecklistConflict,
 } from "../services/checklistConflictRecovery";
+import { todayDateBR } from "../services/checklistClient";
 import {
   ensureChecklistSelosExist,
   parseFlexibleDateToIso,
 } from "../services/moradoresCpfSync";
+import { lookupExcelDataInicioForSeal } from "../services/pdfBatchUpload";
 import type { AreaItem, PoligonalItem, SeloItem } from "../types/checklist";
 import {
   locationsAliasMatch,
@@ -466,6 +468,255 @@ describe("Alias de áreas, datas Excel e recuperação do conflito de selos auto
     const servicosLeft = await testDb.servicos_selos.toArray();
     expect(servicosLeft).toHaveLength(1);
     expect(servicosLeft[0].selo_id).toBe("selo-oficial-a01");
+
+    await testDb.delete();
+  });
+
+  it("lookupExcelDataInicioForSeal rejeita data do próprio dia de importação/hoje e aceita apenas data histórica real", async () => {
+    await db.servicos_selos.clear();
+    const todayBr = todayDateBR();
+
+    await db.servicos_selos.bulkPut([
+      toServicoSeloRecord({
+        id: "serv-hoje",
+        selo_id: null,
+        rowNumber: 1,
+        localizacaoTratada: "Alto da bica - Passarinho",
+        poligonalTratada: "2",
+        colunaI: "A",
+        colunaJ: "20",
+        seloConcatenado: "A20",
+        chaveConcatenada: "alto da bica - passarinho::2::a20",
+        colM: { coluna: "M", titulo: "M", valor: 10, valorFormatado: "10" },
+        colO: { coluna: "O", titulo: "O", valor: 100, valorFormatado: "R$ 100,00" },
+        colP: { coluna: "P", titulo: "P", valor: "", valorFormatado: "" },
+        colQ: { coluna: "Q", titulo: "Q", valor: "", valorFormatado: "" },
+        adicao: null,
+        adicaoTitulo: "",
+        supressao: null,
+        supressaoTitulo: "",
+        dataRegistro: todayBr,
+        logRegistro: `Importado Excel [${todayBr} 10:00]`,
+      }),
+      toServicoSeloRecord({
+        id: "serv-log-mesmo-dia",
+        selo_id: null,
+        rowNumber: 2,
+        localizacaoTratada: "Alto da bica - Passarinho",
+        poligonalTratada: "2",
+        colunaI: "A",
+        colunaJ: "22",
+        seloConcatenado: "A22",
+        chaveConcatenada: "alto da bica - passarinho::2::a22",
+        colM: { coluna: "M", titulo: "M", valor: 10, valorFormatado: "10" },
+        colO: { coluna: "O", titulo: "O", valor: 100, valorFormatado: "R$ 100,00" },
+        colP: { coluna: "P", titulo: "P", valor: "", valorFormatado: "" },
+        colQ: { coluna: "Q", titulo: "Q", valor: "", valorFormatado: "" },
+        adicao: null,
+        adicaoTitulo: "",
+        supressao: null,
+        supressaoTitulo: "",
+        dataRegistro: "14/12/2026",
+        logRegistro: "Importado Excel [14/12/2026 11:30]",
+      }),
+      toServicoSeloRecord({
+        id: "serv-historico",
+        selo_id: null,
+        rowNumber: 3,
+        localizacaoTratada: "Alto da bica - Passarinho",
+        poligonalTratada: "2",
+        colunaI: "A",
+        colunaJ: "14",
+        seloConcatenado: "A14",
+        chaveConcatenada: "alto da bica - passarinho::2::a14",
+        colM: { coluna: "M", titulo: "M", valor: 10, valorFormatado: "10" },
+        colO: { coluna: "O", titulo: "O", valor: 100, valorFormatado: "R$ 100,00" },
+        colP: { coluna: "P", titulo: "P", valor: "", valorFormatado: "" },
+        colQ: { coluna: "Q", titulo: "Q", valor: "", valorFormatado: "" },
+        adicao: null,
+        adicaoTitulo: "",
+        supressao: null,
+        supressaoTitulo: "",
+        dataRegistro: "12/08/2026",
+        logRegistro: "Importado Excel [14/12/2026 11:30]",
+      }),
+    ]);
+
+    expect(await lookupExcelDataInicioForSeal("Alto da bica - Passarinho", "A20")).toBeNull();
+    expect(await lookupExcelDataInicioForSeal("Alto da bica - Passarinho", "A22")).toBeNull();
+    expect(await lookupExcelDataInicioForSeal("Alto da bica - Passarinho", "A14")).toBe("2026-08-12");
+  });
+
+  it("includePdfLinked detecta selos em lote com OS (PDF) em múltiplas áreas, protege campo/pendência/legado e preserva pdf_url no morador", async () => {
+    const testDb = createChecklistDb("test-pdf-linked-recovery");
+    await testDb.areas.bulkPut([
+      toAreaRecord({
+        id: "area-ab",
+        legacy_id: "leg-ab",
+        nome: "Alto da bica - Passarinho",
+        construtora: "Elite",
+      }),
+      toAreaRecord({
+        id: "area-va",
+        legacy_id: "leg-va",
+        nome: "Vila Arraes",
+        construtora: "Elite",
+      }),
+    ]);
+    await testDb.poligonais.bulkPut([
+      toPoligonalRecord({
+        id: "poly-ab-2",
+        legacy_id: "leg-p-ab-2",
+        area_id: "area-ab",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        qtd_selos_previstos: 78,
+      }),
+      toPoligonalRecord({
+        id: "poly-va-1",
+        legacy_id: "leg-p-va-1",
+        area_id: "area-va",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        qtd_selos_previstos: 40,
+      }),
+    ]);
+    await testDb.selos.bulkPut([
+      toSeloRecord({
+        id: "selo-com-pdf-a20",
+        legacy_id: null,
+        area_id: "area-ab",
+        numero_selo: "A20",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/pdf-a20/view",
+      }),
+      toSeloRecord({
+        id: "selo-com-pdf-outra",
+        legacy_id: null,
+        area_id: "area-va",
+        numero_selo: "C04",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/pdf-outra/view",
+      }),
+      toSeloRecord({
+        id: "selo-a38-pendencia",
+        legacy_id: null,
+        area_id: "area-ab",
+        numero_selo: "A38",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "Falta eletrica",
+        laudo_pdf_url: "https://drive.google.com/file/d/pdf-a38/view",
+      }),
+      toSeloRecord({
+        id: "selo-legado-protegido",
+        legacy_id: "leg-selo-1",
+        area_id: "area-ab",
+        numero_selo: "A14",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/pdf-a14/view",
+      }),
+      toSeloRecord({
+        id: "selo-finalizado-protegido",
+        legacy_id: null,
+        area_id: "area-va",
+        numero_selo: "F1",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        data_inicio: "2026-12-14",
+        data_fim: "2026-12-14",
+        status: "finalizado",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/pdf-f1/view",
+      }),
+    ]);
+    await testDb.moradores_cpf.bulkPut([
+      toMoradorCpfRecord({
+        id: "cpf-a20",
+        selo_id: "selo-com-pdf-a20",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        numero_selo: "A20",
+        proprietario: "Morador A20",
+        cpf: "111.111.111-11",
+        cpf_digits: "11111111111",
+        chave_unica: "alto da bica - passarinho::2::a20",
+      }),
+      toMoradorCpfRecord({
+        id: "cpf-outra",
+        selo_id: "selo-com-pdf-outra",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        numero_selo: "C04",
+        proprietario: "Morador C04",
+        cpf: "222.222.222-22",
+        cpf_digits: "22222222222",
+        chave_unica: "vila arraes::1::c04",
+      }),
+    ]);
+
+    // Sem includePdfLinked: detecta a data 2026-12-14 no histograma e acusa hiddenPdfLinkedCountOnSelectedDates
+    const scanHidden = await scanAutoSeededChecklistConflict({
+      supabase: null,
+      todayIso: "2026-12-14",
+      includePdfLinked: false,
+      targetDb: testDb,
+    });
+    expect(scanHidden.totalCandidates).toBe(0);
+    expect(scanHidden.hiddenPdfLinkedCountOnSelectedDates).toBe(2);
+
+    // Com includePdfLinked: encontra ambas as localizações, protegendo A38/legado/finalizado
+    const scanWithPdf = await scanAutoSeededChecklistConflict({
+      supabase: null,
+      todayIso: "2026-12-14",
+      includePdfLinked: true,
+      targetDb: testDb,
+    });
+    expect(scanWithPdf.totalCandidates).toBe(2);
+    expect(scanWithPdf.groups).toHaveLength(2);
+    expect(scanWithPdf.groups.every((g) => g.pdfLinkedCount === 1)).toBe(true);
+
+    const cleanup = await cleanupAutoSeededChecklistConflict({
+      supabase: null,
+      scan: scanWithPdf,
+      targetDb: testDb,
+    });
+    expect(cleanup.softDeletedSelosCount).toBe(2);
+    expect(cleanup.preservedPdfUrlsCount).toBe(2);
+
+    const cpfsAfter = await testDb.moradores_cpf.toArray();
+    expect(cpfsAfter.find((c) => c.id === "cpf-a20")?.pdf_url).toBe(
+      "https://drive.google.com/file/d/pdf-a20/view",
+    );
+    expect(cpfsAfter.find((c) => c.id === "cpf-a20")?.selo_id).toBeNull();
+    expect(cpfsAfter.find((c) => c.id === "cpf-outra")?.pdf_url).toBe(
+      "https://drive.google.com/file/d/pdf-outra/view",
+    );
+
+    const selosLeft = (await testDb.selos.toArray()).map((s) => s.id).sort();
+    expect(selosLeft).toEqual([
+      "selo-a38-pendencia",
+      "selo-finalizado-protegido",
+      "selo-legado-protegido",
+    ]);
 
     await testDb.delete();
   });

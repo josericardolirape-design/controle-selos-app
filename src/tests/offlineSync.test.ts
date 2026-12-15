@@ -62,10 +62,12 @@ import {
 import {
   buildAcompanhamentoFromMatrices,
   buildCommunityMappings,
+  findRnl2AIniciarConflicts,
   isR2LoteSheetName,
   parseAcompanhamentoRowsFromMatrix,
   reconcileAcompanhamentoSelos,
 } from "../utils/acompanhamentoSelosBatch";
+import { cleanupRnl2AIniciarFalseSelos } from "../services/acompanhamentoSelosSync";
 import {
   buildLocationActionHref,
   extractGoogleDriveFileId as extractRnl2DriveFileId,
@@ -5007,6 +5009,157 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const finalizadosIdx = pdfRawText.indexOf("Selos Finalizados");
     expect(emAndamentoIdx).toBeGreaterThan(-1);
     expect(finalizadosIdx).toBeGreaterThan(emAndamentoIdx);
+  });
+
+  it("RNL2: audita selos 'Em andamento' marcados como 'A iniciar', protege pendência/campo e limpa preservando PDF (OS)", async () => {
+    const testDb = createChecklistDb("test-rnl2-a-iniciar-cleanup");
+    await testDb.areas.bulkPut([
+      toAreaRecord({
+        id: "area-ab",
+        legacy_id: "leg-ab",
+        nome: "Alto da bica - Passarinho",
+        construtora: "Elite",
+      }),
+      toAreaRecord({
+        id: "area-va",
+        legacy_id: "leg-va",
+        nome: "Vila Arraes",
+        construtora: "Elite",
+      }),
+    ]);
+
+    const selosSeed: SeloItem[] = [
+      {
+        id: "s-a20",
+        legacy_id: null,
+        area_id: "area-ab",
+        numero_selo: "A20",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: "https://drive.google.com/file/d/os-a20/view",
+        deleted_at: null,
+      },
+      {
+        id: "s-a38",
+        legacy_id: null,
+        area_id: "area-ab",
+        numero_selo: "A38",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        data_inicio: "2026-11-17",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "Falta eletrica",
+        laudo_pdf_url: "https://drive.google.com/file/d/os-a38/view",
+        deleted_at: null,
+      },
+      {
+        id: "s-b04",
+        legacy_id: null,
+        area_id: "area-va",
+        numero_selo: "B04",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: null,
+        deleted_at: null,
+      },
+      {
+        id: "s-campo",
+        legacy_id: null,
+        area_id: "area-va",
+        numero_selo: "B05",
+        localizacao: "Vila Arraes",
+        poligonal: "1",
+        data_inicio: "2026-12-14",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+        laudo_pdf_url: null,
+        deleted_at: null,
+      },
+    ];
+    await testDb.selos.bulkPut(selosSeed.map((s) => toSeloRecord(s)));
+    await testDb.moradores_cpf.put(
+      toMoradorCpfRecord({
+        id: "m-a20",
+        selo_id: "s-a20",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "2",
+        numero_selo: "A20",
+        proprietario: "Morador A20",
+        cpf: "111.222.333-44",
+        cpf_digits: "11122233344",
+        chave_unica: "alto da bica - passarinho::2::a20",
+      }),
+    );
+
+    const parsed = buildAcompanhamentoFromMatrices("RNL2 - LOTES.xlsx", [
+      {
+        name: "R2 LOTE 2",
+        matrix: [
+          ["LOTE / SETOR", "CONSTRUTORA", "COMUNIDADE", "SELO", "POLIGONAL", "DATA DE INÍCIO", "DATA DE CONCLUSÃO", "Finalizada"],
+          ["2", "ELITE", "Alto da Bica", "A14", "2", "12/08/2026", "", "Em andamento"],
+          ["2", "ELITE", "Alto da Bica", "A20", "2", "", "", "A iniciar"],
+          ["2", "ELITE", "Alto da Bica", "A38", "2", "", "", "A iniciar"],
+          ["2", "ELITE", "Vila Arraes", "B04", "1", "", "", "A iniciar"],
+          ["2", "ELITE", "Vila Arraes", "B05", "1", "", "", "A iniciar"],
+        ],
+      },
+    ]);
+
+    expect(parsed.rows).toHaveLength(1);
+    expect(parsed.aIniciarRows).toHaveLength(4);
+
+    const conflicts = findRnl2AIniciarConflicts({
+      aIniciarRows: parsed.aIniciarRows,
+      areas: await testDb.areas.toArray(),
+      selos: await testDb.selos.toArray(),
+      protectedSeloIds: new Set(["s-campo"]),
+    });
+
+    expect(conflicts).toHaveLength(4);
+    const a20 = conflicts.find((c) => c.appSelo.id === "s-a20")!;
+    const a38 = conflicts.find((c) => c.appSelo.id === "s-a38")!;
+    const b04 = conflicts.find((c) => c.appSelo.id === "s-b04")!;
+    const b05 = conflicts.find((c) => c.appSelo.id === "s-campo")!;
+
+    expect(a20.hasFieldProtection).toBe(false);
+    expect(a20.selectedForCleanup).toBe(true);
+    expect(b04.hasFieldProtection).toBe(false);
+    expect(b04.selectedForCleanup).toBe(true);
+
+    expect(a38.hasFieldProtection).toBe(true);
+    expect(a38.protectionReason).toContain("Com pendência");
+    expect(a38.selectedForCleanup).toBe(false);
+
+    expect(b05.hasFieldProtection).toBe(true);
+    expect(b05.protectionReason).toContain("Registro de campo");
+    expect(b05.selectedForCleanup).toBe(false);
+
+    const cleanup = await cleanupRnl2AIniciarFalseSelos({
+      supabase: null,
+      conflicts,
+      targetDb: testDb,
+    });
+    expect(cleanup.softDeletedSelosCount).toBe(2);
+    expect(cleanup.preservedPdfUrlsCount).toBe(1);
+
+    const remainingIds = (await testDb.selos.toArray()).map((s) => s.id).sort();
+    expect(remainingIds).toEqual(["s-a38", "s-campo"]);
+
+    const moradorA20 = await testDb.moradores_cpf.get("m-a20");
+    expect(moradorA20?.selo_id).toBeNull();
+    expect(moradorA20?.pdf_url).toBe("https://drive.google.com/file/d/os-a20/view");
+
+    await testDb.delete();
   });
 });
 

@@ -277,6 +277,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     useState<ConflictCleanupSummary | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [conflictConfirming, setConflictConfirming] = useState(false);
+  const [conflictIncludePdfLinked, setConflictIncludePdfLinked] = useState(true);
   const [cycleState, setCycleState] = useState<SyncCycleState>(() => loadSyncCycleState());
   const [justFinalizedInSession, setJustFinalizedInSession] = useState(false);
   const [manualSyncFinishedAt, setManualSyncFinishedAt] = useState<string | null>(null);
@@ -905,20 +906,25 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     return m ? `${m[3]}/${m[2]}/${m[1]}` : iso;
   };
 
-  const handleScanConflictRecovery = async (explicitTargetDates?: string[]) => {
+  const handleScanConflictRecovery = async (
+    explicitTargetDates?: string[],
+    overrideIncludePdfLinked?: boolean,
+  ) => {
     setConflictError(null);
     setConflictCleanupSummary(null);
     setConflictConfirming(false);
     setConflictScanning(true);
     setConflictProgress("Analisando selos, áreas, histórico de campo e CPFs...");
+    const useIncludePdf = overrideIncludePdfLinked ?? conflictIncludePdfLinked;
     try {
       const supabase = syncStatus.online ? getSupabaseClient() : null;
       const result = await scanAutoSeededChecklistConflict({
         supabase,
         targetDates: explicitTargetDates,
+        includePdfLinked: useIncludePdf,
       });
       setConflictScan(result);
-      if (result.totalCandidates === 0) {
+      if (result.totalCandidates === 0 && result.hiddenPdfLinkedCountOnSelectedDates === 0) {
         markStepCompleted("saneamento", "Nenhum selo auto-criado pendente de limpeza");
       }
     } catch (err) {
@@ -931,6 +937,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       setConflictScanning(false);
       setConflictProgress(null);
     }
+  };
+
+  const handleToggleConflictIncludePdfLinked = (checked: boolean) => {
+    setConflictIncludePdfLinked(checked);
+    void handleScanConflictRecovery(conflictScan?.selectedTargetDates, checked);
   };
 
   const handleToggleConflictTargetDate = (dateIso: string) => {
@@ -978,7 +989,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     setConflictError(null);
     setConflictConfirming(false);
     setConflictCleaning(true);
-    setConflictProgress("Iniciando limpeza segura e preservação de CPFs...");
+    setConflictProgress("Iniciando limpeza segura e preservação de CPFs e PDFs...");
     try {
       const summary = await cleanupAutoSeededChecklistConflict({
         supabase,
@@ -991,6 +1002,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       const rescanned = await scanAutoSeededChecklistConflict({
         supabase,
         targetDates: conflictScan.selectedTargetDates,
+        includePdfLinked: conflictIncludePdfLinked,
       });
       setConflictScan(rescanned);
       if (summary.errors.length === 0) {
@@ -1877,7 +1889,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                       )}
                     </h3>
                     <p className="text-xs text-slate-600 max-w-3xl">
-                      Detecta selos em andamento gerados automaticamente por planilhas antigas (e áreas &quot;Sem construtora&quot;) preservando CPFs, serviços, selos finalizados, PDFs e registros de campo.
+                      Detecta selos em andamento gerados em lote por planilhas ou vínculos de OS sem histórico de campo (e áreas &quot;Sem construtora&quot;) preservando CPFs, serviços, selos finalizados, links de PDF no catálogo e registros de campo.
                     </p>
                   </div>
 
@@ -1893,6 +1905,21 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     </span>
                   </button>
                 </div>
+
+                <label className="inline-flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={conflictScanning || conflictCleaning}
+                    checked={conflictIncludePdfLinked}
+                    onChange={(e) => handleToggleConflictIncludePdfLinked(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-700 focus:ring-amber-700"
+                  />
+                  <span>
+                    Incluir selos de lote em massa com <strong>PDF (OS)</strong> vinculado, mas{" "}
+                    <strong>sem registro de campo</strong> (preserva o link do PDF em{" "}
+                    <span className="font-mono-tabular">moradores_cpf</span>; nunca remove selos com pendência, legado ou histórico de campo).
+                  </span>
+                </label>
 
                 {conflictProgress && (
                   <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-950 flex items-center gap-2">
@@ -1922,7 +1949,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                       {conflictCleanupSummary.deletedPoligonaisCount} poligonal(is) vazia(s) removida(s).
                     </div>
                     <div className="text-[11px] font-mono-tabular">
-                      CPFs preservados ({conflictCleanupSummary.relinkedMoradoresCount} revinculado(s), {conflictCleanupSummary.unlinkedMoradoresCount} no catálogo) · Serviços preservados ({conflictCleanupSummary.relinkedServicosCount} revinculado(s), {conflictCleanupSummary.unlinkedServicosCount} desvinculado(s)).
+                      CPFs preservados ({conflictCleanupSummary.relinkedMoradoresCount} revinculado(s), {conflictCleanupSummary.unlinkedMoradoresCount} no catálogo) · PDFs OS preservados ({conflictCleanupSummary.preservedPdfUrlsCount}) · Serviços preservados ({conflictCleanupSummary.relinkedServicosCount} revinculado(s), {conflictCleanupSummary.unlinkedServicosCount} desvinculado(s)).
                     </div>
                     {conflictCleanupSummary.errors.length > 0 && (
                       <ul className="list-disc pl-4 text-red-800 space-y-0.5 pt-1">
@@ -1936,11 +1963,33 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
                 {conflictScan && (
                   <div className="space-y-3 pt-1">
+                    {conflictScan.hiddenPdfLinkedCountOnSelectedDates > 0 && !conflictScan.includePdfLinked && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50/85 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                        <span>
+                          Existem ainda{" "}
+                          <strong className="font-mono-tabular">
+                            {conflictScan.hiddenPdfLinkedCountOnSelectedDates.toLocaleString("pt-BR")}
+                          </strong>{" "}
+                          selo(s) em andamento nesta data com PDF (OS) vinculado e sem histórico de campo.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleConflictIncludePdfLinked(true)}
+                          className="min-h-[32px] px-3 rounded-lg bg-amber-900 hover:bg-amber-950 text-white text-xs font-bold shrink-0"
+                        >
+                          Incluir selos c/ PDF OS
+                        </button>
+                      </div>
+                    )}
+
                     {conflictScan.detectedBulkDateStats.length > 0 && (
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         <span className="font-semibold text-slate-700">Datas com lotes em massa:</span>
                         {conflictScan.detectedBulkDateStats.map((stat) => {
                           const active = conflictScan.selectedTargetDates.includes(stat.date);
+                          const displayCount = conflictScan.includePdfLinked
+                            ? stat.count
+                            : stat.withoutPdfCount;
                           return (
                             <button
                               key={stat.date}
@@ -1953,7 +2002,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                                   : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100"
                               }`}
                             >
-                              {formatIsoBrShort(stat.date)} ({stat.count})
+                              {formatIsoBrShort(stat.date)} ({displayCount}
+                              {stat.withPdfCount > 0 ? ` · ${stat.withPdfCount} c/ OS` : ""})
                             </button>
                           );
                         })}
@@ -1972,7 +2022,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                         <>
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-tabular">
                             <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
-                              <div className="text-[11px] text-amber-900 font-sans">Selos Excel detectados</div>
+                              <div className="text-[11px] text-amber-900 font-sans">Selos em lote detectados</div>
                               <div className="text-sm font-bold text-amber-950">
                                 {conflictScan.totalCandidates.toLocaleString("pt-BR")}
                               </div>
@@ -1991,7 +2041,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                               </div>
                             </div>
                             <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5">
-                              <div className="text-[11px] text-emerald-900 font-sans">Protegidos (campo / PDF / legado)</div>
+                              <div className="text-[11px] text-emerald-900 font-sans">
+                                {conflictScan.includePdfLinked
+                                  ? "Protegidos (campo / pendência)"
+                                  : "Protegidos (campo / PDF / legado)"}
+                              </div>
                               <div className="text-sm font-bold text-[#176b4d]">
                                 {(conflictScan.totalActiveSelos - conflictScan.totalCandidates).toLocaleString("pt-BR")}
                               </div>
@@ -2103,6 +2157,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                                           <span>
                                             Pol.: {g.poligonais.join(", ") || "1"} · Início:{" "}
                                             {g.dataInicioDates.map(formatIsoBrShort).join(", ")} · Base mantida: {g.existingOfficialCount}
+                                            {g.pdfLinkedCount > 0
+                                              ? ` · ${g.pdfLinkedCount} c/ PDF OS (salvo no catálogo)`
+                                              : ""}
                                           </span>
                                         </div>
                                       </div>

@@ -98,6 +98,10 @@ export function formatDateBR(iso: string | null | undefined): string {
   return `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}`;
 }
 
+export function todayDateBR(): string {
+  return formatDateBR(todayIsoDate());
+}
+
 export function daysElapsedLabel(dataInicio: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dataInicio)) return "";
   const today = todayIsoDate();
