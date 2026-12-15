@@ -13,7 +13,6 @@ export interface AreaItem {
   nome: string;
   construtora: string;
   link_localizacao?: string | null;
-  rnl2_coluna_a?: string | null;
   version?: number;
   legacy_id?: string | null;
   updated_at?: string;
@@ -62,6 +61,7 @@ export interface SeloItem {
   version?: number;
   legacy_id?: string | null;
   updated_at?: string;
+  created_at?: string;
   _pending?: boolean;
   _conflict?: boolean;
 }
