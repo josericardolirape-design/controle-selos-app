@@ -122,6 +122,44 @@ type PriorityStepId =
 
 type SanitationToolId = "limpeza" | "padronizar_selos" | "previstos" | "mapa_regiao";
 
+interface CompletedStepRecord {
+  completedAt: string;
+  detail: string;
+  skipped?: boolean;
+}
+
+interface SyncCycleState {
+  startedAt: string;
+  finalizedAt: string | null;
+  finalSummary: string | null;
+  steps: Partial<Record<PriorityStepId, CompletedStepRecord>>;
+}
+
+const SYNC_CYCLE_STORAGE_KEY = "checklist_sync_cycle_v1";
+
+function loadSyncCycleState(): SyncCycleState {
+  const empty: SyncCycleState = {
+    startedAt: new Date().toISOString(),
+    finalizedAt: null,
+    finalSummary: null,
+    steps: {},
+  };
+  if (typeof window === "undefined") return empty;
+  try {
+    const raw = window.localStorage.getItem(SYNC_CYCLE_STORAGE_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<SyncCycleState>;
+    return {
+      startedAt: typeof parsed.startedAt === "string" ? parsed.startedAt : empty.startedAt,
+      finalizedAt: typeof parsed.finalizedAt === "string" ? parsed.finalizedAt : null,
+      finalSummary: typeof parsed.finalSummary === "string" ? parsed.finalSummary : null,
+      steps: parsed.steps && typeof parsed.steps === "object" ? parsed.steps : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
 interface SyncQueueViewProps {
   outbox: SyncOutboxItem[];
   syncStatus: SyncStatusState;
@@ -220,11 +258,142 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     useState<ConflictCleanupSummary | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [conflictConfirming, setConflictConfirming] = useState(false);
+  const [cycleState, setCycleState] = useState<SyncCycleState>(() => loadSyncCycleState());
+  const [justFinalizedInSession, setJustFinalizedInSession] = useState(false);
+  const [manualSyncFinishedAt, setManualSyncFinishedAt] = useState<string | null>(null);
+  const completionBannerRef = useRef<HTMLElement | null>(null);
 
   const supabaseReady = isSupabaseConfigured();
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(SYNC_CYCLE_STORAGE_KEY, JSON.stringify(cycleState));
+    } catch {
+      // ignora erro de quota do localStorage
+    }
+  }, [cycleState]);
+
+  const markStepCompleted = (
+    stepId: PriorityStepId,
+    detail: string,
+    skipped = false,
+  ) => {
+    const nowIso = new Date().toISOString();
+    setCycleState((prev) => {
+      const restartingAfterFinal = Boolean(prev.finalizedAt) && stepId !== "espelho_google";
+      const baseSteps = restartingAfterFinal ? {} : prev.steps;
+      return {
+        startedAt: restartingAfterFinal ? nowIso : prev.startedAt,
+        finalizedAt: restartingAfterFinal ? null : prev.finalizedAt,
+        finalSummary: restartingAfterFinal ? null : prev.finalSummary,
+        steps: {
+          ...baseSteps,
+          [stepId]: {
+            completedAt: nowIso,
+            detail,
+            skipped,
+          },
+        },
+      };
+    });
+    if (stepId !== "espelho_google") {
+      setJustFinalizedInSession(false);
+    }
+  };
+
+  const finalizeSyncCycle = (summaryText: string) => {
+    const nowIso = new Date().toISOString();
+    setCycleState((prev) => ({
+      ...prev,
+      finalizedAt: nowIso,
+      finalSummary: summaryText,
+      steps: {
+        ...prev.steps,
+        espelho_google: prev.steps.espelho_google ?? {
+          completedAt: nowIso,
+          detail: summaryText,
+        },
+      },
+    }));
+    setJustFinalizedInSession(true);
+    window.setTimeout(() => {
+      completionBannerRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    }, 100);
+  };
+
+  const handleResetSyncCycle = () => {
+    setJustFinalizedInSession(false);
+    setPrepareStep1Summary(null);
+    setPushSheetsSummary(null);
+    setMigrationSummary(null);
+    setCycleState({
+      startedAt: new Date().toISOString(),
+      finalizedAt: null,
+      finalSummary: null,
+      steps: {},
+    });
+  };
+
+  const handleToggleSkipStep = (stepId: PriorityStepId) => {
+    setCycleState((prev) => {
+      const existing = prev.steps[stepId];
+      if (existing?.skipped) {
+        const nextSteps = { ...prev.steps };
+        delete nextSteps[stepId];
+        return {
+          ...prev,
+          finalizedAt: null,
+          finalSummary: null,
+          steps: nextSteps,
+        };
+      }
+      return {
+        ...prev,
+        steps: {
+          ...prev.steps,
+          [stepId]: {
+            completedAt: new Date().toISOString(),
+            detail: "Marcada sem pendências neste ciclo",
+            skipped: true,
+          },
+        },
+      };
+    });
+  };
+
+  const handleManualOutboxSync = async () => {
+    setManualSyncFinishedAt(null);
+    await onSyncNow();
+    if (conflictItems.length === 0) {
+      const finishedIso = new Date().toISOString();
+      setManualSyncFinishedAt(finishedIso);
+      if (isAdmin && isDesktop) {
+        markStepCompleted("fila", "Fila do aparelho sincronizada sem conflitos");
+      }
+    }
+  };
+
+  const handleStep2BatchComplete = async (forceFullServicosPull?: boolean) => {
+    await onMigrationComplete(forceFullServicosPull);
+    markStepCompleted("importar_excel", "Planilhas / RNL2 importadas e sincronizadas");
+  };
+
+  const handleStep3PdfRefresh = async () => {
+    await onMigrationComplete();
+    markStepCompleted("upload_pdfs", "Laudos PDF vinculados ao Drive e Supabase");
+  };
+
+  const handleStep4SanitationRefresh = async (detail: string) => {
+    await onMigrationComplete();
+    markStepCompleted("saneamento", detail);
+  };
 
   useEffect(() => {
     if (!initialSubTab) return;
@@ -347,6 +516,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           ? "Tudo pronto: dispositivo sincronizado, Supabase em dia e Apps Script verificado."
           : `Verificação concluída com atenção: ${pendingNotes.join("; ")}.`,
       );
+      if (pendingNotes.length === 0) {
+        markStepCompleted(
+          "fila",
+          "Dispositivo sincronizado, Supabase em dia e Apps Script verificado",
+        );
+      }
     } finally {
       setPreparingStep1(false);
     }
@@ -395,6 +570,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         onProgress: setDedupProgress,
       });
       setDedupAudit(result);
+      if (
+        result.servicosPlan.duplicateRowsToDelete === 0 &&
+        result.sealAudit.duplicateGroups.length === 0
+      ) {
+        markStepCompleted("saneamento", "Auditoria concluída: base sem duplicados");
+      }
     } catch (err) {
       setDedupError(
         err instanceof Error ? err.message : "Erro ao auditar registros duplicados.",
@@ -431,6 +612,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         onProgress: setDedupProgress,
       });
       setDedupAudit(refreshed);
+      if (exec.errors.length === 0) {
+        markStepCompleted(
+          "saneamento",
+          `Limpeza de duplicados concluída (${exec.deletedCount} removido(s))`,
+        );
+      }
     } catch (err) {
       setDedupError(
         err instanceof Error ? err.message : "Erro ao executar limpeza de duplicados.",
@@ -484,6 +671,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       });
       setPushSheetsSummary(result);
       await onMigrationComplete();
+      const summaryText = `Planilha Google atualizada pelo Supabase (${result.stats.selosUpdated} selos corrigidos, ${result.stats.selosCreated} criados, ${result.stats.locationTabsSynced} abas Local sincronizadas).`;
+      markStepCompleted("espelho_google", summaryText);
+      finalizeSyncCycle(summaryText);
     } catch (err) {
       setPushSheetsError(
         err instanceof Error ? err.message : "Erro ao atualizar a Planilha Google pelo Supabase.",
@@ -526,6 +716,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       });
       setMigrationSummary(summary);
       await onMigrationComplete();
+      const summaryText = `Planilha Google conciliada com o Supabase (${summary.selosImported} selo(s), ${summary.areasImported} área(s)).`;
+      markStepCompleted("espelho_google", summaryText);
+      finalizeSyncCycle(summaryText);
     } catch (err) {
       setMigrationError(
         err instanceof Error ? err.message : "Erro ao importar dados da planilha de backup.",
@@ -605,6 +798,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       await onMigrationComplete();
       const rescanned = await scanRecoverableFieldSealOps(supabase);
       setRecoveryResult(rescanned);
+      if (summary.errors.length === 0) {
+        markStepCompleted(
+          "saneamento",
+          `Histórico de campo restaurado (${summary.restoredCount + summary.insertedCount} selo(s))`,
+        );
+      }
     } catch (err) {
       setRecoveryError(
         err instanceof Error ? err.message : "Erro ao restaurar alterações no Supabase.",
@@ -632,6 +831,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         targetDates: explicitTargetDates,
       });
       setConflictScan(result);
+      if (result.totalCandidates === 0) {
+        markStepCompleted("saneamento", "Nenhum selo auto-criado pendente de limpeza");
+      }
     } catch (err) {
       setConflictError(
         err instanceof Error
@@ -704,6 +906,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         targetDates: conflictScan.selectedTargetDates,
       });
       setConflictScan(rescanned);
+      if (summary.errors.length === 0) {
+        markStepCompleted(
+          "saneamento",
+          `Limpeza de selos auto-criados concluída (${summary.softDeletedSelosCount} removido(s))`,
+        );
+      }
     } catch (err) {
       setConflictError(
         err instanceof Error
@@ -715,6 +923,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       setConflictProgress(null);
     }
   };
+
+  const completedStepsCount = (
+    ["fila", "importar_excel", "upload_pdfs", "saneamento", "espelho_google"] as PriorityStepId[]
+  ).filter((id) => Boolean(cycleState.steps[id])).length;
 
   const hasStep1Blockers = conflictItems.length > 0 || pendingOrErrorItems.length > 0;
   const supabaseSchemaPending =
@@ -867,46 +1079,159 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       {/* Navegação sequencial por ordem de prioridade (Desktop Admin) */}
       {isAdmin && isDesktop && (
-        <nav aria-label="Ordem de prioridade da sincronização">
-          <div className="grid grid-cols-5 gap-1.5 p-1.5 rounded-2xl bg-slate-200/75 border border-slate-200">
-            {prioritySteps.map((step) => {
-              const isActive = activeStep === step.id;
-              return (
-                <button
-                  key={step.id}
-                  type="button"
-                  onClick={() => goToPriorityStep(step.id)}
-                  className={`min-h-[54px] px-3 py-2 rounded-xl text-left transition-colors flex items-center gap-2.5 ${
-                    isActive
-                      ? "bg-white text-slate-900 shadow-sm"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-white/50"
-                  }`}
-                >
-                  <span
-                    className={`font-mono-tabular text-xs font-bold px-2 py-1 rounded-lg shrink-0 ${
+        <div className="space-y-3">
+          <nav aria-label="Ordem de prioridade da sincronização">
+            <div className="grid grid-cols-5 gap-1.5 p-1.5 rounded-2xl bg-slate-200/75 border border-slate-200">
+              {prioritySteps.map((step) => {
+                const isActive = activeStep === step.id;
+                const doneRecord = cycleState.steps[step.id];
+                const isDone = Boolean(doneRecord) && !step.hasAlert;
+                return (
+                  <button
+                    key={step.id}
+                    type="button"
+                    onClick={() => goToPriorityStep(step.id)}
+                    className={`min-h-[54px] px-3 py-2 rounded-xl text-left transition-colors flex items-center gap-2.5 ${
                       isActive
-                        ? "bg-[#176b4d] text-white"
-                        : step.hasAlert
-                          ? "bg-amber-200 text-amber-950"
-                          : "bg-slate-200 text-slate-700"
+                        ? "bg-white text-slate-900 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-white/50"
                     }`}
                   >
-                    {step.num}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-bold truncate flex items-center gap-1.5">
-                      <span className="truncate">{step.title}</span>
-                      {step.hasAlert && !isActive && (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                      )}
+                    <span
+                      className={`font-mono-tabular text-xs font-bold px-2 py-1 rounded-lg shrink-0 ${
+                        isActive
+                          ? "bg-[#176b4d] text-white"
+                          : step.hasAlert
+                            ? "bg-amber-200 text-amber-950"
+                            : isDone
+                              ? "bg-emerald-100 text-[#176b4d]"
+                              : "bg-slate-200 text-slate-700"
+                      }`}
+                    >
+                      {step.num}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-bold truncate flex items-center gap-1.5">
+                        <span className="truncate">{step.title}</span>
+                        {step.hasAlert && !isActive ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        ) : isDone ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#176b4d] shrink-0" />
+                        ) : null}
+                      </div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {doneRecord?.skipped
+                          ? "Sem uso neste ciclo"
+                          : doneRecord && !step.hasAlert
+                            ? `Concluído às ${new Date(doneRecord.completedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                            : step.subtitle}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500 truncate">{step.subtitle}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+
+          {/* Sinalização do ciclo / Finalização do processo */}
+          {cycleState.finalizedAt ? (
+            <section
+              ref={completionBannerRef}
+              aria-live="polite"
+              className="rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3 min-w-0">
+                <CheckCircle2 className="w-6 h-6 text-[#176b4d] shrink-0 mt-0.5" />
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-sm font-bold text-emerald-950 flex flex-wrap items-center gap-2">
+                    <span>
+                      {justFinalizedInSession
+                        ? "Processo de Sincronização Finalizado!"
+                        : "Último Processo de Sincronização Finalizado"}
+                    </span>
+                    <span className="text-xs font-mono-tabular font-semibold text-[#176b4d]">
+                      · {new Date(cycleState.finalizedAt).toLocaleString("pt-BR")}
+                    </span>
                   </div>
+                  <p className="text-xs text-emerald-900">
+                    {cycleState.finalSummary ||
+                      "Todas as etapas necessárias do ciclo foram concluídas com sucesso."}
+                  </p>
+                  <p className="text-[11px] font-mono-tabular text-emerald-800/90">
+                    Etapas:{" "}
+                    {prioritySteps
+                      .map((st) => {
+                        const rec = cycleState.steps[st.id];
+                        if (!rec) return `${st.num} pendente`;
+                        return rec.skipped ? `${st.num} sem uso` : `${st.num} OK`;
+                      })
+                      .join(" · ")}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {activeStep !== "fila" && (
+                  <button
+                    type="button"
+                    onClick={() => goToPriorityStep("fila")}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl border border-emerald-300 bg-white hover:bg-emerald-100/60 text-xs font-bold text-emerald-950 whitespace-nowrap"
+                  >
+                    Voltar ao Passo 01
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleResetSyncCycle}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] text-white text-xs font-bold whitespace-nowrap"
+                >
+                  Iniciar novo ciclo
                 </button>
-              );
-            })}
-          </div>
-        </nav>
+              </div>
+            </section>
+          ) : (
+            <div className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-slate-700 min-w-0">
+                <span className="font-bold font-mono-tabular text-slate-900">
+                  Ciclo atual: {completedStepsCount}/5 etapa(s)
+                </span>
+                <span className="text-slate-400">·</span>
+                <span className="text-slate-600">
+                  {activeStep === "espelho_google"
+                    ? "Execute o espelho na Planilha Google para finalizar o processo completo."
+                    : "O sinal de conclusão aparece automaticamente ao finalizar o Passo 05 (Planilha Google)."}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {(activeStep === "importar_excel" ||
+                  activeStep === "upload_pdfs" ||
+                  activeStep === "saneamento") && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSkipStep(activeStep)}
+                    className="min-h-[32px] px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 whitespace-nowrap"
+                  >
+                    {cycleState.steps[activeStep]?.skipped
+                      ? "Desmarcar etapa sem uso"
+                      : "Sem arquivos/ajustes nesta etapa"}
+                  </button>
+                )}
+                {completedStepsCount >= 1 && !hasStep1Blockers && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      finalizeSyncCycle(
+                        "Ciclo finalizado manualmente pelo administrador sem pendências abertas.",
+                      )
+                    }
+                    className="min-h-[32px] px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-[11px] font-bold text-[#176b4d] whitespace-nowrap"
+                  >
+                    Finalizar processo agora
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {/* PASSO 02: Importação Excel & RNL2 */}
@@ -926,7 +1251,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               selosReferencia={selosReferencia}
               areas={areas}
               poligonaisPorArea={poligonaisPorArea}
-              onBatchSyncComplete={onMigrationComplete}
+              onBatchSyncComplete={handleStep2BatchComplete}
               onGoToPdfUpload={() => goToPriorityStep("upload_pdfs")}
               onGoToConflictRecovery={() => {
                 setSanitationTool("limpeza");
@@ -975,7 +1300,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               areas={areas}
               selosReferencia={selosReferencia}
               isOnline={syncStatus.online}
-              onRefreshData={onMigrationComplete}
+              onRefreshData={handleStep3PdfRefresh}
             />
           </Suspense>
         </div>
@@ -1076,7 +1401,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     throw new Error("Cadastro direto indisponível nesta sessão.");
                   })
                 }
-                onRefreshData={onMigrationComplete}
+                onRefreshData={() =>
+                  handleStep4SanitationRefresh("Quantidades previstas atualizadas")
+                }
               />
             </Suspense>
           ) : sanitationTool === "padronizar_selos" ? (
@@ -1090,7 +1417,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <SealUnificationTab
                 selosReferencia={selosReferencia}
                 isOnline={syncStatus.online}
-                onRefreshData={onMigrationComplete}
+                onRefreshData={() =>
+                  handleStep4SanitationRefresh("Padronização de selos concluída")
+                }
               />
             </Suspense>
           ) : sanitationTool === "mapa_regiao" ? (
@@ -1110,7 +1439,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 regionMaps={regionMaps}
                 isOnline={syncStatus.online}
                 initialTarget={initialRegionMapTarget}
-                onRefreshData={onMigrationComplete}
+                onRefreshData={() =>
+                  handleStep4SanitationRefresh("Mapa da Região atualizado")
+                }
               />
             </Suspense>
           ) : (
@@ -1859,8 +2190,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
             {pushSheetsSummary && (
               <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
-                <div className="font-bold">
-                  Planilha Google corrigida pelo Supabase ({pushSheetsSummary.versaoScript || "v2.15+"}):
+                <div className="font-bold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-[#176b4d] shrink-0" />
+                  <span>
+                    Planilha Google corrigida pelo Supabase ({pushSheetsSummary.versaoScript || "v2.15+"}) — Processo finalizado!
+                  </span>
                 </div>
                 <div className="font-mono-tabular grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
                   <div>Selos corrigidos: {pushSheetsSummary.stats.selosUpdated}</div>
@@ -1873,6 +2207,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   <div>Abas Local atualizadas: {pushSheetsSummary.stats.locationTabsSynced}</div>
                   <div>Novas abas Local criadas: {pushSheetsSummary.stats.locationTabsCreated}</div>
                 </div>
+                <p className="text-[11px] font-medium text-[#176b4d] pt-1">
+                  Sinalização concluída: todas as alterações do Supabase e das abas &quot;Local - ...&quot; já estão gravadas.
+                </p>
               </div>
             )}
 
@@ -2123,7 +2460,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <button
                 type="button"
                 disabled={!syncStatus.online || syncStatus.syncing || !supabaseReady}
-                onClick={() => void onSyncNow()}
+                onClick={() => void handleManualOutboxSync()}
                 className="min-h-[44px] px-4 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-2"
               >
                 {syncStatus.syncing ? (
@@ -2140,6 +2477,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </span>
               </button>
             </div>
+
+            {manualSyncFinishedAt && outbox.length === 0 && conflictItems.length === 0 && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-semibold text-emerald-950 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#176b4d] shrink-0" />
+                <span>
+                  Sincronização da fila finalizada às{" "}
+                  <span className="font-mono-tabular">
+                    {new Date(manualSyncFinishedAt).toLocaleTimeString("pt-BR")}
+                  </span>
+                  . Nenhuma pendência restante.
+                </span>
+              </div>
+            )}
 
             {outbox.length === 0 ? (
               <div className="py-6 text-center space-y-2">
