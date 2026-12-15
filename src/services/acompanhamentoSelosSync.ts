@@ -4,6 +4,7 @@ import {
   generateUuid,
   getMetaValue,
   setMetaValue,
+  toAreaRecord,
   toPoligonalRecord,
   toSeloRecord,
 } from "../db/dexieDb";
@@ -16,9 +17,24 @@ const COMMUNITY_ALIAS_META_KEY = "acompanhamento_comunidade_aliases_v1";
 export interface AcompanhamentoSyncSummary {
   createdCount: number;
   updatedCount: number;
+  areasColunaAUpdatedCount: number;
   skippedDuplicateCount: number;
   failedCount: number;
+  colunaAMissingColumn?: boolean;
   errorMessage?: string;
+}
+
+export interface Rnl2ColunaAAreaUpdate {
+  areaId: string;
+  areaName: string;
+  colunaA: string;
+}
+
+export interface Rnl2ColunaASyncResult {
+  updatedLocalCount: number;
+  updatedRemoteCount: number;
+  missingColumn: boolean;
+  warning?: string;
 }
 
 export async function loadCommunityAliases(): Promise<Record<string, string>> {
@@ -80,7 +96,27 @@ export async function fetchLiveSelosAndAreasFromSupabase(
   };
 
   const [areasRaw, polysRaw, selosRaw] = await Promise.all([
-    fetchPaged("areas", "id, legacy_id, nome, construtora, version, updated_at"),
+    (async () => {
+      try {
+        return await fetchPaged(
+          "areas",
+          "id, legacy_id, nome, construtora, link_localizacao, rnl2_coluna_a, version, updated_at",
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/rnl2_coluna_a|link_localizacao/i.test(msg)) {
+          try {
+            return await fetchPaged(
+              "areas",
+              "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+            );
+          } catch {
+            return fetchPaged("areas", "id, legacy_id, nome, construtora, version, updated_at");
+          }
+        }
+        throw err;
+      }
+    })(),
     (async () => {
       try {
         return await fetchPaged(
@@ -110,6 +146,12 @@ export async function fetchLiveSelosAndAreasFromSupabase(
     legacy_id: r.legacy_id ? String(r.legacy_id) : null,
     nome: String(r.nome || ""),
     construtora: String(r.construtora || "Sem construtora"),
+    ...(typeof r.link_localizacao === "string"
+      ? { link_localizacao: r.link_localizacao }
+      : {}),
+    ...(typeof r.rnl2_coluna_a === "string"
+      ? { rnl2_coluna_a: r.rnl2_coluna_a }
+      : {}),
     version: typeof r.version === "number" ? r.version : 1,
     updated_at: r.updated_at ? String(r.updated_at) : undefined,
   }));
@@ -147,23 +189,132 @@ export async function fetchLiveSelosAndAreasFromSupabase(
   return { areas, poligonais, selos };
 }
 
+export async function syncRnl2ColunaAToSupabase(params: {
+  supabase: SupabaseClient | null;
+  updates: Rnl2ColunaAAreaUpdate[];
+}): Promise<Rnl2ColunaASyncResult> {
+  const cleanUpdates = params.updates
+    .map((u) => ({
+      areaId: String(u.areaId || "").trim(),
+      areaName: String(u.areaName || "").trim(),
+      colunaA: String(u.colunaA || "").replace(/\s+/g, " ").trim(),
+    }))
+    .filter((u) => u.areaId && u.colunaA);
+
+  if (cleanUpdates.length === 0) {
+    return { updatedLocalCount: 0, updatedRemoteCount: 0, missingColumn: false };
+  }
+
+  let updatedLocalCount = 0;
+  for (const item of cleanUpdates) {
+    const existingLocal = await db.areas.get(item.areaId).catch(() => undefined);
+    if (existingLocal) {
+      await db.areas.put(
+        toAreaRecord({
+          ...existingLocal,
+          rnl2_coluna_a: item.colunaA,
+          updated_at: new Date().toISOString(),
+        }),
+      );
+      updatedLocalCount += 1;
+    }
+  }
+
+  if (!params.supabase) {
+    return {
+      updatedLocalCount,
+      updatedRemoteCount: 0,
+      missingColumn: false,
+      warning: "Salvo no aplicativo local; conecte ao Supabase para compartilhar com toda a equipe.",
+    };
+  }
+
+  let updatedRemoteCount = 0;
+  let missingColumn = false;
+
+  for (const item of cleanUpdates) {
+    const { data, error } = await params.supabase
+      .from("areas")
+      .update({ rnl2_coluna_a: item.colunaA })
+      .eq("id", item.areaId)
+      .select("id, legacy_id, nome, construtora, link_localizacao, rnl2_coluna_a, version, updated_at")
+      .maybeSingle();
+
+    if (error) {
+      if (/rnl2_coluna_a/i.test(error.message)) {
+        missingColumn = true;
+        break;
+      }
+      continue;
+    }
+
+    if (data) {
+      updatedRemoteCount += 1;
+      await db.areas.put(
+        toAreaRecord({
+          id: String(data.id),
+          legacy_id: data.legacy_id ? String(data.legacy_id) : null,
+          nome: String(data.nome || item.areaName),
+          construtora: String(data.construtora || "Sem construtora"),
+          link_localizacao: typeof data.link_localizacao === "string" ? data.link_localizacao : "",
+          rnl2_coluna_a: typeof data.rnl2_coluna_a === "string" ? data.rnl2_coluna_a : item.colunaA,
+          version: typeof data.version === "number" ? data.version : 1,
+          updated_at: data.updated_at ? String(data.updated_at) : new Date().toISOString(),
+        }),
+      );
+    }
+  }
+
+  return {
+    updatedLocalCount,
+    updatedRemoteCount,
+    missingColumn,
+    ...(missingColumn
+      ? {
+          warning:
+            "A coluna rnl2_coluna_a ainda não foi criada no Supabase. Salvo localmente neste dispositivo — execute o SQL atualizado no Supabase para compartilhar com toda a equipe.",
+        }
+      : {}),
+  };
+}
+
 export async function syncAcompanhamentoSelosToSupabase(params: {
   supabase: SupabaseClient;
   rows: ReconciledAcompanhamentoRow[];
+  colunaAUpdates?: Rnl2ColunaAAreaUpdate[];
   onProgress?: (progress: { current: number; total: number; label: string }) => void;
 }): Promise<AcompanhamentoSyncSummary> {
-  const { supabase, rows, onProgress } = params;
+  const { supabase, rows, colunaAUpdates, onProgress } = params;
   const selected = rows.filter(
     (r) =>
       r.selectedForSync &&
       r.mappedAreaName &&
       r.mappedAreaId &&
+      Boolean(String(r.poligonalFinal || "").trim()) &&
       (r.reconciliationStatus === "novo_no_app" ||
         r.reconciliationStatus === "complemento_conclusao"),
   );
 
+  let areasColunaAUpdatedCount = 0;
+  let colunaAMissingColumn = false;
+  if (colunaAUpdates && colunaAUpdates.length > 0) {
+    const colARes = await syncRnl2ColunaAToSupabase({
+      supabase,
+      updates: colunaAUpdates,
+    });
+    areasColunaAUpdatedCount = colARes.updatedRemoteCount || colARes.updatedLocalCount;
+    colunaAMissingColumn = colARes.missingColumn;
+  }
+
   if (selected.length === 0) {
-    return { createdCount: 0, updatedCount: 0, skippedDuplicateCount: 0, failedCount: 0 };
+    return {
+      createdCount: 0,
+      updatedCount: 0,
+      areasColunaAUpdatedCount,
+      colunaAMissingColumn,
+      skippedDuplicateCount: 0,
+      failedCount: 0,
+    };
   }
 
   onProgress?.({ current: 0, total: selected.length, label: "Validando dados atuais no Supabase..." });
@@ -191,6 +342,10 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
 
   for (const r of selected) {
     if (r.reconciliationStatus === "novo_no_app") {
+      if (!r.poligonalFinal || !r.effectiveDataInicio) {
+        skippedDuplicateCount += 1;
+        continue;
+      }
       const k = `${normalizeArea(r.mappedAreaName!)}::${normalizeText(r.poligonalFinal)}::${normalizeSeal(r.selo)}`;
       if (existingSealKeys.has(k) || seenBatchKeys.has(k)) {
         skippedDuplicateCount += 1;
@@ -198,10 +353,13 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
       }
       seenBatchKeys.add(k);
       novosToInsert.push(r);
-    } else if (r.reconciliationStatus === "complemento_conclusao" && r.appSelo?.id && r.effectiveDataFim) {
-      // Só preenche data de conclusão se no servidor o selo AINDA estiver em andamento sem data_fim
+    } else if (r.reconciliationStatus === "complemento_conclusao" && r.appSelo?.id) {
       const liveSelo = liveSeloById.get(r.appSelo.id);
-      if (liveSelo && liveSelo.status === "em_andamento" && !liveSelo.data_fim) {
+      const canFillInicio = Boolean(liveSelo && !liveSelo.data_inicio && r.effectiveDataInicio);
+      const canFillFim = Boolean(
+        liveSelo && liveSelo.status === "em_andamento" && !liveSelo.data_fim && r.effectiveDataFim,
+      );
+      if (canFillInicio || canFillFim) {
         updatesToApply.push(r);
       } else {
         skippedDuplicateCount += 1;
@@ -312,19 +470,27 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
     });
   }
 
-  // Preenche apenas data de conclusão que ainda estava vazia no aplicativo (nunca altera data_inicio nem pendência)
+  // Preenche apenas datas que ainda estavam vazias no servidor (nunca altera data existente nem pendência)
   for (const r of updatesToApply) {
-    if (!r.appSelo?.id || !r.effectiveDataFim) continue;
-    const { data, error } = await supabase
-      .from("selos")
-      .update({
-        data_fim: r.effectiveDataFim,
-        status: "finalizado",
-      })
-      .eq("id", r.appSelo.id)
-      .is("data_fim", null)
-      .select("*")
-      .maybeSingle();
+    if (!r.appSelo?.id) continue;
+    const liveSelo = liveSeloById.get(r.appSelo.id);
+    if (!liveSelo) continue;
+
+    const patch: Record<string, string> = {};
+    if (!liveSelo.data_inicio && r.effectiveDataInicio) {
+      patch.data_inicio = r.effectiveDataInicio;
+    }
+    if (liveSelo.status === "em_andamento" && !liveSelo.data_fim && r.effectiveDataFim) {
+      patch.data_fim = r.effectiveDataFim;
+      patch.status = "finalizado";
+    }
+    if (Object.keys(patch).length === 0) continue;
+
+    let query = supabase.from("selos").update(patch).eq("id", r.appSelo.id);
+    if (patch.data_fim) {
+      query = query.is("data_fim", null);
+    }
+    const { data, error } = await query.select("*").maybeSingle();
 
     if (error) {
       failedCount += 1;
@@ -360,6 +526,8 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
   return {
     createdCount,
     updatedCount,
+    areasColunaAUpdatedCount,
+    colunaAMissingColumn,
     skippedDuplicateCount,
     failedCount,
     errorMessage: lastError,

@@ -1275,7 +1275,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.14.gs";
+    a.download = "checklist-obras-apps-script-v2.15.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2021,7 +2021,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                             <Copy className="w-3 h-3" />
                           )}
                           <span>
-                            {copiedGasScript ? "Script v2.14 copiado!" : "Copiar Script v2.14"}
+                            {copiedGasScript ? "Script v2.15 copiado!" : "Copiar Script v2.15"}
                           </span>
                         </button>
                         <button
@@ -2720,8 +2720,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                         )}
                         <span>
                           {copiedGasScript
-                            ? "Código v2.14 copiado!"
-                            : "Copiar Script Atualizado (v2.14)"}
+                            ? "Código v2.15 copiado!"
+                            : "Copiar Script Atualizado (v2.15)"}
                         </span>
                       </button>
                       <button
@@ -2745,7 +2745,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     </div>
                     <ol className="list-decimal list-inside space-y-1 text-slate-600">
                       <li>
-                        Clique em <strong>Copiar Script Atualizado (v2.14)</strong> acima.
+                        Clique em <strong>Copiar Script Atualizado (v2.15)</strong> acima.
                       </li>
                       <li>
                         Abra sua planilha no Google Sheets &gt;{" "}

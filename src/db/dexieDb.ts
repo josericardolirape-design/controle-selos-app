@@ -149,6 +149,7 @@ export function toAreaRecord(item: AreaItem): AreaRecord {
     nome: item.nome,
     construtora: item.construtora || "Sem construtora",
     link_localizacao: item.link_localizacao ? String(item.link_localizacao).trim() : "",
+    rnl2_coluna_a: item.rnl2_coluna_a ? String(item.rnl2_coluna_a).trim() : "",
     nome_normalizado: normalizeArea(item.nome),
     legacy_id: item.legacy_id ?? null,
     version: item.version ?? 1,

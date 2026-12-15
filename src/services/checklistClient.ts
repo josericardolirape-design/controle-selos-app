@@ -445,6 +445,7 @@ export async function testGasConnection(
   supportsCreateServicoSelo?: boolean;
   supportsDrivePdfUpload?: boolean;
   supportsTestDrive?: boolean;
+  supportsRnl2Drive?: boolean;
   supportsReconcileSupabase?: boolean;
 }> {
   const res = await gasGet<{
@@ -454,6 +455,7 @@ export async function testGasConnection(
     supportsCreateServicoSelo?: boolean;
     supportsDrivePdfUpload?: boolean;
     supportsTestDrive?: boolean;
+    supportsRnl2Drive?: boolean;
     supportsReconcileSupabase?: boolean;
   }>("/api/health", {}, gasUrl);
   return {
@@ -461,6 +463,7 @@ export async function testGasConnection(
     supportsCreateServicoSelo: Boolean(res.supportsCreateServicoSelo),
     supportsDrivePdfUpload: Boolean(res.supportsDrivePdfUpload),
     supportsTestDrive: Boolean(res.supportsTestDrive),
+    supportsRnl2Drive: Boolean(res.supportsRnl2Drive),
     supportsReconcileSupabase: Boolean(res.supportsReconcileSupabase),
   };
 }
@@ -1079,4 +1082,62 @@ export async function testGasDriveAccess(
     };
   }
 }
+
+export function extractGoogleDriveFileId(input: string): string | null {
+  const str = String(input || "").trim();
+  if (!str) return null;
+  const urlMatch = str.match(/\/(?:d|file\/d|spreadsheets\/d)\/([A-Za-z0-9_-]{15,})/);
+  if (urlMatch?.[1]) return urlMatch[1];
+  const paramMatch = str.match(/[?&]id=([A-Za-z0-9_-]{15,})/);
+  if (paramMatch?.[1]) return paramMatch[1];
+  if (/^[A-Za-z0-9_-]{15,}$/.test(str)) return str;
+  return null;
+}
+
+export interface DriveRnl2FileEntry {
+  fileId: string;
+  fileName: string;
+  fileUrl: string;
+  mimeType: string;
+  isGoogleSheet: boolean;
+  sizeBytes: number;
+  updatedAt: string;
+}
+
+export interface DriveRnl2ReadResponse {
+  ok: true;
+  kind: "sheets_matrix" | "excel_base64";
+  fileId: string;
+  fileName: string;
+  fileUrl: string;
+  mimeType: string;
+  sheets?: Array<{ name: string; matrix: unknown[][] }>;
+  base64Data?: string;
+}
+
+export async function listDriveRnl2Files(
+  query?: string,
+  gasUrl?: string,
+): Promise<{ ok: true; files: DriveRnl2FileEntry[] }> {
+  return gasPost<{ ok: true; files: DriveRnl2FileEntry[] }>(
+    "/api/rnl2/list-files",
+    "POST",
+    { query: query || "" },
+    gasUrl,
+  );
+}
+
+export async function readRnl2FromDrive(
+  fileIdOrUrl: string,
+  gasUrl?: string,
+): Promise<DriveRnl2ReadResponse> {
+  return gasPost<DriveRnl2ReadResponse>(
+    "/api/rnl2/read-file",
+    "POST",
+    { fileIdOrUrl },
+    gasUrl,
+    GAS_PDF_UPLOAD_TIMEOUT_MS,
+  );
+}
+
 

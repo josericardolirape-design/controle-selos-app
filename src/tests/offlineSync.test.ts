@@ -60,6 +60,7 @@ import {
   evaluateStorageCapacity,
 } from "../services/supabaseStorageMonitor";
 import {
+  buildAcompanhamentoFromMatrices,
   buildCommunityMappings,
   isR2LoteSheetName,
   parseAcompanhamentoRowsFromMatrix,
@@ -67,6 +68,7 @@ import {
 } from "../utils/acompanhamentoSelosBatch";
 import {
   buildLocationActionHref,
+  extractGoogleDriveFileId as extractRnl2DriveFileId,
   isAppsScriptVersionAtLeast,
   parseAppsScriptSemver,
   sanitizeExternalUrl,
@@ -1855,6 +1857,8 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(rowA1.poligonalFinal).toBe("Poligonal 1");
     expect(rowA1.poligonalDivergente).toBe(true);
     expect(rowA1.selectedForSync).toBe(false);
+    expect(rowA1.colunaA).toBe("2");
+    expect(parsed.colunaAByComunidadeKey[rowA1.comunidadeKey]?.value).toBe("2");
 
     const rowA3 = reconciled.find((r) => r.selo === "A3")!;
     expect(rowA3.reconciliationStatus).toBe("complemento_conclusao");
@@ -1871,7 +1875,8 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(rowF9.poligonalFinal).toBe("Poligonal 2");
     expect(rowF9.effectiveDataInicio).toBe("2026-10-15");
     expect(rowF9.effectiveDataFim).toBe("2026-10-15");
-    expect(rowF9.selectedForSync).toBe(true);
+    // RNL2 opera apenas como referência por padrão: novos selos nunca vêm pré-marcados
+    expect(rowF9.selectedForSync).toBe(false);
 
     const rowB1 = reconciled.find((r) => r.selo === "B1")!;
     expect(rowB1.reconciliationStatus).toBe("ambiguo_poligonal");
@@ -1889,6 +1894,152 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     }).find((r) => r.selo === "B1")!;
     expect(resolvedB1.reconciliationStatus).toBe("igual_app");
     expect(resolvedB1.poligonalFinal).toBe("Poligonal 1");
+  });
+
+  it("RNL2: bloqueia área sem poligonal definida (sem inventar Poligonal 1), propaga Coluna A mesclada e lê Drive IDs", () => {
+    const sheets = buildAcompanhamentoFromMatrices("RNL2 - LOTES.xlsx", [
+      { name: "RESUMO GERAL", matrix: [["IGNORAR"]] },
+      {
+        name: "R2 LOTE 1",
+        matrix: [
+          ["LOTE / SETOR", "CONSTRUTOR", "COMUNIDADE", "SELO", "POLIGONAL", "DATA DE INÍCIO", "DATA DE CONCLUSÃO"],
+          ["LOTE 01 - OS 12", "ELITE", "Alto da Bica", "A10", "", "10/08/2026", ""],
+          ["", "ELITE", "Alto da Bica", "A11", "", "11/08/2026", "20/08/2026"],
+        ],
+      },
+    ]);
+    expect(sheets.sheetsRead).toEqual(["R2 LOTE 1"]);
+    expect(sheets.rows).toHaveLength(2);
+    expect(sheets.rows[1].colunaA).toBe("LOTE 01 - OS 12");
+    expect(sheets.colunaAByComunidadeKey["alto da bica"]?.value).toBe("LOTE 01 - OS 12");
+
+    const areas: AreaItem[] = [
+      { id: "area-ab", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1, rnl2_coluna_a: "LOTE 01 - OS 12" },
+    ];
+    expect(toAreaRecord(areas[0]).rnl2_coluna_a).toBe("LOTE 01 - OS 12");
+
+    const selos: SeloItem[] = [
+      {
+        id: "s-a11",
+        area_id: "area-ab",
+        numero_selo: "A11",
+        localizacao: "Alto da bica - Passarinho",
+        poligonal: "Poligonal 2",
+        data_inicio: "",
+        data_fim: "2026-08-20",
+        status: "em_andamento",
+        pendencia: "",
+      },
+    ];
+
+    const mappings = buildCommunityMappings({ rows: sheets.rows, areas, savedAliases: {} });
+    const mapDict: Record<string, string | null> = {};
+    for (const m of mappings) mapDict[m.comunidadeKey] = m.mappedAreaName;
+    expect(mapDict["alto da bica"]).toBe("Alto da bica - Passarinho");
+
+    const reconciled = reconcileAcompanhamentoSelos({
+      rows: sheets.rows,
+      areas,
+      poligonaisPorArea: { "alto da bica - passarinho": ["Poligonal 1", "Poligonal 2"] },
+      selos,
+      communityMappingByKey: mapDict,
+    });
+
+    // A10 não existe no app e está sem poligonal na RNL2 -> nunca inventa "Poligonal 1"
+    const rowA10 = reconciled.find((r) => r.selo === "A10")!;
+    expect(rowA10.reconciliationStatus).toBe("sem_poligonal");
+    expect(rowA10.poligonalFinal).toBe("");
+    expect(rowA10.selectedForSync).toBe(false);
+
+    // A11 já existe como único selo da área com data_inicio vazia -> permite complementar apenas início vazio
+    const rowA11 = reconciled.find((r) => r.selo === "A11")!;
+    expect(rowA11.reconciliationStatus).toBe("complemento_conclusao");
+    expect(rowA11.effectiveDataInicio).toBe("2026-08-11");
+    expect(rowA11.effectiveDataFim).toBe("2026-08-20");
+
+    // Após o usuário definir manualmente a poligonal para A10, destrava como novo_no_app (ainda desmarcado)
+    const resolvedA10 = reconcileAcompanhamentoSelos({
+      rows: sheets.rows,
+      areas,
+      poligonaisPorArea: { "alto da bica - passarinho": ["Poligonal 1", "Poligonal 2"] },
+      selos,
+      communityMappingByKey: mapDict,
+      polyOverrideByRowKey: { [rowA10.rowKey]: "Poligonal 2" },
+    }).find((r) => r.selo === "A10")!;
+    expect(resolvedA10.reconciliationStatus).toBe("novo_no_app");
+    expect(resolvedA10.poligonalFinal).toBe("Poligonal 2");
+    expect(resolvedA10.selectedForSync).toBe(false);
+
+    expect(extractRnl2DriveFileId("https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz123456/edit#gid=0")).toBe(
+      "1AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+    );
+    expect(extractRnl2DriveFileId("https://drive.google.com/file/d/9ZyXwVuTsRqPoNmLkJiHgFeDcBa654321/view")).toBe(
+      "9ZyXwVuTsRqPoNmLkJiHgFeDcBa654321",
+    );
+  });
+
+  it("RNL2: define Lote pelo cruzamento Construtora + Localização e herda poligonal única já implantada na área", () => {
+    const sheets = buildAcompanhamentoFromMatrices("RNL2 - LOTES.xlsx", [
+      {
+        name: "R2 LOTE 1",
+        matrix: [
+          ["LOTE / SETOR", "CONSTRUTOR", "COMUNIDADE", "SELO", "POLIGONAL", "DATA DE INÍCIO", "DATA DE CONCLUSÃO"],
+          ["1", "ELITE", "Comunidade Norte", "A1", "", "05/09/2026", ""],
+          ["2", "ELITE", "Comunidade Sul", "B2", "", "06/09/2026", ""],
+          ["", "ELITE", "Comunidade Sul", "B3", "", "07/09/2026", ""],
+          ["5", "OUTRA", "Comunidade Sul", "C1", "", "08/09/2026", ""],
+        ],
+      },
+    ]);
+
+    const areas: AreaItem[] = [
+      { id: "area-norte", nome: "Comunidade Norte", construtora: "Elite Engenharia", version: 1 },
+      { id: "area-sul-elite", nome: "Comunidade Sul", construtora: "Elite Engenharia", version: 1, rnl2_coluna_a: "2" },
+    ];
+
+    const mappings = buildCommunityMappings({
+      rows: sheets.rows,
+      areas,
+      savedAliases: {},
+      colunaAByComunidadeKey: sheets.colunaAByComunidadeKey,
+      colunaAByPairKey: sheets.colunaAByPairKey,
+    });
+
+    const sulEliteMap = mappings.find(
+      (m) => m.comunidadeKey === "comunidade sul" && m.construtoraPlanilha === "ELITE",
+    )!;
+    const sulOutraMap = mappings.find(
+      (m) => m.comunidadeKey === "comunidade sul" && m.construtoraPlanilha === "OUTRA",
+    )!;
+    expect(sulEliteMap.colunaAPlanilha).toBe("1".replace("1", "2"));
+    expect(sulOutraMap.colunaAPlanilha).toBe("5");
+    expect(sheets.rows.find((r) => r.selo === "B3")?.colunaA).toBe("2");
+
+    const mapDict: Record<string, string | null> = {};
+    for (const m of mappings) mapDict[m.mappingKey] = m.mappedAreaName;
+
+    const reconciled = reconcileAcompanhamentoSelos({
+      rows: sheets.rows.filter((r) => r.construtora === "ELITE"),
+      areas,
+      poligonaisPorArea: {
+        "comunidade norte": ["Poligonal 3"], // 1 poligonal já implantada -> localização associada traz ela
+        "comunidade sul": [], // 0 poligonais implantadas -> nunca inventa "Poligonal 1"
+      },
+      selos: [],
+      communityMappingByKey: mapDict,
+    });
+
+    const rowNorte = reconciled.find((r) => r.selo === "A1")!;
+    expect(rowNorte.effectiveColunaA).toBe("1");
+    expect(rowNorte.poligonalFinal).toBe("Poligonal 3");
+    expect(rowNorte.poligonalDaAreaImplantada).toBe(true);
+    expect(rowNorte.reconciliationStatus).toBe("novo_no_app");
+    expect(rowNorte.selectedForSync).toBe(false);
+
+    const rowSul = reconciled.find((r) => r.selo === "B2")!;
+    expect(rowSul.effectiveColunaA).toBe("2");
+    expect(rowSul.poligonalFinal).toBe("");
+    expect(rowSul.reconciliationStatus).toBe("sem_poligonal");
   });
 
   it("queryOfflineServicosSelos cruza corretamente '1' com 'Poligonal 1' e variações de hífen", async () => {

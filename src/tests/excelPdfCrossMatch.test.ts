@@ -161,13 +161,16 @@ describe("Desambiguação de PDFs repetidos por CPF único (moradores_cpf)", () 
   });
 });
 
-describe("Apps Script v2.14 e diagnóstico real de gravação no Google Drive", () => {
-  it("gera código JS sintaticamente válido na versão 2.14 com rota real de teste e autorizarDrive de gravação", async () => {
+describe("Apps Script v2.15 e diagnóstico real de gravação e RNL2 no Google Drive", () => {
+  it("gera código JS sintaticamente válido na versão 2.15 com rotas de Drive e leitura direta RNL2", async () => {
     const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
     expect(() => new Function(OPTIMIZED_APPS_SCRIPT_CODE)).not.toThrow();
-    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("2.14-supabase-local-sync");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("2.15-supabase-local-sync");
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("supportsTestDrive: true");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("supportsRnl2Drive: true");
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("/api/selos/test-drive");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("/api/rnl2/list-files");
+    expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("/api/rnl2/read-file");
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("function autorizarDrive()");
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("rootFolder.createFolder");
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("rootFolder.createFile");

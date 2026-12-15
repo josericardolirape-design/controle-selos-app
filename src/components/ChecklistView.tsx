@@ -80,6 +80,7 @@ interface ChecklistViewProps {
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   }) => Promise<void>;
   onEditCadastro: (payload: {
     area_id: string;
@@ -90,6 +91,7 @@ interface ChecklistViewProps {
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   }) => Promise<void>;
   onDeletePoligonal?: (payload: {
     areaId: string;
@@ -187,6 +189,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [editPoly, setEditPoly] = useState("");
   const [editComp, setEditComp] = useState("");
   const [editLinkLocalizacao, setEditLinkLocalizacao] = useState("");
+  const [editRnl2ColunaA, setEditRnl2ColunaA] = useState("");
   const [editQtdPrevistos, setEditQtdPrevistos] = useState("");
   const [editError, setEditError] = useState("");
   const [confirmDeleteScope, setConfirmDeleteScope] = useState<"poligonal" | "area" | null>(null);
@@ -702,6 +705,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     setEditPoly(selectedPoligonal);
     setEditComp(selectedArea.construtora);
     setEditLinkLocalizacao(selectedArea.link_localizacao || "");
+    setEditRnl2ColunaA(selectedArea.rnl2_coluna_a || "");
     const curPrev = qtdPrevistosByPoligonal.get(normalizeText(selectedPoligonal));
     setEditQtdPrevistos(curPrev !== null && curPrev !== undefined ? String(curPrev) : "");
     setEditError("");
@@ -737,6 +741,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
         construtora: editComp.trim(),
         qtd_selos_previstos: parsedPrev,
         link_localizacao: editLinkLocalizacao.trim(),
+        rnl2_coluna_a: editRnl2ColunaA.trim(),
       });
       setSelectedLocalizacao(editLoc.trim());
       setLocQuery(editLoc.trim());
@@ -1339,6 +1344,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
                                 <span>{area.construtora}</span>
                               </span>
+                              {area.rnl2_coluna_a ? (
+                                <span className="text-[11px] font-mono-tabular font-medium text-slate-500">
+                                  ·{" "}
+                                  {/^\d+[A-Za-z]?$/.test(area.rnl2_coluna_a.trim())
+                                    ? `Lote ${area.rnl2_coluna_a.trim()}`
+                                    : area.rnl2_coluna_a.trim()}
+                                </span>
+                              ) : null}
                               {polyCount > 0 ? (
                                 <span className="font-mono-tabular text-[11px]">
                                   · {polyCount} {polyCount === 1 ? "poligonal" : "poligonais"}
@@ -1736,6 +1749,16 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         <Building2 className={`w-3.5 h-3.5 ${selectedAreaTheme.iconClass}`} />
                         <span>{selectedArea?.construtora || "Construtora não definida"}</span>
                       </span>
+                      {selectedArea?.rnl2_coluna_a ? (
+                        <span
+                          title={`Lote / Coluna A (RNL2): ${selectedArea.rnl2_coluna_a}`}
+                          className="inline-flex items-center px-2 py-0.5 rounded-md border border-slate-200/90 bg-white/85 text-[11px] font-semibold text-slate-600 font-mono-tabular max-w-full truncate"
+                        >
+                          {/^\d+[A-Za-z]?$/.test(selectedArea.rnl2_coluna_a.trim())
+                            ? `Lote ${selectedArea.rnl2_coluna_a.trim()}`
+                            : selectedArea.rnl2_coluna_a.trim()}
+                        </span>
+                      ) : null}
                     </div>
                     <div className="text-base sm:text-lg font-bold text-slate-900 truncate">
                       {selectedLocalizacao} <span className="text-slate-400 font-normal">/</span>{" "}
@@ -2893,6 +2916,18 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                   value={editLinkLocalizacao}
                   onChange={(e) => setEditLinkLocalizacao(e.target.value)}
                   placeholder="Cole link do Maps ou endereço para compartilhar"
+                  className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Lote / Coluna A · RNL2 (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={editRnl2ColunaA}
+                  onChange={(e) => setEditRnl2ColunaA(e.target.value)}
+                  placeholder="Preenchido automaticamente ao importar a RNL2"
                   className="w-full min-h-[48px] rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-sm text-slate-900 focus:bg-white focus:border-[#176b4d] focus:outline-none"
                 />
               </div>

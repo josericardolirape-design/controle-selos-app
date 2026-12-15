@@ -432,6 +432,7 @@ export default function App() {
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   }) => {
     await createLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();
@@ -449,6 +450,7 @@ export default function App() {
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   }) => {
     await editLocalCadastroAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();

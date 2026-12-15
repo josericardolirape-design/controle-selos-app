@@ -262,6 +262,17 @@ export async function checkSupabaseHealthStatus(
       }
     }
 
+    // 3. Verifica coluna rnl2_coluna_a em public.areas
+    const areasColARes = await supabase
+      .from("areas")
+      .select("rnl2_coluna_a")
+      .limit(1);
+    if (areasColARes.error && /rnl2_coluna_a/i.test(areasColARes.error.message)) {
+      base.pendingActions.push(
+        "Coluna rnl2_coluna_a ainda não existe em public.areas no Supabase. Execute o SQL atualizado no SQL Editor.",
+      );
+    }
+
     return base;
   } catch (err) {
     return {

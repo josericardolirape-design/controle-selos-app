@@ -1,6 +1,6 @@
-// Código otimizado do Google Apps Script (v2.14) — compatível 100% com a planilha atual
+// Código otimizado do Google Apps Script (v2.15) — compatível 100% com a planilha atual
 // com reconciliação Supabase -> Planilha Google, atualização/criação automática das abas "Local - ...",
-// laudos PDF no Drive com teste real de gravação, Coluna W, catálogo e quantidades previstas na aba Poligonais.
+// laudos PDF no Drive com teste real de gravação, leitura direta da planilha RNL2 no Drive, Coluna W, catálogo e quantidades previstas na aba Poligonais.
 
 export const OPTIMIZED_APPS_SCRIPT_CODE = `const SELOS_HEADERS = [
   "id",
@@ -290,6 +290,36 @@ function handleRequest_(route, method, params, payload) {
     }
   }
 
+  if (route === "/api/rnl2/list-files") {
+    try {
+      return jsonResponse_(listRnl2FilesInDrive_(payload && payload.query));
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Falha ao listar planilhas RNL2 no Google Drive.",
+          code: error.code || "drive_list_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
+  if (route === "/api/rnl2/read-file") {
+    try {
+      return jsonResponse_(readRnl2FromDrive_(payload && (payload.fileIdOrUrl || payload.fileId || payload.fileUrl)));
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Falha ao ler a planilha RNL2 no Google Drive.",
+          code: error.code || "drive_read_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try {
     lock.waitLock(30000);
@@ -416,11 +446,12 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
     return {
       ok: true,
       mode: "google-sheets",
-      version: "2.14-supabase-local-sync",
+      version: "2.15-supabase-local-sync",
       supportsServicosSelos: true,
       supportsCreateServicoSelo: true,
       supportsDrivePdfUpload: true,
       supportsTestDrive: true,
+      supportsRnl2Drive: true,
       supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
     };
@@ -480,9 +511,10 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       selosTodos: allSelos,
       supportsServicosSelos: true,
       supportsTestDrive: true,
+      supportsRnl2Drive: true,
       supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.14-supabase-local-sync",
+      versaoScript: "2.15-supabase-local-sync",
     };
   }
 
@@ -2514,7 +2546,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
       servicosSelosParserVersion: 5,
-      versaoScript: "2.14-supabase-local-sync",
+      versaoScript: "2.15-supabase-local-sync",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
         supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2568,7 +2600,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
     servicosSelosParserVersion: 5,
-    versaoScript: "2.14-supabase-local-sync",
+    versaoScript: "2.15-supabase-local-sync",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
       supressaoCol: cols.supressaoIdx >= 0 ? columnLetter_(cols.supressaoIdx) : "R",
@@ -2996,7 +3028,7 @@ function testDriveAccess_(checkWrite) {
       writable: Boolean(existing),
       folderFound: Boolean(existing),
       folderName: ROOT_FOLDER_NAME,
-      versaoScript: "2.14-supabase-local-sync",
+      versaoScript: "2.15-supabase-local-sync",
       message: existing
         ? "Leitura do Google Drive autorizada!"
         : "Leitura do Google Drive autorizada (pasta raiz será criada no primeiro envio).",
@@ -3052,7 +3084,7 @@ function testDriveAccess_(checkWrite) {
     writable: true,
     folderFound: true,
     folderName: ROOT_FOLDER_NAME,
-    versaoScript: "2.14-supabase-local-sync",
+    versaoScript: "2.15-supabase-local-sync",
     message: "Google Drive autorizado com leitura, criação de pastas e gravação de PDFs!",
   };
 }
@@ -3195,6 +3227,159 @@ function listSeloPdfsInDrive_() {
     folderUrl: rootFolder.getUrl(),
     totalFiles: collected.length,
     files: collected,
+  };
+}
+
+function extractDriveFileId_(rawInput) {
+  const str = String(rawInput || "").trim();
+  if (!str) return "";
+  const urlMatch = str.match(/\\/(?:d|file\\/d|spreadsheets\\/d)\\/([A-Za-z0-9_-]{15,})/);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  const paramMatch = str.match(/[?&]id=([A-Za-z0-9_-]{15,})/);
+  if (paramMatch && paramMatch[1]) return paramMatch[1];
+  if (/^[A-Za-z0-9_-]{15,}$/.test(str)) return str;
+  return "";
+}
+
+function listRnl2FilesInDrive_(rawQuery) {
+  const customQuery = String(rawQuery || "").replace(/['\\\\]/g, " ").trim();
+  const terms = customQuery
+    ? [customQuery]
+    : ["RNL2", "ACOMPANHAMENTO SELOS", "LOTES"];
+
+  const collected = [];
+  const seenIds = new Set();
+  const MAX_FILES = 30;
+  const ALLOWED_MIMES = new Set([
+    "application/vnd.google-apps.spreadsheet",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel",
+  ]);
+
+  for (const term of terms) {
+    if (collected.length >= MAX_FILES) break;
+    const escaped = term.replace(/'/g, "");
+    if (!escaped) continue;
+    const q = \`trashed = false and title contains '\${escaped}'\`;
+    let iter;
+    try {
+      iter = DriveApp.searchFiles(q);
+    } catch (_searchErr) {
+      continue;
+    }
+    while (iter.hasNext() && collected.length < MAX_FILES) {
+      const f = iter.next();
+      try {
+        if (f.isTrashed()) continue;
+        const fid = f.getId();
+        if (seenIds.has(fid)) continue;
+        const mime = String(f.getMimeType() || "").toLowerCase();
+        const name = String(f.getName() || "");
+        const lowerName = name.toLowerCase();
+        const isSheetOrExcel =
+          ALLOWED_MIMES.has(mime) ||
+          lowerName.endsWith(".xlsx") ||
+          lowerName.endsWith(".xls");
+        if (!isSheetOrExcel) continue;
+        seenIds.add(fid);
+        collected.push({
+          fileId: fid,
+          fileName: name,
+          fileUrl: f.getUrl(),
+          mimeType: mime,
+          isGoogleSheet: mime === "application/vnd.google-apps.spreadsheet",
+          sizeBytes: Number(f.getSize() || 0),
+          updatedAt: f.getLastUpdated() ? f.getLastUpdated().toISOString() : "",
+        });
+      } catch (_err) {
+        // Ignora arquivo inacessível
+      }
+    }
+  }
+
+  collected.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+  return {
+    ok: true,
+    versaoScript: "2.15-supabase-local-sync",
+    files: collected,
+  };
+}
+
+function readRnl2FromDrive_(fileIdOrUrl) {
+  const fileId = extractDriveFileId_(fileIdOrUrl);
+  if (!fileId) {
+    throw apiError_("Informe um link válido ou ID de arquivo do Google Drive.", "invalid_input");
+  }
+
+  let file;
+  try {
+    file = DriveApp.getFileById(fileId);
+  } catch (err) {
+    throw apiError_(
+      (err && err.message) || "Arquivo não encontrado ou sem permissão de acesso no Google Drive.",
+      "drive_read_error",
+    );
+  }
+
+  const mime = String(file.getMimeType() || "").toLowerCase();
+  const fileName = String(file.getName() || "RNL2");
+  const fileUrl = String(file.getUrl() || "");
+
+  if (mime === "application/vnd.google-apps.spreadsheet") {
+    const ss = SpreadsheetApp.openById(fileId);
+    const tz = ss.getSpreadsheetTimeZone() || "America/Recife";
+    const allSheets = ss.getSheets();
+    const r2Sheets = allSheets.filter((s) => /^r2\\s*lote\\s*\\d+/i.test(String(s.getName() || "").trim()));
+    const targetSheets = r2Sheets.length > 0 ? r2Sheets : allSheets.slice(0, 5);
+
+    const sheetsPayload = targetSheets.map((sheet) => {
+      const range = sheet.getDataRange();
+      const rawValues = range ? range.getValues() : [];
+      const matrix = rawValues.map((row) =>
+        row.map((cell) => {
+          if (cell instanceof Date && !Number.isNaN(cell.getTime())) {
+            return Utilities.formatDate(cell, tz, "yyyy-MM-dd");
+          }
+          return cell === null || cell === undefined ? "" : cell;
+        }),
+      );
+      return {
+        name: sheet.getName(),
+        matrix,
+      };
+    });
+
+    return {
+      ok: true,
+      kind: "sheets_matrix",
+      fileId,
+      fileName,
+      fileUrl,
+      mimeType: mime,
+      versaoScript: "2.15-supabase-local-sync",
+      sheets: sheetsPayload,
+    };
+  }
+
+  const sizeBytes = Number(file.getSize() || 0);
+  if (sizeBytes > 16 * 1024 * 1024) {
+    throw apiError_(
+      "O arquivo Excel no Drive excede 16 MB para leitura via Apps Script. Abra-o no Google Planilhas ou selecione o arquivo .xlsx localmente.",
+      "file_too_large",
+    );
+  }
+
+  const bytes = file.getBlob().getBytes();
+  const base64Data = Utilities.base64Encode(bytes);
+  return {
+    ok: true,
+    kind: "excel_base64",
+    fileId,
+    fileName,
+    fileUrl,
+    mimeType: mime,
+    versaoScript: "2.15-supabase-local-sync",
+    base64Data,
   };
 }
 
@@ -3470,7 +3655,7 @@ function reconcileSupabaseAuthority_(spreadsheet, data, payload, _tz) {
 
   return {
     ok: true,
-    versaoScript: "2.14-supabase-local-sync",
+    versaoScript: "2.15-supabase-local-sync",
     stats: {
       areasCreated,
       areasUpdated,

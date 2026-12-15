@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Database,
   FileSpreadsheet,
+  FolderSearch,
   GitCompareArrows,
+  Link2,
   RefreshCw,
   ShieldCheck,
   Trash2,
@@ -15,30 +19,46 @@ import {
 import { getSupabaseClient } from "../../lib/supabaseClient";
 import {
   type AcompanhamentoSyncSummary,
+  type Rnl2ColunaAAreaUpdate,
+  type Rnl2ColunaASyncResult,
   fetchLiveSelosAndAreasFromSupabase,
   loadCommunityAliases,
   saveCommunityAliases,
   syncAcompanhamentoSelosToSupabase,
+  syncRnl2ColunaAToSupabase,
 } from "../../services/acompanhamentoSelosSync";
-import { formatDateBR, normalizeArea } from "../../services/checklistClient";
+import {
+  type DriveRnl2FileEntry,
+  formatDateBR,
+  getStoredGasUrl,
+  listDriveRnl2Files,
+  normalizeArea,
+  readRnl2FromDrive,
+} from "../../services/checklistClient";
 import type { AreaItem, SeloItem } from "../../types/checklist";
 import {
   type AcompanhamentoParseResult,
   type ComunidadeMappingSuggestion,
   type ReconciledAcompanhamentoRow,
   type SeloReconciliationStatus,
+  buildAcompanhamentoFromMatrices,
   buildCommunityMappings,
+  construtorasMatch,
+  parseAcompanhamentoWorkbookBuffer,
   parseAcompanhamentoWorkbookFile,
   reconcileAcompanhamentoSelos,
 } from "../../utils/acompanhamentoSelosBatch";
 
 const PAGE_SIZE = 25;
+const RNL2_DRIVE_LINK_STORAGE_KEY = "rnl2_drive_file_link_v1";
+const RNL2_COLUNA_A_SQL = `ALTER TABLE public.areas\n  ADD COLUMN IF NOT EXISTS rnl2_coluna_a text NOT NULL DEFAULT '';\nNOTIFY pgrst, 'reload schema';`;
 
 interface AcompanhamentoSelosImportTabProps {
   areas: AreaItem[];
   poligonaisPorArea: Record<string, string[]>;
   selosReferencia: SeloItem[];
   isOnline: boolean;
+  gasUrl?: string;
   onBatchSyncComplete?: () => Promise<void> | void;
 }
 
@@ -47,15 +67,30 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   poligonaisPorArea,
   selosReferencia,
   isOnline,
+  gasUrl,
   onBatchSyncComplete,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const activeGasUrl = gasUrl || getStoredGasUrl();
 
   const [isDragging, setIsDragging] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
   const [parsedWorkbook, setParsedWorkbook] = useState<AcompanhamentoParseResult | null>(null);
+
+  const [driveLinkInput, setDriveLinkInput] = useState<string>(() => {
+    try {
+      return localStorage.getItem(RNL2_DRIVE_LINK_STORAGE_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+  const [searchingDrive, setSearchingDrive] = useState(false);
+  const [loadingFromDrive, setLoadingFromDrive] = useState(false);
+  const [driveFiles, setDriveFiles] = useState<DriveRnl2FileEntry[]>([]);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [loadedSourceLabel, setLoadedSourceLabel] = useState<string | null>(null);
 
   const [liveAreas, setLiveAreas] = useState<AreaItem[]>(areas);
   const [livePolysPorArea, setLivePolysPorArea] =
@@ -69,14 +104,24 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   const [selectionOverrides, setSelectionOverrides] = useState<Record<string, boolean>>({});
 
   const [statusFilter, setStatusFilter] = useState<
-    "para_enviar" | "novo_no_app" | "complemento_conclusao" | "revisar" | "divergente" | "igual_app" | "todos"
-  >("para_enviar");
+    | "todos"
+    | "para_enviar"
+    | "novo_no_app"
+    | "complemento_conclusao"
+    | "sem_poligonal"
+    | "revisar"
+    | "divergente"
+    | "igual_app"
+  >("todos");
   const [searchText, setSearchText] = useState("");
   const [page, setPage] = useState(1);
 
   const [syncing, setSyncing] = useState(false);
+  const [savingColunaA, setSavingColunaA] = useState(false);
   const [syncProgressText, setSyncProgressText] = useState("");
   const [syncSummary, setSyncSummary] = useState<AcompanhamentoSyncSummary | null>(null);
+  const [colunaASyncResult, setColunaASyncResult] = useState<Rnl2ColunaASyncResult | null>(null);
+  const [copiedColASql, setCopiedColASql] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -128,6 +173,46 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     }
   }, [areas, isOnline, poligonaisPorArea, selosReferencia, supabase]);
 
+  const applyParsedWorkbook = useCallback(
+    async (
+      parsed: AcompanhamentoParseResult,
+      aliases: Record<string, string>,
+      liveBase: { areas: AreaItem[]; poligonaisPorArea: Record<string, string[]>; selos: SeloItem[] },
+      sourceLabel: string,
+    ) => {
+      setSavedAliases(aliases);
+      setLoadedSourceLabel(sourceLabel);
+
+      if (parsed.rows.length === 0) {
+        setParsedWorkbook(parsed);
+        setParseError(
+          "Nenhum selo com Data de Início ou Data de Conclusão preenchida foi encontrado nas abas R2 LOTE.",
+        );
+        return;
+      }
+
+      const mappings = buildCommunityMappings({
+        rows: parsed.rows,
+        areas: liveBase.areas,
+        savedAliases: aliases,
+        colunaAByComunidadeKey: parsed.colunaAByComunidadeKey,
+        colunaAByPairKey: parsed.colunaAByPairKey,
+      });
+
+      const nextMap: Record<string, string | null> = {};
+      for (const m of mappings) {
+        nextMap[m.mappingKey] = m.mappedAreaName;
+        if (m.mappingKey === m.comunidadeKey) {
+          nextMap[m.comunidadeKey] = m.mappedAreaName;
+        }
+      }
+
+      setCommunityMap(nextMap);
+      setParsedWorkbook(parsed);
+    },
+    [],
+  );
+
   const handleFileSelected = useCallback(
     async (file: File) => {
       const lower = file.name.toLowerCase();
@@ -138,7 +223,9 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
 
       setLoadingFile(true);
       setParseError(null);
+      setDriveError(null);
       setSyncSummary(null);
+      setColunaASyncResult(null);
       setSyncError(null);
       setSelectionOverrides({});
       setPolyOverrideByRowKey({});
@@ -150,30 +237,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
           loadCommunityAliases(),
           refreshLiveBase(),
         ]);
-
-        setSavedAliases(aliases);
-
-        if (parsed.rows.length === 0) {
-          setParsedWorkbook(parsed);
-          setParseError(
-            "Nenhum selo com Data de Início ou Data de Conclusão preenchida foi encontrado nas abas R2 LOTE.",
-          );
-          return;
-        }
-
-        const mappings = buildCommunityMappings({
-          rows: parsed.rows,
-          areas: liveBase.areas,
-          savedAliases: aliases,
-        });
-
-        const nextMap: Record<string, string | null> = {};
-        for (const m of mappings) {
-          nextMap[m.comunidadeKey] = m.mappedAreaName;
-        }
-
-        setCommunityMap(nextMap);
-        setParsedWorkbook(parsed);
+        await applyParsedWorkbook(parsed, aliases, liveBase, `Arquivo local: ${file.name}`);
       } catch (err) {
         setParseError(
           err instanceof Error ? err.message : "Não foi possível ler a planilha de acompanhamento.",
@@ -182,8 +246,111 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
         setLoadingFile(false);
       }
     },
-    [refreshLiveBase],
+    [applyParsedWorkbook, refreshLiveBase],
   );
+
+  const handleSearchDriveRnl2 = async () => {
+    if (!isOnline) {
+      setDriveError("Conecte-se à internet para buscar arquivos no Google Drive.");
+      return;
+    }
+    setSearchingDrive(true);
+    setDriveError(null);
+    try {
+      const res = await listDriveRnl2Files("", activeGasUrl);
+      setDriveFiles(res.files || []);
+      if (!res.files || res.files.length === 0) {
+        setDriveError(
+          "Nenhuma planilha com 'RNL2', 'ACOMPANHAMENTO SELOS' ou 'LOTES' foi encontrada no seu Google Drive. Cole o link direto do arquivo acima.",
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (/opera[çc][aã]o n[aã]o dispon[ií]vel|not_found|route_not_found/i.test(msg)) {
+        setDriveError(
+          "A URL atual do Apps Script ainda não tem a leitura da RNL2 no Drive (v2.15). Atualize o script na aba Sync > Google Sheets & Apps Script e publique uma Nova versão.",
+        );
+      } else {
+        setDriveError(msg || "Falha ao listar planilhas RNL2 no Google Drive.");
+      }
+    } finally {
+      setSearchingDrive(false);
+    }
+  };
+
+  const handleLoadFromDrive = async (targetLinkOrId?: string) => {
+    const target = String(targetLinkOrId ?? driveLinkInput).trim();
+    if (!target) {
+      setDriveError("Cole o link ou ID da planilha RNL2 no Google Drive ou selecione na busca.");
+      return;
+    }
+    if (!isOnline) {
+      setDriveError("Conecte-se à internet para ler a planilha do Google Drive.");
+      return;
+    }
+
+    setLoadingFromDrive(true);
+    setParseError(null);
+    setDriveError(null);
+    setSyncSummary(null);
+    setColunaASyncResult(null);
+    setSyncError(null);
+    setSelectionOverrides({});
+    setPolyOverrideByRowKey({});
+    setPage(1);
+
+    try {
+      const cleanUrlToSave = target;
+      setDriveLinkInput(cleanUrlToSave);
+      try {
+        localStorage.setItem(RNL2_DRIVE_LINK_STORAGE_KEY, cleanUrlToSave);
+      } catch {
+        // ignore storage errors
+      }
+
+      const [driveRes, aliases, liveBase] = await Promise.all([
+        readRnl2FromDrive(target, activeGasUrl),
+        loadCommunityAliases(),
+        refreshLiveBase(),
+      ]);
+
+      if (driveRes.fileUrl) {
+        setDriveLinkInput(driveRes.fileUrl);
+        try {
+          localStorage.setItem(RNL2_DRIVE_LINK_STORAGE_KEY, driveRes.fileUrl);
+        } catch {
+          // ignore
+        }
+      }
+
+      const parsed =
+        driveRes.kind === "sheets_matrix"
+          ? buildAcompanhamentoFromMatrices(driveRes.fileName, driveRes.sheets || [])
+          : await parseAcompanhamentoWorkbookBuffer(
+              driveRes.fileName,
+              driveRes.base64Data || "",
+              "base64",
+            );
+
+      await applyParsedWorkbook(
+        parsed,
+        aliases,
+        liveBase,
+        `Google Drive: ${driveRes.fileName}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || "");
+      if (/opera[çc][aã]o n[aã]o dispon[ií]vel|not_found|route_not_found/i.test(msg)) {
+        setDriveError(
+          "O Apps Script implantado ainda não suporta leitura direta da RNL2 (v2.15). Vá na aba Sync > Google Sheets & Apps Script, copie a v2.15 e publique uma Nova versão.",
+        );
+      } else {
+        setDriveError(msg || "Não foi possível ler a planilha RNL2 do Google Drive.");
+      }
+    } finally {
+      setLoadingFromDrive(false);
+    }
+  };
 
   const communitySuggestions: ComunidadeMappingSuggestion[] = useMemo(() => {
     if (!parsedWorkbook) return [];
@@ -191,13 +358,58 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       rows: parsedWorkbook.rows,
       areas: liveAreas,
       savedAliases,
+      colunaAByComunidadeKey: parsedWorkbook.colunaAByComunidadeKey,
+      colunaAByPairKey: parsedWorkbook.colunaAByPairKey,
     });
     return base.map((item) => ({
       ...item,
       mappedAreaName:
-        item.comunidadeKey in communityMap ? communityMap[item.comunidadeKey] : item.mappedAreaName,
+        item.mappingKey in communityMap
+          ? communityMap[item.mappingKey]
+          : item.comunidadeKey in communityMap
+            ? communityMap[item.comunidadeKey]
+            : item.mappedAreaName,
     }));
   }, [communityMap, liveAreas, parsedWorkbook, savedAliases]);
+
+  const pendingColunaAUpdates: Rnl2ColunaAAreaUpdate[] = useMemo(() => {
+    if (!parsedWorkbook) return [];
+    const areasByNorm = new Map<string, AreaItem[]>();
+    for (const a of liveAreas) {
+      const k = normalizeArea(a.nome);
+      const list = areasByNorm.get(k) || [];
+      list.push(a);
+      areasByNorm.set(k, list);
+    }
+
+    // Cruzamento Construtora + Localização define o Lote (Coluna A) de cada área oficial
+    const chosenByAreaId = new Map<
+      string,
+      { area: AreaItem; colunaA: string; compMatched: boolean }
+    >();
+
+    for (const item of communitySuggestions) {
+      if (!item.mappedAreaName || !item.colunaAPlanilha) continue;
+      const candidates = areasByNorm.get(normalizeArea(item.mappedAreaName)) || [];
+      if (candidates.length === 0) continue;
+      const matchedByComp = candidates.find((a) =>
+        construtorasMatch(item.construtoraPlanilha, a.construtora),
+      );
+      const area = matchedByComp || candidates[0];
+      const compMatched = Boolean(matchedByComp);
+
+      const prev = chosenByAreaId.get(area.id);
+      if (!prev || (!prev.compMatched && compMatched)) {
+        chosenByAreaId.set(area.id, { area, colunaA: item.colunaAPlanilha, compMatched });
+      }
+    }
+
+    return Array.from(chosenByAreaId.values()).map(({ area, colunaA }) => ({
+      areaId: area.id,
+      areaName: area.nome,
+      colunaA,
+    }));
+  }, [communitySuggestions, liveAreas, parsedWorkbook]);
 
   const reconciledRows: ReconciledAcompanhamentoRow[] = useMemo(() => {
     if (!parsedWorkbook) return [];
@@ -215,13 +427,22 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
         row.reconciliationStatus === "divergente_app_prevalece" ||
         row.reconciliationStatus === "igual_app" ||
         row.reconciliationStatus === "ambiguo_poligonal" ||
-        row.reconciliationStatus === "sem_comunidade"
+        row.reconciliationStatus === "sem_comunidade" ||
+        row.reconciliationStatus === "sem_poligonal"
           ? false
           : row.rowKey in selectionOverrides
             ? selectionOverrides[row.rowKey]
             : row.selectedForSync,
     }));
-  }, [communityMap, liveAreas, livePolysPorArea, liveSelos, parsedWorkbook, polyOverrideByRowKey, selectionOverrides]);
+  }, [
+    communityMap,
+    liveAreas,
+    livePolysPorArea,
+    liveSelos,
+    parsedWorkbook,
+    polyOverrideByRowKey,
+    selectionOverrides,
+  ]);
 
   const counts = useMemo(() => {
     let paraEnviar = 0;
@@ -229,6 +450,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     let complementos = 0;
     let divergentes = 0;
     let iguais = 0;
+    let semPoligonal = 0;
     let revisar = 0;
     let poligonalCorrigida = 0;
 
@@ -239,24 +461,38 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       else if (r.reconciliationStatus === "complemento_conclusao") complementos += 1;
       else if (r.reconciliationStatus === "divergente_app_prevalece") divergentes += 1;
       else if (r.reconciliationStatus === "igual_app") iguais += 1;
-      else revisar += 1;
+      else if (r.reconciliationStatus === "sem_poligonal") {
+        semPoligonal += 1;
+        revisar += 1;
+      } else {
+        revisar += 1;
+      }
     }
 
-    return { paraEnviar, novos, complementos, divergentes, iguais, revisar, poligonalCorrigida };
+    return {
+      paraEnviar,
+      novos,
+      complementos,
+      divergentes,
+      iguais,
+      semPoligonal,
+      revisar,
+      poligonalCorrigida,
+    };
   }, [reconciledRows]);
 
-  const handleChangeCommunityAlias = async (comunidadeKey: string, areaName: string) => {
+  const handleChangeCommunityAlias = async (mappingKey: string, areaName: string) => {
     const chosen = areaName || null;
     setCommunityMap((prev) => ({
       ...prev,
-      [comunidadeKey]: chosen,
+      [mappingKey]: chosen,
     }));
 
     const nextAliases = { ...savedAliases };
     if (chosen) {
-      nextAliases[comunidadeKey] = chosen;
+      nextAliases[mappingKey] = chosen;
     } else {
-      delete nextAliases[comunidadeKey];
+      delete nextAliases[mappingKey];
     }
     setSavedAliases(nextAliases);
     await saveCommunityAliases(nextAliases);
@@ -275,6 +511,39 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     });
   };
 
+  const handleToggleBulkNovos = (checked: boolean) => {
+    setSelectionOverrides((prev) => {
+      const next = { ...prev };
+      for (const r of reconciledRows) {
+        if (r.reconciliationStatus === "novo_no_app" && r.mappedAreaId && r.poligonalFinal) {
+          next[r.rowKey] = checked;
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSaveColunaAOnly = async () => {
+    if (pendingColunaAUpdates.length === 0) return;
+    setSavingColunaA(true);
+    setSyncError(null);
+    setColunaASyncResult(null);
+    try {
+      const res = await syncRnl2ColunaAToSupabase({
+        supabase: isOnline ? supabase : null,
+        updates: pendingColunaAUpdates,
+      });
+      setColunaASyncResult(res);
+      await Promise.all([refreshLiveBase(), Promise.resolve(onBatchSyncComplete?.())]);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : "Erro ao salvar Coluna A das áreas.",
+      );
+    } finally {
+      setSavingColunaA(false);
+    }
+  };
+
   const handleSyncSelected = async () => {
     if (!supabase) {
       setSyncError("Supabase não está configurado neste ambiente.");
@@ -284,17 +553,19 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setSyncError("Conecte-se à internet para sincronizar os selos no Supabase.");
       return;
     }
-    if (counts.paraEnviar === 0) return;
+    if (counts.paraEnviar === 0 && pendingColunaAUpdates.length === 0) return;
 
     setSyncing(true);
     setSyncError(null);
     setSyncSummary(null);
+    setColunaASyncResult(null);
     setSyncProgressText("Iniciando sincronização...");
 
     try {
       const result = await syncAcompanhamentoSelosToSupabase({
         supabase,
         rows: reconciledRows,
+        colunaAUpdates: pendingColunaAUpdates,
         onProgress: ({ label }) => setSyncProgressText(label),
       });
       setSyncSummary(result);
@@ -313,10 +584,22 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     }
   };
 
+  const handleCopyColASql = async () => {
+    try {
+      await navigator.clipboard.writeText(RNL2_COLUNA_A_SQL);
+      setCopiedColASql(true);
+      window.setTimeout(() => setCopiedColASql(false), 2500);
+    } catch {
+      setCopiedColASql(false);
+    }
+  };
+
   const handleReset = () => {
     setParsedWorkbook(null);
+    setLoadedSourceLabel(null);
     setParseError(null);
     setSyncSummary(null);
+    setColunaASyncResult(null);
     setSyncError(null);
     setCommunityMap({});
     setPolyOverrideByRowKey({});
@@ -337,10 +620,14 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       ) {
         return false;
       }
+      if (statusFilter === "sem_poligonal" && r.reconciliationStatus !== "sem_poligonal") {
+        return false;
+      }
       if (
         statusFilter === "revisar" &&
         r.reconciliationStatus !== "ambiguo_poligonal" &&
-        r.reconciliationStatus !== "sem_comunidade"
+        r.reconciliationStatus !== "sem_comunidade" &&
+        r.reconciliationStatus !== "sem_poligonal"
       ) {
         return false;
       }
@@ -353,6 +640,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       const hay = normalizeArea(
         [
           r.selo,
+          r.colunaA,
           r.comunidadePlanilha,
           r.mappedAreaName || "",
           r.construtora,
@@ -384,13 +672,13 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       case "novo_no_app":
         return (
           <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]">
-            Novo no app
+            Novo (referência)
           </span>
         );
       case "complemento_conclusao":
         return (
           <span className="inline-flex px-2 py-0.5 rounded-md bg-violet-50 border border-violet-200 text-[#5b21b6] font-bold text-[11px]">
-            Complemento conclusão
+            Completa data vazia
           </span>
         );
       case "divergente_app_prevalece":
@@ -403,6 +691,12 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
         return (
           <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-600 font-bold text-[11px]">
             Já idêntico
+          </span>
+        );
+      case "sem_poligonal":
+        return (
+          <span className="inline-flex px-2 py-0.5 rounded-md bg-red-50 border border-red-200 text-red-800 font-bold text-[11px]">
+            Sem poligonal
           </span>
         );
       case "ambiguo_poligonal":
@@ -422,32 +716,114 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
 
   return (
     <div className="space-y-4">
-      {/* 1. Card de Upload */}
+      {/* 1. Card de Leitura (Google Drive direto ou Upload local) */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
               <GitCompareArrows className="w-5 h-5 text-[#5b21b6] shrink-0" />
-              <span>Acompanhamento de Selos (RNL2 · Abas R2 LOTE)</span>
+              <span>Acompanhamento de Selos (RNL2 · Referência e Complemento)</span>
             </h2>
-            <p className="text-xs text-slate-600 mt-1">
-              Modo <strong>Descoberta e Complemento</strong>: lê as abas{" "}
-              <strong>R2 LOTE 1, R2 LOTE 2...</strong> para localizar novos selos com datas e
-              preencher conclusões vazias. Os dados e datas do{" "}
-              <strong>Aplicativo (campo), Supabase e Planilha Google oficial sempre prevalecem</strong>{" "}
-              — selos com datas conflitantes são bloqueados automaticamente contra sobrescrita.
+            <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+              Modo <strong>Referência Segura</strong>: lê as abas{" "}
+              <strong>R2 LOTE 1, R2 LOTE 2...</strong> (direto do{" "}
+              <strong>Google Drive</strong> ou arquivo local), captura a{" "}
+              <strong>Coluna A</strong> das áreas e compara com o aplicativo.{" "}
+              <strong>Nenhum selo novo é criado sozinho</strong>,{" "}
+              <strong>nenhuma poligonal vazia é preenchida no chute</strong> e as datas do{" "}
+              <strong>Aplicativo / Supabase sempre prevalecem</strong>.
             </p>
           </div>
           {parsedWorkbook && (
             <button
               type="button"
               onClick={handleReset}
-              disabled={syncing || loadingFile}
+              disabled={syncing || loadingFile || loadingFromDrive}
               className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-1.5"
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>Trocar planilha</span>
+              <span>Limpar / trocar</span>
             </button>
+          )}
+        </div>
+
+        {/* Leitura direta do Google Drive */}
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+              <Link2 className="w-4 h-4 text-[#176b4d] shrink-0" />
+              <span>Ler RNL2 direto do Google Drive (sem baixar arquivo)</span>
+            </div>
+            {loadedSourceLabel && (
+              <span className="text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                {loadedSourceLabel}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={driveLinkInput}
+              onChange={(e) => setDriveLinkInput(e.target.value)}
+              placeholder="Cole o link da RNL2 no Google Drive / Sheets ou ID do arquivo..."
+              className="flex-1 min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 focus:border-[#176b4d] focus:outline-none"
+            />
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={loadingFromDrive || !isOnline || !driveLinkInput.trim()}
+                onClick={() => void handleLoadFromDrive()}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-55 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingFromDrive ? "animate-spin" : ""}`} />
+                <span>{loadingFromDrive ? "Lendo Drive..." : "Carregar do Drive"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={searchingDrive || loadingFromDrive || !isOnline}
+                onClick={() => void handleSearchDriveRnl2()}
+                className="min-h-[42px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-55 text-slate-800 text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <FolderSearch className="w-3.5 h-3.5 text-[#5b21b6]" />
+                <span>{searchingDrive ? "Buscando..." : "Buscar RNL2 no Drive"}</span>
+              </button>
+            </div>
+          </div>
+
+          {driveFiles.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100 max-h-48 overflow-y-auto">
+              {driveFiles.map((f) => (
+                <div
+                  key={f.fileId}
+                  className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-slate-50"
+                >
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-900 truncate">{f.fileName}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {f.isGoogleSheet ? "Google Planilhas" : "Excel (.xlsx)"}
+                      {f.updatedAt
+                        ? ` · Atualizado ${new Date(f.updatedAt).toLocaleDateString("pt-BR")}`
+                        : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={loadingFromDrive}
+                    onClick={() => void handleLoadFromDrive(f.fileUrl || f.fileId)}
+                    className="min-h-[32px] px-3 py-1 rounded-lg bg-[#5b21b6] hover:bg-[#4c1d95] text-white text-[11px] font-bold shrink-0"
+                  >
+                    Carregar esta
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {driveError && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 font-medium">
+              {driveError}
+            </div>
           )}
         </div>
 
@@ -474,20 +850,20 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             const file = e.dataTransfer.files?.[0];
             if (file) void handleFileSelected(file);
           }}
-          className={`rounded-2xl border-2 border-dashed p-6 text-center transition-colors space-y-3 ${
+          className={`rounded-2xl border-2 border-dashed p-5 text-center transition-colors space-y-2.5 ${
             isDragging
               ? "border-[#5b21b6] bg-violet-50/70"
               : "border-slate-300 bg-slate-50/60 hover:border-slate-400"
           }`}
         >
-          <div className="w-12 h-12 rounded-2xl bg-violet-100 text-[#5b21b6] flex items-center justify-center mx-auto">
-            <UploadCloud className="w-6 h-6" />
+          <div className="w-10 h-10 rounded-xl bg-violet-100 text-[#5b21b6] flex items-center justify-center mx-auto">
+            <UploadCloud className="w-5 h-5" />
           </div>
-          <div className="space-y-1">
+          <div className="space-y-0.5">
             <p className="text-sm font-bold text-slate-900">
               {loadingFile
                 ? "Lendo abas R2 LOTE e comparando com o aplicativo..."
-                : "Selecione ou arraste a planilha RNL2 - LOTES - ACOMPANHAMENTO SELOS (.xlsx)"}
+                : "Ou selecione/arraste a planilha RNL2 - LOTES (.xlsx) do computador"}
             </p>
             <p className="text-xs text-slate-500">
               Funciona com qualquer número de versão no nome do arquivo: (1), (2), (4), (5)...
@@ -496,12 +872,12 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
           <div className="pt-1">
             <button
               type="button"
-              disabled={loadingFile || syncing}
+              disabled={loadingFile || loadingFromDrive || syncing}
               onClick={() => fileInputRef.current?.click()}
-              className="min-h-[42px] px-4 py-2 rounded-xl bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-2"
+              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-2"
             >
               <FileSpreadsheet className="w-4 h-4" />
-              <span>{loadingFile ? "Processando..." : "Selecionar planilha (.xlsx)"}</span>
+              <span>{loadingFile ? "Processando..." : "Selecionar arquivo (.xlsx)"}</span>
             </button>
           </div>
         </div>
@@ -518,6 +894,35 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
           </div>
         )}
 
+        {colunaASyncResult && (
+          <div
+            className={`rounded-2xl border p-3.5 text-xs space-y-2 ${
+              colunaASyncResult.missingColumn
+                ? "border-amber-300 bg-amber-50 text-amber-950"
+                : "border-emerald-300 bg-emerald-50/85 text-emerald-950"
+            }`}
+          >
+            <p className="font-bold">
+              {colunaASyncResult.missingColumn
+                ? `Coluna A salva localmente em ${colunaASyncResult.updatedLocalCount} área(s), mas falta criar a coluna no Supabase.`
+                : `Coluna A salva no Supabase para ${colunaASyncResult.updatedRemoteCount} área(s)!`}
+            </p>
+            {colunaASyncResult.warning && <p>{colunaASyncResult.warning}</p>}
+            {colunaASyncResult.missingColumn && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyColASql()}
+                  className="min-h-[32px] px-3 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                >
+                  {copiedColASql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedColASql ? "SQL copiado!" : "Copiar SQL da Coluna A"}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {syncSummary && (
           <div className="rounded-2xl border border-emerald-300 bg-emerald-50/85 p-4 flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
@@ -527,7 +932,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
               </p>
               <p>
                 <strong>{syncSummary.createdCount}</strong> novos selos gravados ·{" "}
-                <strong>{syncSummary.updatedCount}</strong> selos atualizados
+                <strong>{syncSummary.updatedCount}</strong> selos atualizados ·{" "}
+                <strong>{syncSummary.areasColunaAUpdatedCount}</strong> áreas com Coluna A salva
                 {syncSummary.skippedDuplicateCount > 0 &&
                   ` · ${syncSummary.skippedDuplicateCount} duplicados ignorados`}
                 .
@@ -537,29 +943,47 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
         )}
       </section>
 
-      {/* 2. Vínculo de Comunidades ("De-Para") */}
+      {/* 2. Vínculo de Comunidades ("De-Para") + Coluna A */}
       {parsedWorkbook && parsedWorkbook.rows.length > 0 && (
         <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-sm space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                Vínculo de Comunidades (Planilha ↔ Área oficial do Aplicativo)
+                Vínculo de Comunidades e Coluna A (Planilha ↔ Área oficial)
               </h3>
               <p className="text-xs text-slate-500">
-                Os vínculos escolhidos ficam salvos para as próximas planilhas. Quem prevalece é
-                sempre o nome oficial do aplicativo.
+                A Coluna A da RNL2 é guardada na área e exibida discretamente ao lado da empresa no
+                Checklist.
               </p>
             </div>
-            <span className="text-[11px] font-semibold text-slate-500">
-              Abas lidas: {parsedWorkbook.sheetsRead.join(", ")} ·{" "}
-              {parsedWorkbook.skippedNoDatesCount} sem datas ignorados
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold text-slate-500">
+                Abas lidas: {parsedWorkbook.sheetsRead.join(", ")} ·{" "}
+                {parsedWorkbook.skippedNoDatesCount} sem datas ignorados
+              </span>
+              {pendingColunaAUpdates.length > 0 && (
+                <button
+                  type="button"
+                  disabled={savingColunaA || syncing}
+                  onClick={() => void handleSaveColunaAOnly()}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-55 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  <span>
+                    {savingColunaA
+                      ? "Salvando Coluna A..."
+                      : `Salvar Coluna A (${pendingColunaAUpdates.length} áreas)`}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-slate-200">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                  <th className="px-3 py-2">Coluna A</th>
                   <th className="px-3 py-2">Comunidade na Planilha</th>
                   <th className="px-3 py-2">Construtora</th>
                   <th className="px-3 py-2 text-right">Selos c/ data</th>
@@ -568,58 +992,70 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {communitySuggestions.map((item) => (
-                  <tr key={item.comunidadeKey} className="hover:bg-slate-50/70">
-                    <td className="px-3 py-2 font-semibold text-slate-900">
-                      {item.comunidadePlanilha}
-                    </td>
-                    <td className="px-3 py-2 text-slate-600">{item.construtoraPlanilha || "—"}</td>
-                    <td className="px-3 py-2 text-right font-mono-tabular font-bold text-slate-800">
-                      {item.rowCount}
-                    </td>
-                    <td className="px-3 py-2 whitespace-nowrap">
-                      {item.mappedAreaName ? (
-                        item.confidence === "exato" ? (
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
-                            Exato
-                          </span>
-                        ) : item.confidence === "alias_salvo" ? (
-                          <span className="px-2 py-0.5 rounded bg-violet-50 border border-violet-200 text-[#5b21b6] text-[11px] font-bold">
-                            Salvo
-                          </span>
+                {communitySuggestions.map((item) => {
+                  const mappedNorm = item.mappedAreaName ? normalizeArea(item.mappedAreaName) : "";
+                  const mappedPolys = mappedNorm ? livePolysPorArea[mappedNorm] || [] : [];
+                  return (
+                    <tr key={item.mappingKey} className="hover:bg-slate-50/70">
+                      <td className="px-3 py-2 font-mono-tabular font-semibold text-slate-700 whitespace-nowrap">
+                        {item.colunaAPlanilha || "—"}
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-slate-900">
+                        {item.comunidadePlanilha}
+                      </td>
+                      <td className="px-3 py-2 text-slate-600">{item.construtoraPlanilha || "—"}</td>
+                      <td className="px-3 py-2 text-right font-mono-tabular font-bold text-slate-800">
+                        {item.rowCount}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {item.mappedAreaName ? (
+                          item.confidence === "exato" ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
+                              Exato
+                            </span>
+                          ) : item.confidence === "alias_salvo" ? (
+                            <span className="px-2 py-0.5 rounded bg-violet-50 border border-violet-200 text-[#5b21b6] text-[11px] font-bold">
+                              Salvo
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-bold">
+                              Sugerido ({Math.round(item.score * 100)}%)
+                            </span>
+                          )
                         ) : (
-                          <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-bold">
-                            Sugerido ({Math.round(item.score * 100)}%)
+                          <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-800 text-[11px] font-bold">
+                            Escolher área
                           </span>
-                        )
-                      ) : (
-                        <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-800 text-[11px] font-bold">
-                          Escolher área
-                        </span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2 min-w-[240px]">
-                      <select
-                        value={item.mappedAreaName || ""}
-                        onChange={(e) =>
-                          void handleChangeCommunityAlias(item.comunidadeKey, e.target.value)
-                        }
-                        className={`w-full min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium ${
-                          item.mappedAreaName
-                            ? "border-slate-300 bg-white text-slate-900"
-                            : "border-red-300 bg-red-50 text-red-900"
-                        }`}
-                      >
-                        <option value="">-- Ignorar / Não vincular --</option>
-                        {sortedAreas.map((area) => (
-                          <option key={area.id} value={area.nome}>
-                            {area.nome} ({area.construtora})
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                  </tr>
-                ))}
+                        )}
+                      </td>
+                      <td className="px-3 py-2 min-w-[240px] space-y-1">
+                        <select
+                          value={item.mappedAreaName || ""}
+                          onChange={(e) =>
+                            void handleChangeCommunityAlias(item.mappingKey, e.target.value)
+                          }
+                          className={`w-full min-h-[36px] px-2.5 py-1 rounded-lg border text-xs font-medium ${
+                            item.mappedAreaName
+                              ? "border-slate-300 bg-white text-slate-900"
+                              : "border-red-300 bg-red-50 text-red-900"
+                          }`}
+                        >
+                          <option value="">-- Ignorar / Não vincular --</option>
+                          {sortedAreas.map((area) => (
+                            <option key={area.id} value={area.nome}>
+                              {area.nome} ({area.construtora})
+                            </option>
+                          ))}
+                        </select>
+                        {mappedPolys.length > 0 && (
+                          <div className="text-[10px] text-slate-500 truncate">
+                            Implantada: {mappedPolys.join(", ")}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -656,7 +1092,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             <div className="rounded-xl border border-emerald-200 bg-emerald-50/75 px-3 py-2">
               <span className="text-[11px] font-semibold text-emerald-800 block">
-                Novos no app
+                Novos (referência)
               </span>
               <span className="text-base font-extrabold text-emerald-950 font-mono-tabular">
                 {counts.novos}
@@ -664,7 +1100,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             </div>
             <div className="rounded-xl border border-violet-200 bg-violet-50/75 px-3 py-2">
               <span className="text-[11px] font-semibold text-[#5b21b6] block">
-                Complementos fim
+                Completam datas
               </span>
               <span className="text-base font-extrabold text-slate-900 font-mono-tabular">
                 {counts.complementos}
@@ -688,7 +1124,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             </div>
             <div className="rounded-xl border border-red-200 bg-red-50/75 px-3 py-2">
               <span className="text-[11px] font-semibold text-red-800 block">
-                Para revisar
+                Sem poligonal / revisar
               </span>
               <span className="text-base font-extrabold text-red-950 font-mono-tabular">
                 {counts.revisar}
@@ -696,7 +1132,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             </div>
             <div className="rounded-xl border border-emerald-300 bg-emerald-100/70 px-3 py-2">
               <span className="text-[11px] font-bold text-emerald-900 block">
-                Marcados p/ envio
+                Aprovados p/ envio
               </span>
               <span className="text-base font-extrabold text-emerald-950 font-mono-tabular">
                 {counts.paraEnviar}
@@ -704,14 +1140,55 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             </div>
           </div>
 
+          {counts.semPoligonal > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 flex items-start gap-2 text-xs text-amber-950">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <span>
+                <strong>{counts.semPoligonal}</strong> linha(s) da RNL2 estão{" "}
+                <strong>sem poligonal</strong> definida e não existiam no aplicativo. Por segurança,
+                nenhuma poligonal foi inventada — filtre por <strong>Sem poligonal</strong> para
+                definir manualmente se precisar importar.
+              </span>
+            </div>
+          )}
+
+          {counts.novos > 0 && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
+              <div className="flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#176b4d] shrink-0 mt-0.5" />
+                <span>
+                  A RNL2 está em modo <strong>Referência Segura</strong>: os{" "}
+                  <strong>{counts.novos}</strong> selos que ainda não existem no app vêm{" "}
+                  <strong>desmarcados</strong> para você revisar e aprovar só o que desejar.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleBulkNovos(true)}
+                  className="px-2.5 py-1 rounded-lg bg-[#176b4d] text-white font-bold"
+                >
+                  Aprovar novos ({counts.novos})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleToggleBulkNovos(false)}
+                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold"
+                >
+                  Desmarcar
+                </button>
+              </div>
+            </div>
+          )}
+
           {counts.complementos > 0 && (
             <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-800">
               <div className="flex items-start gap-2">
                 <ShieldCheck className="w-4 h-4 text-[#5b21b6] shrink-0 mt-0.5" />
                 <span>
-                  Existem <strong>{counts.complementos}</strong> selos em andamento no app que já
-                  possuem <strong>Data de Conclusão</strong> na planilha. Por segurança (app
-                  prevalece), eles vêm desmarcados.
+                  Existem <strong>{counts.complementos}</strong> selos no app com{" "}
+                  <strong>data vazia</strong> (início ou conclusão) que já está preenchida na
+                  planilha. Por segurança (app prevalece), eles vêm desmarcados.
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -743,8 +1220,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                   setSearchText(e.target.value);
                   setPage(1);
                 }}
-                placeholder="Filtrar selo, comunidade ou aba..."
-                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 text-xs text-slate-900 focus:border-[#5b21b6] focus:outline-none w-56"
+                placeholder="Filtrar selo, coluna A, comunidade ou aba..."
+                className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 text-xs text-slate-900 focus:border-[#5b21b6] focus:outline-none w-60"
               />
               <select
                 value={statusFilter}
@@ -754,21 +1231,27 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                 }}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800"
               >
-                <option value="para_enviar">Marcados p/ envio ({counts.paraEnviar})</option>
-                <option value="novo_no_app">Novos no app ({counts.novos})</option>
+                <option value="todos">Todos ({reconciledRows.length})</option>
+                <option value="para_enviar">Aprovados p/ envio ({counts.paraEnviar})</option>
+                <option value="novo_no_app">Novos na RNL2 ({counts.novos})</option>
                 <option value="complemento_conclusao">
-                  Complementos conclusão ({counts.complementos})
+                  Completam datas ({counts.complementos})
                 </option>
+                <option value="sem_poligonal">Sem poligonal ({counts.semPoligonal})</option>
                 <option value="revisar">Para revisar ({counts.revisar})</option>
                 <option value="divergente">Divergentes · App prevalece ({counts.divergentes})</option>
                 <option value="igual_app">Já idênticos ({counts.iguais})</option>
-                <option value="todos">Todos ({reconciledRows.length})</option>
               </select>
             </div>
 
             <button
               type="button"
-              disabled={counts.paraEnviar === 0 || !isOnline || !supabase || syncing}
+              disabled={
+                (counts.paraEnviar === 0 && pendingColunaAUpdates.length === 0) ||
+                !isOnline ||
+                !supabase ||
+                syncing
+              }
               onClick={() => void handleSyncSelected()}
               className="min-h-[44px] px-5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center gap-2 shadow-sm"
             >
@@ -776,7 +1259,9 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
               <span>
                 {syncing
                   ? syncProgressText || "Sincronizando..."
-                  : `Sincronizar ${counts.paraEnviar} selos no Supabase`}
+                  : counts.paraEnviar > 0
+                    ? `Enviar ${counts.paraEnviar} selos aprovados`
+                    : `Salvar Coluna A (${pendingColunaAUpdates.length} áreas)`}
               </span>
             </button>
           </div>
@@ -806,8 +1291,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                   pagedRows.map((row) => {
                     const canSelect =
                       Boolean(row.mappedAreaId) &&
+                      Boolean(row.poligonalFinal) &&
                       (row.reconciliationStatus === "novo_no_app" ||
                         row.reconciliationStatus === "complemento_conclusao");
+                    const areaNorm = row.mappedAreaName ? normalizeArea(row.mappedAreaName) : "";
+                    const areaPolys = areaNorm ? livePolysPorArea[areaNorm] || [] : [];
                     return (
                       <tr key={row.rowKey} className="hover:bg-slate-50/70">
                         <td className="px-3 py-2 align-top">
@@ -818,7 +1306,9 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                             title={
                               row.reconciliationStatus === "divergente_app_prevalece"
                                 ? "Bloqueado: as datas do aplicativo/Supabase/Google prevalecem"
-                                : undefined
+                                : row.reconciliationStatus === "sem_poligonal"
+                                  ? "Defina a poligonal primeiro antes de aprovar"
+                                  : undefined
                             }
                             onChange={(e) =>
                               setSelectionOverrides((prev) => ({
@@ -843,6 +1333,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                             Planilha: {row.comunidadePlanilha}
                             {row.construtora ? ` (${row.construtora})` : ""}
                           </div>
+                          {row.effectiveColunaA && (
+                            <div className="text-[10px] font-mono-tabular font-semibold text-slate-600 mt-0.5">
+                              {row.colunaALabel || "Lote / Coluna A"}: {row.effectiveColunaA}
+                            </div>
+                          )}
                         </td>
                         <td className="px-3 py-2 align-top">
                           {row.reconciliationStatus === "ambiguo_poligonal" ? (
@@ -865,11 +1360,44 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                                 </option>
                               ))}
                             </select>
+                          ) : row.reconciliationStatus === "sem_poligonal" ? (
+                            <div className="space-y-1">
+                              <span className="text-[11px] font-bold text-red-700 block">
+                                Sem poligonal na planilha
+                              </span>
+                              <select
+                                value=""
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (!val) return;
+                                  setPolyOverrideByRowKey((prev) => ({
+                                    ...prev,
+                                    [row.rowKey]: val,
+                                  }));
+                                }}
+                                className="px-2 py-1 rounded border border-red-300 bg-red-50 text-[11px] font-semibold text-red-900"
+                              >
+                                <option value="">Definir poligonal...</option>
+                                {(areaPolys.length > 0
+                                  ? areaPolys
+                                  : ["Poligonal 1", "Poligonal 2", "Poligonal 3"]
+                                ).map((p) => (
+                                  <option key={p} value={p}>
+                                    {p}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
                           ) : (
                             <div>
                               <span className="font-semibold text-slate-800">
                                 {row.poligonalFinal}
                               </span>
+                              {row.poligonalDaAreaImplantada && (
+                                <div className="text-[10px] text-[#176b4d] font-medium">
+                                  Implantada na área
+                                </div>
+                              )}
                               {row.poligonalDivergente && (
                                 <div className="text-[10px] text-amber-700 font-medium flex items-center gap-1">
                                   <AlertTriangle className="w-3 h-3 shrink-0" />

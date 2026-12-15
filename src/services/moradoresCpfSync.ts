@@ -24,7 +24,10 @@ import {
 } from "../utils/pdfFirstPageReader";
 import { normalizeArea, normalizeSeal, normalizeText } from "./checklistClient";
 
-export const MORADORES_CPF_SCHEMA_SQL = `-- Script idempotente para atualizar Selos + Moradores/CPF + Catálogo de Títulos PDF
+export const MORADORES_CPF_SCHEMA_SQL = `-- Script idempotente para atualizar Áreas (Coluna A RNL2) + Selos + Moradores/CPF + Catálogo de Títulos PDF
+ALTER TABLE public.areas
+  ADD COLUMN IF NOT EXISTS rnl2_coluna_a text NOT NULL DEFAULT '';
+
 ALTER TABLE public.selos
   ADD COLUMN IF NOT EXISTS laudo_pdf_url text;
 
@@ -871,7 +874,12 @@ export async function ensureChecklistSelosExist(params: {
       const [areasRaw, polysRaw, selosRaw] = await Promise.all([
         fetchAll(
           "areas",
-          "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+          "id, legacy_id, nome, construtora, link_localizacao, rnl2_coluna_a, version, updated_at",
+        ).catch(() =>
+          fetchAll(
+            "areas",
+            "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+          ),
         ),
         fetchAll(
           "poligonais",
@@ -889,6 +897,9 @@ export async function ensureChecklistSelosExist(params: {
         nome: String(r.nome || ""),
         construtora: String(r.construtora || "Sem construtora"),
         link_localizacao: r.link_localizacao ? String(r.link_localizacao) : "",
+        ...(typeof r.rnl2_coluna_a === "string"
+          ? { rnl2_coluna_a: r.rnl2_coluna_a }
+          : {}),
         version: typeof r.version === "number" ? r.version : 1,
         updated_at: r.updated_at ? String(r.updated_at) : undefined,
       }));

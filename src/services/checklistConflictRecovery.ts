@@ -532,7 +532,12 @@ export async function scanAutoSeededChecklistConflict(params: {
 
   const [areasRaw, polysRaw, selos, visitoriasRaw, protectedSeloIds, moradoresRaw, servicosRaw] =
     await Promise.all([
-      fetchAll("areas", "id, legacy_id, nome, construtora, link_localizacao, version, updated_at"),
+      fetchAll(
+        "areas",
+        "id, legacy_id, nome, construtora, link_localizacao, rnl2_coluna_a, version, updated_at",
+      ).catch(() =>
+        fetchAll("areas", "id, legacy_id, nome, construtora, link_localizacao, version, updated_at"),
+      ),
       fetchAll(
         "poligonais",
         "id, legacy_id, area_id, localizacao, poligonal, qtd_selos_previstos, version, updated_at",
@@ -556,6 +561,9 @@ export async function scanAutoSeededChecklistConflict(params: {
     nome: String(r.nome || ""),
     construtora: String(r.construtora || "Sem construtora"),
     link_localizacao: r.link_localizacao ? String(r.link_localizacao) : "",
+    ...(typeof r.rnl2_coluna_a === "string"
+      ? { rnl2_coluna_a: r.rnl2_coluna_a }
+      : {}),
     version: typeof r.version === "number" ? r.version : 1,
     updated_at: r.updated_at ? String(r.updated_at) : undefined,
   }));

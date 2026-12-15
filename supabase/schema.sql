@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS public.areas (
   nome text NOT NULL,
   construtora text NOT NULL DEFAULT 'Sem construtora',
   link_localizacao text NOT NULL DEFAULT '',
+  rnl2_coluna_a text NOT NULL DEFAULT '',
   nome_normalizado text GENERATED ALWAYS AS (public.normalize_area(nome)) STORED,
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -211,6 +212,8 @@ CREATE TABLE IF NOT EXISTS public.areas (
 
 ALTER TABLE public.areas
   ADD COLUMN IF NOT EXISTS link_localizacao text NOT NULL DEFAULT '';
+ALTER TABLE public.areas
+  ADD COLUMN IF NOT EXISTS rnl2_coluna_a text NOT NULL DEFAULT '';
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_areas_nome_normalizado
   ON public.areas (nome_normalizado);
@@ -673,6 +676,7 @@ DECLARE
   v_col_q text;
   v_qtd_previstos integer;
   v_link_loc text;
+  v_rnl2_col_a text;
   v_laudo_pdf_url text;
   v_response jsonb;
 BEGIN
@@ -700,6 +704,7 @@ BEGIN
     v_comp := coalesce(nullif(trim(coalesce(p_payload ->> 'construtora', '')), ''), 'Sem construtora');
     v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
     v_link_loc := trim(coalesce(p_payload ->> 'link_localizacao', ''));
+    v_rnl2_col_a := trim(coalesce(p_payload ->> 'rnl2_coluna_a', ''));
 
     IF v_loc = '' OR v_poly_txt = '' THEN
       RAISE EXCEPTION 'Localização e poligonal são obrigatórias.';
@@ -724,16 +729,17 @@ BEGIN
           'server_version', v_area.version
         );
       END IF;
-      IF ((v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora') OR v_link_loc <> '') AND public.is_admin() THEN
+      IF ((v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora') OR v_link_loc <> '' OR v_rnl2_col_a <> '') AND public.is_admin() THEN
         UPDATE public.areas
         SET construtora = CASE WHEN v_area.construtora = 'Sem construtora' AND v_comp <> 'Sem construtora' THEN v_comp ELSE construtora END,
-            link_localizacao = CASE WHEN v_link_loc <> '' THEN v_link_loc ELSE link_localizacao END
+            link_localizacao = CASE WHEN v_link_loc <> '' THEN v_link_loc ELSE link_localizacao END,
+            rnl2_coluna_a = CASE WHEN v_rnl2_col_a <> '' THEN v_rnl2_col_a ELSE rnl2_coluna_a END
         WHERE id = v_area.id
         RETURNING * INTO v_area;
       END IF;
     ELSE
-      INSERT INTO public.areas (nome, construtora, link_localizacao)
-      VALUES (v_loc, v_comp, v_link_loc)
+      INSERT INTO public.areas (nome, construtora, link_localizacao, rnl2_coluna_a)
+      VALUES (v_loc, v_comp, v_link_loc, v_rnl2_col_a)
       RETURNING * INTO v_area;
     END IF;
 
@@ -780,6 +786,7 @@ BEGIN
     v_comp := trim(coalesce(p_payload ->> 'construtora', 'Sem construtora'));
     v_qtd_previstos := nullif(trim(coalesce(p_payload ->> 'qtd_selos_previstos', '')), '')::integer;
     v_link_loc := trim(coalesce(p_payload ->> 'link_localizacao', ''));
+    v_rnl2_col_a := trim(coalesce(p_payload ->> 'rnl2_coluna_a', ''));
 
     IF v_qtd_previstos IS NOT NULL AND v_qtd_previstos < 0 THEN
       RAISE EXCEPTION 'Quantidade prevista de selos deve ser maior ou igual a zero.';
@@ -806,6 +813,10 @@ BEGIN
         link_localizacao = CASE
           WHEN p_payload ? 'link_localizacao' THEN v_link_loc
           ELSE link_localizacao
+        END,
+        rnl2_coluna_a = CASE
+          WHEN p_payload ? 'rnl2_coluna_a' THEN v_rnl2_col_a
+          ELSE rnl2_coluna_a
         END
     WHERE id = v_area.id
     RETURNING * INTO v_area;

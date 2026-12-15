@@ -114,32 +114,39 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
         }
 
         const semver = parseAppsScriptSemver(health.version);
-        const isLatestV214 = Boolean(
-          health.supportsTestDrive ||
+        const isLatestV215 = Boolean(
+          health.supportsRnl2Drive ||
+            (semver && (semver.major > 2 || (semver.major === 2 && semver.minor >= 15))),
+        );
+        const hasV214Drive = Boolean(
+          isLatestV215 ||
+            health.supportsTestDrive ||
             (semver && (semver.major > 2 || (semver.major === 2 && semver.minor >= 14))),
         );
         const isCompatible =
-          isLatestV214 ||
+          hasV214Drive ||
           isAppsScriptVersionAtLeast(health.version, 2, 11) ||
           Boolean(health.supportsReconcileSupabase) ||
           isAppsScriptVersionAtLeast(health.version, 2, 5) ||
           Boolean(health.supportsCreateServicoSelo);
 
         setDetectedVersion(health.version);
-        setDetectedIsUpToDate(isLatestV214);
+        setDetectedIsUpToDate(isLatestV215);
 
         setUrlStatusMsg({
           ok: isCompatible,
-          text: isLatestV214
-            ? `Conectado com sucesso na versão ${health.version} (com teste real de gravação no Drive ativo${isNewUrl ? "; nova URL salva e compartilhada" : ""}).`
-            : isCompatible
-              ? `Conectado na versão ${health.version}. Falta atualizar para a v2.14 abaixo para liberar o teste real de gravação no Drive (createFolder) e os novos ajustes de permissão.`
-              : `Esta URL está respondendo na versão "${health.version}". Atualize para a v2.14 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
+          text: isLatestV215
+            ? `Conectado com sucesso na versão ${health.version} (gravação no Drive e leitura direta da RNL2 ativos${isNewUrl ? "; nova URL salva e compartilhada" : ""}).`
+            : hasV214Drive
+              ? `Conectado na versão ${health.version}. Atualize para a v2.15 abaixo para liberar a leitura direta da planilha RNL2 pelo Google Drive.`
+              : isCompatible
+                ? `Conectado na versão ${health.version}. Falta atualizar para a v2.15 abaixo para liberar o teste real de gravação no Drive (createFolder) e leitura direta da RNL2.`
+                : `Esta URL está respondendo na versão "${health.version}". Atualize para a v2.15 (Implantar > Gerenciar implantações > Editar > Nova versão > Implantar).`,
         });
 
         if (isCompatible) {
           const parserVer =
-            isLatestV214 || isAppsScriptVersionAtLeast(health.version, 2, 7) ? 5 : 4;
+            hasV214Drive || isAppsScriptVersionAtLeast(health.version, 2, 7) ? 5 : 4;
           onScriptValidated?.(parserVer, health.version);
         }
       } catch (err) {
@@ -237,7 +244,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "checklist-obras-apps-script-v2.14.gs";
+    a.download = "checklist-obras-apps-script-v2.15.gs";
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -296,13 +303,13 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
             </div>
             <p className={`text-xs leading-relaxed ${bodyColor}`}>
               {isConfirmedCurrent
-                ? `Conexão ativa e atualizada na versão ${detectedVersion} com gravação e teste real de PDFs no Google Drive.`
-                : "Gerencie aqui a URL /exec do Apps Script (envio de PDFs no Drive, Coluna W e abas Local - ...) ou copie a versão v2.14 atualizada para colar na planilha."}
+                ? `Conexão ativa e atualizada na versão ${detectedVersion} com gravação de PDFs e leitura direta da RNL2 no Google Drive.`
+                : "Gerencie aqui a URL /exec do Apps Script (envio de PDFs no Drive, leitura direta da RNL2, Coluna W e abas Local - ...) ou copie a versão v2.15 atualizada para colar na planilha."}
             </p>
             {showOutdatedWarning && (
               <ol className="text-[11px] text-amber-950/90 list-decimal pl-4 space-y-0.5 pt-0.5">
                 <li>
-                  Clique em <strong>Copiar script v2.14</strong> abaixo, abra{" "}
+                  Clique em <strong>Copiar script v2.15</strong> abaixo, abra{" "}
                   <strong>Extensões &gt; Apps Script</strong> na planilha, substitua tudo e salve.
                 </li>
                 <li>
@@ -358,7 +365,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
           {copiedCode ? <Check className="w-3.5 h-3.5 text-[#176b4d]" /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copiedCode ? "Script v2.14 copiado!" : "Copiar script v2.14"}</span>
+          <span>{copiedCode ? "Script v2.15 copiado!" : "Copiar script v2.15"}</span>
         </button>
 
         <button
@@ -367,7 +374,7 @@ export const AppsScriptHelperCard: React.FC<AppsScriptHelperCardProps> = ({
           className="min-h-[40px] px-3.5 py-1.5 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-semibold flex items-center gap-1.5 transition-colors"
         >
           <FileDown className="w-3.5 h-3.5 text-[#176b4d]" />
-          <span>Baixar .gs (v2.14)</span>
+          <span>Baixar .gs (v2.15)</span>
         </button>
 
         <button

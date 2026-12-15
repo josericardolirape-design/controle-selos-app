@@ -210,20 +210,32 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
       if (rpcRes.ok && rpcRes.status === "applied" && !rpcRes.deduplicated) {
         if (
           (params.op_type === "criar_cadastro" || params.op_type === "editar_cadastro") &&
-          params.payload.link_localizacao !== undefined &&
           rpcRes.area &&
-          !("link_localizacao" in rpcRes.area) &&
           rpcRes.area.id
         ) {
-          try {
-            const nextLink = String(params.payload.link_localizacao || "").trim();
-            await client
-              .from("areas")
-              .update({ link_localizacao: nextLink })
-              .eq("id", String(rpcRes.area.id));
-            rpcRes.area.link_localizacao = nextLink;
-          } catch {
-            // coluna link_localizacao ainda pode não existir no schema remoto
+          const areaPatch: Record<string, string> = {};
+          if (
+            params.payload.link_localizacao !== undefined &&
+            !("link_localizacao" in rpcRes.area)
+          ) {
+            areaPatch.link_localizacao = String(params.payload.link_localizacao || "").trim();
+          }
+          if (
+            params.payload.rnl2_coluna_a !== undefined &&
+            !("rnl2_coluna_a" in rpcRes.area)
+          ) {
+            areaPatch.rnl2_coluna_a = String(params.payload.rnl2_coluna_a || "").trim();
+          }
+          if (Object.keys(areaPatch).length > 0) {
+            try {
+              await client
+                .from("areas")
+                .update(areaPatch)
+                .eq("id", String(rpcRes.area.id));
+              Object.assign(rpcRes.area, areaPatch);
+            } catch {
+              // coluna opcional ainda pode não existir no schema remoto
+            }
           }
         }
         if (
@@ -303,13 +315,20 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
             try {
               return await fetchTable(
                 "areas",
-                "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+                "id, legacy_id, nome, construtora, link_localizacao, rnl2_coluna_a, version, updated_at",
               );
             } catch {
-              return await fetchTable(
-                "areas",
-                "id, legacy_id, nome, construtora, version, updated_at",
-              );
+              try {
+                return await fetchTable(
+                  "areas",
+                  "id, legacy_id, nome, construtora, link_localizacao, version, updated_at",
+                );
+              } catch {
+                return await fetchTable(
+                  "areas",
+                  "id, legacy_id, nome, construtora, version, updated_at",
+                );
+              }
             }
           })(),
           (async () => {
@@ -394,6 +413,9 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           construtora: String(r.construtora || "Sem construtora"),
           ...(typeof r.link_localizacao === "string"
             ? { link_localizacao: r.link_localizacao }
+            : {}),
+          ...(typeof r.rnl2_coluna_a === "string"
+            ? { rnl2_coluna_a: r.rnl2_coluna_a }
             : {}),
           version: Number(r.version ?? 1),
           updated_at: String(r.updated_at || ""),
@@ -689,6 +711,7 @@ export class OfflineFirstSyncEngine {
           nome: String(snap.nome),
           construtora: String(snap.construtora || "Sem construtora"),
           link_localizacao: typeof snap.link_localizacao === "string" ? snap.link_localizacao : "",
+          rnl2_coluna_a: typeof snap.rnl2_coluna_a === "string" ? snap.rnl2_coluna_a : "",
           version: Number(snap.version ?? 1),
           updated_at: String(snap.updated_at || new Date().toISOString()),
         }),
@@ -771,12 +794,21 @@ export class OfflineFirstSyncEngine {
           : op.payload.link_localizacao !== undefined
             ? String(op.payload.link_localizacao || "").trim()
             : existingLocalArea?.link_localizacao ?? "";
+      const nextColunaA =
+        "rnl2_coluna_a" in a
+          ? typeof a.rnl2_coluna_a === "string"
+            ? a.rnl2_coluna_a
+            : ""
+          : op.payload.rnl2_coluna_a !== undefined
+            ? String(op.payload.rnl2_coluna_a || "").trim()
+            : existingLocalArea?.rnl2_coluna_a ?? "";
       await this.targetDb.areas.put(
         toAreaRecord({
           id: String(a.id),
           nome: String(a.nome),
           construtora: String(a.construtora || "Sem construtora"),
           link_localizacao: nextLink,
+          rnl2_coluna_a: nextColunaA,
           version: Number(a.version ?? res.version ?? 1),
           updated_at: String(a.updated_at || new Date().toISOString()),
         }),
@@ -846,11 +878,13 @@ export class OfflineFirstSyncEngine {
         this.targetDb.meta,
       ],
       async () => {
-        // Areas (preserva link_localizacao local caso coluna ainda não exista no servidor)
+        // Areas (preserva link_localizacao e rnl2_coluna_a locais caso colunas ainda não existam no servidor)
         const existingLocalAreas = await this.targetDb.areas.toArray();
         const existingLinkByAreaId = new Map<string, string>();
+        const existingColunaAByAreaId = new Map<string, string>();
         for (const a of existingLocalAreas) {
           if (a.link_localizacao) existingLinkByAreaId.set(a.id, a.link_localizacao);
+          if (a.rnl2_coluna_a) existingColunaAByAreaId.set(a.id, a.rnl2_coluna_a);
         }
         const areaRows: AreaRecord[] = payload.areas.map((a) =>
           toAreaRecord({
@@ -859,6 +893,10 @@ export class OfflineFirstSyncEngine {
               a.link_localizacao !== undefined
                 ? a.link_localizacao
                 : existingLinkByAreaId.get(a.id) ?? "",
+            rnl2_coluna_a:
+              a.rnl2_coluna_a !== undefined
+                ? a.rnl2_coluna_a
+                : existingColunaAByAreaId.get(a.id) ?? "",
           }),
         );
         const existingPendingAreas = existingLocalAreas.filter((a) => protectedEntityIds.has(a.id));
@@ -1519,6 +1557,7 @@ export async function createLocalCadastroAndEnqueue(
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   },
 ): Promise<void> {
   const areaKey = normalizeArea(payload.localizacao);
@@ -1539,12 +1578,18 @@ export async function createLocalCadastroAndEnqueue(
       ? String(payload.link_localizacao || "").trim()
       : existingArea?.link_localizacao || "";
 
+  const normalizedColunaA =
+    payload.rnl2_coluna_a !== undefined
+      ? String(payload.rnl2_coluna_a || "").trim()
+      : existingArea?.rnl2_coluna_a || "";
+
   const areaId = existingArea ? existingArea.id : generateUuid();
   const areaRecord = toAreaRecord({
     id: areaId,
     nome: existingArea ? existingArea.nome : payload.localizacao.trim(),
     construtora: payload.construtora.trim() || "Sem construtora",
     link_localizacao: normalizedLink,
+    rnl2_coluna_a: normalizedColunaA,
     version: existingArea?.version ?? 1,
     updated_at: new Date().toISOString(),
   });
@@ -1609,6 +1654,7 @@ export async function editLocalCadastroAndEnqueue(
     construtora: string;
     qtd_selos_previstos?: number | null;
     link_localizacao?: string;
+    rnl2_coluna_a?: string;
   },
 ): Promise<void> {
   const oldAreaKey = normalizeArea(payload.localizacao_original);
@@ -1622,12 +1668,18 @@ export async function editLocalCadastroAndEnqueue(
       ? String(payload.link_localizacao || "").trim()
       : existingArea?.link_localizacao || "";
 
+  const normalizedColunaA =
+    payload.rnl2_coluna_a !== undefined
+      ? String(payload.rnl2_coluna_a || "").trim()
+      : existingArea?.rnl2_coluna_a || "";
+
   await targetDb.areas.put(
     toAreaRecord({
       id: areaId,
       nome: payload.localizacao.trim(),
       construtora: payload.construtora.trim() || "Sem construtora",
       link_localizacao: normalizedLink,
+      rnl2_coluna_a: normalizedColunaA,
       version: existingArea?.version ?? 1,
       updated_at: new Date().toISOString(),
     }),
@@ -1694,6 +1746,7 @@ export async function editLocalCadastroAndEnqueue(
       qtd_selos_previstos:
         payload.qtd_selos_previstos !== undefined ? normalizedPrevistos : undefined,
       ...(payload.link_localizacao !== undefined ? { link_localizacao: normalizedLink } : {}),
+      ...(payload.rnl2_coluna_a !== undefined ? { rnl2_coluna_a: normalizedColunaA } : {}),
     },
     expected_version: existingArea?.version ?? null,
     local_before: existingArea ? { ...existingArea } : null,
