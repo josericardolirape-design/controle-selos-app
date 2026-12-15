@@ -20,6 +20,7 @@ export interface SupabaseHealthCheckResult {
   hasLaudoPdfUrlColumn: boolean;
   hasMoradoresCpfTable: boolean;
   hasMoradoresPdfTitleColumns: boolean;
+  hasRnl2ColunaAColumn: boolean;
   selosCount: number;
   selosWithPdfCount: number;
   servicosCount: number;
@@ -131,6 +132,7 @@ export async function checkSupabaseHealthStatus(
     hasLaudoPdfUrlColumn: false,
     hasMoradoresCpfTable: false,
     hasMoradoresPdfTitleColumns: false,
+    hasRnl2ColunaAColumn: false,
     selosCount: 0,
     selosWithPdfCount: 0,
     servicosCount: 0,
@@ -268,9 +270,12 @@ export async function checkSupabaseHealthStatus(
       .select("rnl2_coluna_a")
       .limit(1);
     if (areasColARes.error && /rnl2_coluna_a/i.test(areasColARes.error.message)) {
+      base.hasRnl2ColunaAColumn = false;
       base.pendingActions.push(
         "Coluna rnl2_coluna_a ainda não existe em public.areas no Supabase. Execute o SQL atualizado no SQL Editor.",
       );
+    } else if (!areasColARes.error) {
+      base.hasRnl2ColunaAColumn = true;
     }
 
     return base;
