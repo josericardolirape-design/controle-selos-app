@@ -82,6 +82,7 @@ interface PdfBatchUploadTabProps {
   selosReferencia: SeloItem[];
   isOnline: boolean;
   onRefreshData: () => Promise<void>;
+  onBusyChange?: (busy: boolean, label?: string) => void;
 }
 
 interface RowUploadState {
@@ -177,6 +178,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   selosReferencia,
   isOnline,
   onRefreshData,
+  onBusyChange,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -258,6 +260,36 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [driveQuickTestBusy, setDriveQuickTestBusy] = useState(false);
   const [driveQuickTestResult, setDriveQuickTestResult] = useState<GasDriveTestResult | null>(null);
   const [driveFilesFound, setDriveFilesFound] = useState<DriveSeloPdfEntry[]>([]);
+
+  useEffect(() => {
+    const busy =
+      uploading || matchingBusy || optimizingLinksBusy || driveScanLoading || syncingFromSupabaseBusy;
+    const label = uploading
+      ? uploadProgress
+        ? `Enviando PDFs (${uploadProgress.done}/${uploadProgress.total})...`
+        : "Enviando PDFs ao Drive..."
+      : matchingBusy
+        ? "Cruzando PDFs com CPFs e selos..."
+        : optimizingLinksBusy
+          ? "Otimizando links de PDF..."
+          : driveScanLoading
+            ? "Buscando PDFs no Google Drive..."
+            : syncingFromSupabaseBusy
+              ? "Sincronizando vínculos do Supabase..."
+              : undefined;
+    onBusyChange?.(busy, label);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [
+    driveScanLoading,
+    matchingBusy,
+    onBusyChange,
+    optimizingLinksBusy,
+    syncingFromSupabaseBusy,
+    uploadProgress,
+    uploading,
+  ]);
   const [driveMatchResults, setDriveMatchResults] = useState<PdfBatchMatchResult[]>([]);
   const [linkingDriveBusy, setLinkingDriveBusy] = useState(false);
 

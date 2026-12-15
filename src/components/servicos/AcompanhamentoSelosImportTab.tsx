@@ -60,6 +60,7 @@ interface AcompanhamentoSelosImportTabProps {
   isOnline: boolean;
   gasUrl?: string;
   onBatchSyncComplete?: () => Promise<void> | void;
+  onBusyChange?: (busy: boolean, label?: string) => void;
 }
 
 export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTabProps> = ({
@@ -69,6 +70,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   isOnline,
   gasUrl,
   onBatchSyncComplete,
+  onBusyChange,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -133,6 +135,21 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   useEffect(() => {
     void loadCommunityAliases().then(setSavedAliases);
   }, []);
+
+  useEffect(() => {
+    const busy = syncing || savingColunaA || loadingFromDrive || loadingFile;
+    const label = syncing
+      ? syncProgressText || "Conciliando RNL2..."
+      : savingColunaA
+        ? "Salvando Coluna A da RNL2..."
+        : loadingFromDrive || loadingFile
+          ? "Lendo planilha RNL2..."
+          : undefined;
+    onBusyChange?.(busy, label);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [loadingFile, loadingFromDrive, onBusyChange, savingColunaA, syncProgressText, syncing]);
 
   const refreshLiveBase = useCallback(async () => {
     if (!supabase || !isOnline) {

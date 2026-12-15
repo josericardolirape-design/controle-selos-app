@@ -8,8 +8,10 @@ import {
   CloudOff,
   Copy,
   Database,
+  ExternalLink,
   FileSpreadsheet,
   GitMerge,
+  HardDrive,
   History,
   Layers,
   LogOut,
@@ -25,12 +27,18 @@ import { useIsDesktop } from "../hooks/useIsDesktop";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
 import {
   DEFAULT_GAS_URL,
+  type DriveAccountUsageSnapshot,
+  fetchDriveAccountUsage,
   getStoredResponsavelLog,
   isAppsScriptVersionAtLeast,
   isValidGasUrl,
   testGasConnection,
   type ReconcileSupabaseResponse,
 } from "../services/checklistClient";
+import {
+  fetchSupabaseStorageCapacity,
+  type SupabaseStorageSnapshot,
+} from "../services/supabaseStorageMonitor";
 import {
   restoreFieldSealOps,
   scanRecoverableFieldSealOps,
@@ -160,6 +168,17 @@ function loadSyncCycleState(): SyncCycleState {
   }
 }
 
+function formatStorageBytes(bytes: number | null | undefined): string {
+  const safe = Math.max(0, Number(bytes ?? 0));
+  if (!Number.isFinite(safe) || safe <= 0) return "0 MB";
+  const gb = safe / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(2).replace(".", ",")} GB`;
+  const mb = safe / (1024 * 1024);
+  if (mb >= 0.1) return `${mb.toFixed(1).replace(".", ",")} MB`;
+  const kb = Math.max(1, Math.round(safe / 1024));
+  return `${kb} KB`;
+}
+
 interface SyncQueueViewProps {
   outbox: SyncOutboxItem[];
   syncStatus: SyncStatusState;
@@ -262,6 +281,27 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [justFinalizedInSession, setJustFinalizedInSession] = useState(false);
   const [manualSyncFinishedAt, setManualSyncFinishedAt] = useState<string | null>(null);
   const completionBannerRef = useRef<HTMLElement | null>(null);
+  const [visitedSteps, setVisitedSteps] = useState<Partial<Record<PriorityStepId, boolean>>>(() => ({
+    fila: true,
+    ...(initialSubTab === "importar_excel"
+      ? { importar_excel: true }
+      : initialSubTab === "upload_pdfs"
+        ? { upload_pdfs: true }
+        : initialSubTab === "espelho_google"
+          ? { espelho_google: true }
+          : initialSubTab === "saneamento" ||
+              initialSubTab === "previstos" ||
+              initialSubTab === "padronizar_selos" ||
+              initialSubTab === "mapa_regiao"
+            ? { saneamento: true }
+            : {}),
+  }));
+  const [step2Busy, setStep2Busy] = useState<{ busy: boolean; label?: string }>({ busy: false });
+  const [step3Busy, setStep3Busy] = useState<{ busy: boolean; label?: string }>({ busy: false });
+  const [supabaseStorage, setSupabaseStorage] = useState<SupabaseStorageSnapshot | null>(null);
+  const [driveUsage, setDriveUsage] = useState<DriveAccountUsageSnapshot | null>(null);
+  const [driveUsageLoading, setDriveUsageLoading] = useState(false);
+  const [driveUsageError, setDriveUsageError] = useState<string | null>(null);
 
   const supabaseReady = isSupabaseConfigured();
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
@@ -433,7 +473,13 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             ? "saneamento"
             : "fila";
 
+  useEffect(() => {
+    if (!isAdmin || !isDesktop) return;
+    setVisitedSteps((prev) => (prev[activeStep] ? prev : { ...prev, [activeStep]: true }));
+  }, [activeStep, isAdmin, isDesktop]);
+
   const goToPriorityStep = (step: PriorityStepId) => {
+    setVisitedSteps((prev) => (prev[step] ? prev : { ...prev, [step]: true }));
     if (step === "saneamento") {
       setSyncSubTab("saneamento");
       return;
@@ -441,12 +487,40 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     setSyncSubTab(step);
   };
 
+  const handleRefreshDriveUsage = async () => {
+    const url = (gasBackupUrl || DEFAULT_GAS_URL).trim();
+    if (!syncStatus.online || !isValidGasUrl(url)) return null;
+    setDriveUsageLoading(true);
+    setDriveUsageError(null);
+    try {
+      const snap = await fetchDriveAccountUsage(url);
+      setDriveUsage(snap);
+      return snap;
+    } catch (err) {
+      setDriveUsageError(
+        err instanceof Error ? err.message : "Não foi possível consultar o uso do Google Drive.",
+      );
+      return null;
+    } finally {
+      setDriveUsageLoading(false);
+    }
+  };
+
   const handleRunHealthCheck = async () => {
     setHealthLoading(true);
     try {
       const supabase = syncStatus.online ? getSupabaseClient() : null;
-      const snap = await runSystemUpdateHealthCheck(supabase);
+      const url = (gasBackupUrl || DEFAULT_GAS_URL).trim();
+      const [snap, storageSnap, driveSnap] = await Promise.all([
+        runSystemUpdateHealthCheck(supabase),
+        supabase ? fetchSupabaseStorageCapacity(supabase).catch(() => null) : Promise.resolve(null),
+        isAdmin && syncStatus.online && isValidGasUrl(url)
+          ? handleRefreshDriveUsage()
+          : Promise.resolve(null),
+      ]);
       setHealthSnapshot(snap);
+      if (storageSnap) setSupabaseStorage(storageSnap);
+      if (driveSnap) setDriveUsage(driveSnap);
       return snap;
     } finally {
       setHealthLoading(false);
@@ -471,6 +545,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       const supabase = syncStatus.online ? getSupabaseClient() : null;
       const healthTask = runSystemUpdateHealthCheck(supabase);
+      const storageTask = supabase
+        ? fetchSupabaseStorageCapacity(supabase).catch(() => null)
+        : Promise.resolve(null);
 
       const url = (gasBackupUrl || DEFAULT_GAS_URL).trim();
       const gasTask =
@@ -482,9 +559,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 err: err instanceof Error ? err.message : "Erro ao verificar Apps Script.",
               }))
           : Promise.resolve(null);
+      const driveTask =
+        isAdmin && syncStatus.online && isValidGasUrl(url)
+          ? handleRefreshDriveUsage()
+          : Promise.resolve(null);
 
-      const [snap, gasCheck] = await Promise.all([healthTask, gasTask]);
+      const [snap, storageSnap, gasCheck] = await Promise.all([
+        healthTask,
+        storageTask,
+        gasTask,
+        driveTask,
+      ]);
       setHealthSnapshot(snap);
+      if (storageSnap) setSupabaseStorage(storageSnap);
 
       if (gasCheck) {
         if (gasCheck.ok) {
@@ -1086,6 +1173,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 const isActive = activeStep === step.id;
                 const doneRecord = cycleState.steps[step.id];
                 const isDone = Boolean(doneRecord) && !step.hasAlert;
+                const isRunning =
+                  (step.id === "importar_excel" && step2Busy.busy) ||
+                  (step.id === "upload_pdfs" && step3Busy.busy);
                 return (
                   <button
                     key={step.id}
@@ -1113,18 +1203,22 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-bold truncate flex items-center gap-1.5">
                         <span className="truncate">{step.title}</span>
-                        {step.hasAlert && !isActive ? (
+                        {isRunning ? (
+                          <RefreshCw className="w-3.5 h-3.5 text-[#176b4d] animate-spin shrink-0" />
+                        ) : step.hasAlert && !isActive ? (
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                         ) : isDone ? (
                           <CheckCircle2 className="w-3.5 h-3.5 text-[#176b4d] shrink-0" />
                         ) : null}
                       </div>
                       <div className="text-[11px] text-slate-500 truncate">
-                        {doneRecord?.skipped
-                          ? "Sem uso neste ciclo"
-                          : doneRecord && !step.hasAlert
-                            ? `Concluído às ${new Date(doneRecord.completedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
-                            : step.subtitle}
+                        {isRunning
+                          ? "Em execução em 2º plano..."
+                          : doneRecord?.skipped
+                            ? "Sem uso neste ciclo"
+                            : doneRecord && !step.hasAlert
+                              ? `Concluído às ${new Date(doneRecord.completedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                              : step.subtitle}
                       </div>
                     </div>
                   </button>
@@ -1234,9 +1328,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </div>
       )}
 
-      {/* PASSO 02: Importação Excel & RNL2 */}
-      {isAdmin && isDesktop && activeStep === "importar_excel" ? (
-        <div className="space-y-4">
+      {/* PASSO 02: Importação Excel & RNL2 (mantido montado quando visitado para não interromper execução em segundo plano) */}
+      {isAdmin && isDesktop && visitedSteps.importar_excel && (
+        <div className={activeStep === "importar_excel" ? "space-y-4" : "hidden"}>
           {renderPriorityGuardrailBanner("importar_excel")}
           <Suspense
             fallback={
@@ -1251,6 +1345,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               selosReferencia={selosReferencia}
               areas={areas}
               poligonaisPorArea={poligonaisPorArea}
+              onBusyChange={(busy, label) => setStep2Busy({ busy, label })}
               onBatchSyncComplete={handleStep2BatchComplete}
               onGoToPdfUpload={() => goToPriorityStep("upload_pdfs")}
               onGoToConflictRecovery={() => {
@@ -1266,10 +1361,93 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             />
           </Suspense>
         </div>
-      ) : isAdmin && isDesktop && activeStep === "upload_pdfs" ? (
-        /* PASSO 03: Envio em lote de Laudos PDF */
-        <div className="space-y-4">
+      )}
+
+      {/* PASSO 03: Envio em lote de Laudos PDF */}
+      {isAdmin && isDesktop && visitedSteps.upload_pdfs && (
+        <div className={activeStep === "upload_pdfs" ? "space-y-4" : "hidden"}>
           {renderPriorityGuardrailBanner("upload_pdfs")}
+
+          {step2Busy.busy && (
+            <div className="rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+              <div className="flex items-start gap-2 min-w-0">
+                <RefreshCw className="w-4 h-4 text-amber-700 animate-spin shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-bold">Etapa 02 em andamento em segundo plano: </span>
+                  <span>
+                    {step2Busy.label || "Importando planilhas Excel/RNL2."} Você pode selecionar a pasta de PDFs aqui sem cancelar a Etapa 02, mas aguarde ela concluir antes de iniciar o cruzamento/envio dos PDFs para não faltar CPFs ou selos.
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => goToPriorityStep("importar_excel")}
+                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-900 hover:bg-amber-950 text-white font-bold whitespace-nowrap shrink-0"
+              >
+                Ver progresso da 02
+              </button>
+            </div>
+          )}
+
+          {/* Barra compacta de uso do Google Drive associado à conta */}
+          <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-slate-700 min-w-0 flex-wrap">
+                <HardDrive className="w-4 h-4 text-[#176b4d] shrink-0" />
+                <span>
+                  <strong>Google Drive{driveUsage?.accountEmail ? ` (${driveUsage.accountEmail})` : ""}:</strong>{" "}
+                  {driveUsage
+                    ? driveUsage.unlimitedStorage
+                      ? `${formatStorageBytes(driveUsage.storageUsedBytes)} usados (Workspace ilimitado) · Pasta de laudos: ${driveUsage.pdfFilesCount.toLocaleString("pt-BR")} arquivo(s) (${formatStorageBytes(driveUsage.pdfFilesBytes)})`
+                      : driveUsage.storageLimitBytes
+                        ? `${formatStorageBytes(driveUsage.storageUsedBytes)} / ${formatStorageBytes(driveUsage.storageLimitBytes)} (${(driveUsage.percentUsed ?? 0).toFixed(1).replace(".", ",")}%) · Pasta de laudos: ${driveUsage.pdfFilesCount.toLocaleString("pt-BR")} arquivo(s) (${formatStorageBytes(driveUsage.pdfFilesBytes)})`
+                        : `Pasta de laudos: ${driveUsage.pdfFilesCount.toLocaleString("pt-BR")} arquivo(s) (${formatStorageBytes(driveUsage.pdfFilesBytes)})`
+                    : syncStatus.online
+                      ? driveUsageLoading
+                        ? "Consultando espaço no Google Drive..."
+                        : driveUsageError || "Clique em Atualizar para consultar o uso do Drive."
+                      : "Offline"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {driveUsage?.folderUrl && (
+                  <a
+                    href={driveUsage.folderUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Abrir pasta</span>
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={driveUsageLoading || !syncStatus.online}
+                  onClick={() => void handleRefreshDriveUsage()}
+                  className="min-h-[30px] px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${driveUsageLoading ? "animate-spin" : ""}`} />
+                  <span>Atualizar Drive</span>
+                </button>
+              </div>
+            </div>
+            {driveUsage?.percentUsed !== null && driveUsage?.percentUsed !== undefined && (
+              <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    driveUsage.status === "critico"
+                      ? "bg-red-600"
+                      : driveUsage.status === "atencao"
+                        ? "bg-amber-500"
+                        : "bg-[#176b4d]"
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(2, driveUsage.percentUsed))}%` }}
+                />
+              </div>
+            )}
+          </div>
+
           <div className="bg-white rounded-2xl border border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm sm:text-base font-bold text-slate-900">
@@ -1300,13 +1478,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               areas={areas}
               selosReferencia={selosReferencia}
               isOnline={syncStatus.online}
+              onBusyChange={(busy, label) => setStep3Busy({ busy, label })}
               onRefreshData={handleStep3PdfRefresh}
             />
           </Suspense>
         </div>
-      ) : isAdmin && isDesktop && activeStep === "saneamento" ? (
-        /* PASSO 04: Saneamento & Ajustes pós-importação */
-        <div className="space-y-4">
+      )}
+
+      {/* PASSO 04: Saneamento & Ajustes pós-importação */}
+      {isAdmin && isDesktop && visitedSteps.saneamento && (
+        <div className={activeStep === "saneamento" ? "space-y-4" : "hidden"}>
           {renderPriorityGuardrailBanner("saneamento")}
 
           <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
@@ -2141,9 +2322,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </div>
           )}
         </div>
-      ) : isAdmin && isDesktop && activeStep === "espelho_google" ? (
-        /* PASSO 05: Espelho Final na Planilha Google & Apps Script */
-        <div className="space-y-4">
+      )}
+
+      {/* PASSO 05: Espelho Final na Planilha Google & Apps Script */}
+      {isAdmin && isDesktop && visitedSteps.espelho_google && (
+        <div className={activeStep === "espelho_google" ? "space-y-4" : "hidden"}>
           {renderPriorityGuardrailBanner("espelho_google")}
 
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
@@ -2297,8 +2480,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             />
           </section>
         </div>
-      ) : (
-        /* PASSO 01 (ou visualização única Mobile / Operador): Fila, Conflitos e Saúde */
+      )}
+
+      {/* PASSO 01 (ou visualização única Mobile / Operador): Fila, Conflitos e Saúde */}
+      {(activeStep === "fila" || !isAdmin || !isDesktop) && (
         <div className="space-y-4">
           {/* Painel de Prontidão & Ação Única (Passo 01) */}
           {isAdmin && isDesktop && (
@@ -2556,19 +2741,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             )}
           </section>
 
-          {/* Monitor compacto: Atualizações Vercel + Saúde do Supabase */}
+          {/* Monitor compacto: Atualizações Vercel + Saúde do Supabase + Google Drive */}
           <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="space-y-1">
                 <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2 flex-wrap">
                   <ShieldCheck className="w-4 h-4 text-[#176b4d] shrink-0" />
-                  <span>Saúde do Sistema (Vercel + Supabase{detectedAppsScriptVersion ? ` + Apps Script ${detectedAppsScriptVersion}` : ""})</span>
+                  <span>Saúde do Sistema (Vercel + Supabase + Google Drive{detectedAppsScriptVersion ? ` · ${detectedAppsScriptVersion}` : ""})</span>
                   {healthSnapshot && (
                     <span
                       className={`text-xs font-bold ${
                         healthSnapshot.vercel.status === "desatualizado" ||
                         healthSnapshot.supabase.pendingActions.length > 0 ||
-                        healthSnapshot.supabase.errorMessage
+                        healthSnapshot.supabase.errorMessage ||
+                        driveUsage?.status === "critico"
                           ? "text-amber-800"
                           : "text-[#176b4d]"
                       }`}
@@ -2584,9 +2770,17 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </h2>
                 {healthSnapshot && (
                   <p className="text-xs text-slate-500 font-mono-tabular">
-                    {healthSnapshot.supabase.selosWithPdfCount}/{healthSnapshot.supabase.selosCount} selos c/ PDF ·{" "}
-                    {healthSnapshot.supabase.moradoresWithCpfCount} moradores c/ CPF ·{" "}
-                    {healthSnapshot.supabase.moradoresWithPdfTitleCount} OS catalogadas
+                    Supabase:{" "}
+                    {supabaseStorage
+                      ? `${supabaseStorage.usedMb.toFixed(1).replace(".", ",")}/${supabaseStorage.limitMb} MB (${supabaseStorage.percentUsed.toFixed(1).replace(".", ",")}%)`
+                      : `${healthSnapshot.supabase.selosWithPdfCount}/${healthSnapshot.supabase.selosCount} selos c/ PDF`}{" "}
+                    ·{" "}
+                    {healthSnapshot.supabase.moradoresWithCpfCount} moradores c/ CPF
+                    {driveUsage
+                      ? driveUsage.storageLimitBytes
+                        ? ` · Drive: ${formatStorageBytes(driveUsage.storageUsedBytes)}/${formatStorageBytes(driveUsage.storageLimitBytes)} (${(driveUsage.percentUsed ?? 0).toFixed(1).replace(".", ",")}%) · ${driveUsage.pdfFilesCount} PDF(s)`
+                        : ` · Drive: ${driveUsage.pdfFilesCount} PDF(s) (${formatStorageBytes(driveUsage.pdfFilesBytes)})`
+                      : ""}
                   </p>
                 )}
               </div>
@@ -2600,12 +2794,12 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={healthLoading}
+                  disabled={healthLoading || driveUsageLoading}
                   onClick={() => void handleRunHealthCheck()}
                   className="min-h-[36px] px-3.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${healthLoading ? "animate-spin" : ""}`} />
-                  <span>{healthLoading ? "Verificando..." : "Verificar"}</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${healthLoading || driveUsageLoading ? "animate-spin" : ""}`} />
+                  <span>{healthLoading || driveUsageLoading ? "Verificando..." : "Verificar"}</span>
                 </button>
               </div>
             </div>
@@ -2614,8 +2808,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               (showMonitorDetails ||
                 healthSnapshot.vercel.status === "desatualizado" ||
                 healthSnapshot.supabase.pendingActions.length > 0 ||
-                Boolean(healthSnapshot.supabase.errorMessage)) && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs pt-1">
+                Boolean(healthSnapshot.supabase.errorMessage) ||
+                driveUsage?.status === "atencao" ||
+                driveUsage?.status === "critico") && (
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs pt-1">
                   {/* Vercel / Build */}
                   <div
                     className={`rounded-xl border p-3.5 space-y-2 ${
@@ -2688,7 +2884,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900">Banco Supabase (Schema &amp; Dados)</span>
+                      <span className="font-bold text-slate-900">Banco Supabase (Schema &amp; Uso)</span>
                       <span
                         className={`text-[11px] font-bold ${
                           healthSnapshot.supabase.pendingActions.length > 0 ||
@@ -2703,6 +2899,33 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                           : "Esquema em dia"}
                       </span>
                     </div>
+                    {supabaseStorage && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-mono-tabular text-slate-700">
+                          <span>
+                            {supabaseStorage.usedMb.toFixed(1).replace(".", ",")} /{" "}
+                            {supabaseStorage.limitMb} MB
+                          </span>
+                          <strong>
+                            {supabaseStorage.percentUsed.toFixed(1).replace(".", ",")}%
+                          </strong>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              supabaseStorage.status === "critico"
+                                ? "bg-red-600"
+                                : supabaseStorage.status === "atencao"
+                                  ? "bg-amber-500"
+                                  : "bg-[#176b4d]"
+                            }`}
+                            style={{
+                              width: `${Math.min(100, Math.max(2, supabaseStorage.percentUsed))}%`,
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-700 font-mono-tabular">
                       <div>
                         selos.laudo_pdf_url:{" "}
@@ -2761,6 +2984,137 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                               ? "SQL completo copiado!"
                               : "Copiar SQL completo (Supabase)"}
                           </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Google Drive da conta associada */}
+                  <div
+                    className={`rounded-xl border p-3.5 space-y-2 ${
+                      driveUsage?.status === "critico"
+                        ? "border-red-300 bg-red-50/80"
+                        : driveUsage?.status === "atencao"
+                          ? "border-amber-300 bg-amber-50/80"
+                          : "border-slate-200 bg-slate-50/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">Google Drive da Conta</span>
+                      <span
+                        className={`text-[11px] font-bold ${
+                          driveUsage?.status === "critico"
+                            ? "text-red-800"
+                            : driveUsage?.status === "atencao"
+                              ? "text-amber-900"
+                              : driveUsage
+                                ? "text-[#176b4d]"
+                                : "text-slate-500"
+                        }`}
+                      >
+                        {driveUsageLoading
+                          ? "Verificando..."
+                          : driveUsage?.unlimitedStorage
+                            ? "Ilimitado"
+                            : driveUsage?.percentUsed !== null && driveUsage?.percentUsed !== undefined
+                              ? `${driveUsage.percentUsed.toFixed(1).replace(".", ",")}% usado`
+                              : driveUsage
+                                ? "Pasta ativa"
+                                : "Não consultado"}
+                      </span>
+                    </div>
+
+                    {driveUsage ? (
+                      <>
+                        {driveUsage.percentUsed !== null && (
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[11px] font-mono-tabular text-slate-700">
+                              <span>
+                                {formatStorageBytes(driveUsage.storageUsedBytes)} /{" "}
+                                {formatStorageBytes(driveUsage.storageLimitBytes)}
+                              </span>
+                              <span>
+                                Livre:{" "}
+                                {formatStorageBytes(
+                                  Math.max(
+                                    0,
+                                    (driveUsage.storageLimitBytes ?? 0) -
+                                      (driveUsage.storageUsedBytes ?? 0),
+                                  ),
+                                )}
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${
+                                  driveUsage.status === "critico"
+                                    ? "bg-red-600"
+                                    : driveUsage.status === "atencao"
+                                      ? "bg-amber-500"
+                                      : "bg-[#176b4d]"
+                                }`}
+                                style={{
+                                  width: `${Math.min(100, Math.max(2, driveUsage.percentUsed))}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 gap-1 text-[11px] text-slate-700 font-mono-tabular">
+                          {driveUsage.accountEmail && (
+                            <div className="truncate font-sans">
+                              Conta: <strong>{driveUsage.accountEmail}</strong>
+                            </div>
+                          )}
+                          <div>
+                            Laudos na pasta:{" "}
+                            <strong>
+                              {driveUsage.pdfFilesCount.toLocaleString("pt-BR")}
+                              {driveUsage.folderScanTruncated ? "+" : ""} PDF(s) ·{" "}
+                              {formatStorageBytes(driveUsage.pdfFilesBytes)}
+                            </strong>
+                          </div>
+                          {driveUsage.unlimitedStorage && (
+                            <div>
+                              Uso total na conta:{" "}
+                              <strong>{formatStorageBytes(driveUsage.storageUsedBytes)}</strong>
+                            </div>
+                          )}
+                        </div>
+
+                        {driveUsage.source === "folder_fallback" && (
+                          <p className="text-[11px] text-amber-900">
+                            Mostrando apenas a pasta de laudos. Para exibir também a cota total (GB usados/limite) da conta Google, copie o Apps Script atualizado no Passo 05 e publique Nova versão.
+                          </p>
+                        )}
+
+                        {driveUsage.folderUrl && (
+                          <a
+                            href={driveUsage.folderUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="min-h-[32px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-800 inline-flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Abrir pasta no Google Drive</span>
+                          </a>
+                        )}
+                      </>
+                    ) : (
+                      <div className="text-[11px] text-slate-600 space-y-2">
+                        <p>
+                          {driveUsageError ||
+                            "Consulte o espaço total da conta Google e o tamanho acumulado dos PDFs."}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={driveUsageLoading || !syncStatus.online}
+                          onClick={() => void handleRefreshDriveUsage()}
+                          className="min-h-[32px] px-3 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-[11px] font-bold text-slate-800 inline-flex items-center gap-1.5"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${driveUsageLoading ? "animate-spin" : ""}`} />
+                          <span>Consultar Drive agora</span>
                         </button>
                       </div>
                     )}

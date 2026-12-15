@@ -445,6 +445,7 @@ export async function testGasConnection(
   supportsCreateServicoSelo?: boolean;
   supportsDrivePdfUpload?: boolean;
   supportsTestDrive?: boolean;
+  supportsDriveUsage?: boolean;
   supportsRnl2Drive?: boolean;
   supportsReconcileSupabase?: boolean;
 }> {
@@ -455,6 +456,7 @@ export async function testGasConnection(
     supportsCreateServicoSelo?: boolean;
     supportsDrivePdfUpload?: boolean;
     supportsTestDrive?: boolean;
+    supportsDriveUsage?: boolean;
     supportsRnl2Drive?: boolean;
     supportsReconcileSupabase?: boolean;
   }>("/api/health", {}, gasUrl);
@@ -463,6 +465,7 @@ export async function testGasConnection(
     supportsCreateServicoSelo: Boolean(res.supportsCreateServicoSelo),
     supportsDrivePdfUpload: Boolean(res.supportsDrivePdfUpload),
     supportsTestDrive: Boolean(res.supportsTestDrive),
+    supportsDriveUsage: Boolean(res.supportsDriveUsage),
     supportsRnl2Drive: Boolean(res.supportsRnl2Drive),
     supportsReconcileSupabase: Boolean(res.supportsReconcileSupabase),
   };
@@ -1138,6 +1141,113 @@ export async function readRnl2FromDrive(
     gasUrl,
     GAS_PDF_UPLOAD_TIMEOUT_MS,
   );
+}
+
+export interface DriveAccountUsageSnapshot {
+  source: "drive_quota" | "folder_fallback";
+  accountEmail: string | null;
+  storageUsedBytes: number | null;
+  storageLimitBytes: number | null;
+  unlimitedStorage: boolean;
+  percentUsed: number | null;
+  status: "ok" | "atencao" | "critico" | "indisponivel";
+  folderFound: boolean;
+  folderName: string;
+  folderUrl: string | null;
+  pdfFilesCount: number;
+  pdfFilesBytes: number;
+  folderScanTruncated: boolean;
+  checkedAt: string;
+}
+
+export async function fetchDriveAccountUsage(
+  gasUrl?: string,
+): Promise<DriveAccountUsageSnapshot> {
+  try {
+    const res = await gasPost<{
+      ok: true;
+      accountEmail?: string | null;
+      storageUsedBytes?: number | null;
+      storageLimitBytes?: number | null;
+      unlimitedStorage?: boolean;
+      folderFound?: boolean;
+      folderName?: string;
+      folderUrl?: string | null;
+      pdfFilesCount?: number;
+      pdfFilesBytes?: number;
+      folderScanTruncated?: boolean;
+      checkedAt?: string;
+    }>("/api/drive/usage", "POST", {}, gasUrl);
+
+    const used =
+      typeof res.storageUsedBytes === "number" && Number.isFinite(res.storageUsedBytes)
+        ? Math.max(0, res.storageUsedBytes)
+        : null;
+    const limit =
+      typeof res.storageLimitBytes === "number" &&
+      Number.isFinite(res.storageLimitBytes) &&
+      res.storageLimitBytes > 0
+        ? res.storageLimitBytes
+        : null;
+    const unlimited = Boolean(res.unlimitedStorage);
+    const percentUsed =
+      !unlimited && used !== null && limit !== null
+        ? Math.round((used / limit) * 1000) / 10
+        : null;
+    const status: DriveAccountUsageSnapshot["status"] =
+      percentUsed === null
+        ? used !== null || res.folderFound
+          ? "ok"
+          : "indisponivel"
+        : percentUsed >= 90
+          ? "critico"
+          : percentUsed >= 75
+            ? "atencao"
+            : "ok";
+
+    return {
+      source: "drive_quota",
+      accountEmail: res.accountEmail || null,
+      storageUsedBytes: used,
+      storageLimitBytes: limit,
+      unlimitedStorage: unlimited,
+      percentUsed,
+      status,
+      folderFound: Boolean(res.folderFound),
+      folderName: res.folderName || "Checklist de Obras - Laudos PDF",
+      folderUrl: res.folderUrl || null,
+      pdfFilesCount: Number(res.pdfFilesCount ?? 0),
+      pdfFilesBytes: Number(res.pdfFilesBytes ?? 0),
+      folderScanTruncated: Boolean(res.folderScanTruncated),
+      checkedAt: res.checkedAt || new Date().toISOString(),
+    };
+  } catch (err) {
+    const code = err instanceof GasApiError ? err.code : "";
+    if (code === "not_found" || code === "route_not_found") {
+      const listRes = await listDriveSeloPdfs(gasUrl);
+      const totalBytes = listRes.files.reduce(
+        (acc, f) => acc + Math.max(0, Number(f.sizeBytes || 0)),
+        0,
+      );
+      return {
+        source: "folder_fallback",
+        accountEmail: null,
+        storageUsedBytes: null,
+        storageLimitBytes: null,
+        unlimitedStorage: false,
+        percentUsed: null,
+        status: listRes.folderFound ? "ok" : "indisponivel",
+        folderFound: listRes.folderFound,
+        folderName: listRes.folderName || "Checklist de Obras - Laudos PDF",
+        folderUrl: listRes.folderUrl || null,
+        pdfFilesCount: Number(listRes.totalFiles ?? listRes.files.length),
+        pdfFilesBytes: totalBytes,
+        folderScanTruncated: (listRes.totalFiles ?? listRes.files.length) >= 1500,
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    throw err;
+  }
 }
 
 

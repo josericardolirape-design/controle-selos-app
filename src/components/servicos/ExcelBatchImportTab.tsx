@@ -67,6 +67,7 @@ interface ExcelBatchImportTabProps {
   areas?: AreaItem[];
   poligonaisPorArea?: Record<string, string[]>;
   onBatchSyncComplete?: (forceFullServicosPull?: boolean) => Promise<void> | void;
+  onBusyChange?: (busy: boolean, label?: string) => void;
   onGoToPdfUpload?: () => void;
   onGoToConflictRecovery?: () => void;
 }
@@ -78,6 +79,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   areas = [],
   poligonaisPorArea = {},
   onBatchSyncComplete,
+  onBusyChange,
   onGoToPdfUpload,
   onGoToConflictRecovery,
 }) => {
@@ -151,6 +153,23 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
     setPreviewPage(1);
   }, [areas, existingSources, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
+
+  const [rnl2BusyState, setRnl2BusyState] = useState<{ busy: boolean; label?: string }>({
+    busy: false,
+  });
+
+  useEffect(() => {
+    const excelBusy =
+      phase === "parsing" || phase === "verifying" || phase === "syncing" || cpfSyncBusy;
+    const busy = excelBusy || rnl2BusyState.busy;
+    const label = excelBusy
+      ? progressText || "Importando planilhas Excel..."
+      : rnl2BusyState.label;
+    onBusyChange?.(busy, label);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [cpfSyncBusy, onBusyChange, phase, progressText, rnl2BusyState.busy, rnl2BusyState.label]);
 
   useEffect(() => {
     if (folderInputRef.current) {
@@ -787,6 +806,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             poligonaisPorArea={poligonaisPorArea}
             selosReferencia={selosReferencia}
             isOnline={isOnline}
+            onBusyChange={(busy, label) => setRnl2BusyState({ busy, label })}
             onBatchSyncComplete={async () => {
               await Promise.all([refreshStorageCapacity(), Promise.resolve(onBatchSyncComplete?.())]);
             }}

@@ -290,6 +290,21 @@ function handleRequest_(route, method, params, payload) {
     }
   }
 
+  if (route === "/api/drive/usage") {
+    try {
+      return jsonResponse_(getDriveAccountUsage_());
+    } catch (error) {
+      return jsonResponse_({
+        ok: false,
+        error: {
+          message: error.message || "Falha ao consultar uso do Google Drive.",
+          code: error.code || "drive_usage_error",
+          details: error.details || null,
+        },
+      });
+    }
+  }
+
   if (route === "/api/rnl2/list-files") {
     try {
       return jsonResponse_(listRnl2FilesInDrive_(payload && payload.query));
@@ -451,6 +466,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       supportsCreateServicoSelo: true,
       supportsDrivePdfUpload: true,
       supportsTestDrive: true,
+      supportsDriveUsage: true,
       supportsRnl2Drive: true,
       supportsReconcileSupabase: true,
       servicosSelosParserVersion: 5,
@@ -3086,6 +3102,81 @@ function testDriveAccess_(checkWrite) {
     folderName: ROOT_FOLDER_NAME,
     versaoScript: "2.15-supabase-local-sync",
     message: "Google Drive autorizado com leitura, criação de pastas e gravação de PDFs!",
+  };
+}
+
+function getDriveAccountUsage_() {
+  const ROOT_FOLDER_NAME = "Checklist de Obras - Laudos PDF";
+  let storageUsedBytes = null;
+  let storageLimitBytes = null;
+  try {
+    const used = Number(DriveApp.getStorageUsed());
+    if (Number.isFinite(used) && used >= 0) storageUsedBytes = used;
+  } catch (_usedErr) {}
+  try {
+    const limit = Number(DriveApp.getStorageLimit());
+    if (Number.isFinite(limit)) storageLimitBytes = limit;
+  } catch (_limitErr) {}
+
+  const rootFolder = findActiveChildFolder_(null, ROOT_FOLDER_NAME);
+  let accountEmail = "";
+  try {
+    const owner = rootFolder
+      ? rootFolder.getOwner()
+      : SpreadsheetApp.getActiveSpreadsheet().getOwner();
+    if (owner && owner.getEmail) {
+      accountEmail = String(owner.getEmail() || "").trim();
+    }
+  } catch (_ownerErr) {}
+
+  let pdfFilesCount = 0;
+  let pdfFilesBytes = 0;
+  let folderScanTruncated = false;
+
+  if (rootFolder) {
+    const MAX_SCAN = 1500;
+    const scanFolder_ = (folder, depth) => {
+      if (pdfFilesCount >= MAX_SCAN) {
+        folderScanTruncated = true;
+        return;
+      }
+      const filesIter = folder.getFiles();
+      while (filesIter.hasNext()) {
+        if (pdfFilesCount >= MAX_SCAN) {
+          folderScanTruncated = true;
+          break;
+        }
+        const f = filesIter.next();
+        try {
+          if (f.isTrashed()) continue;
+          pdfFilesCount += 1;
+          pdfFilesBytes += Number(f.getSize() || 0);
+        } catch (_fileErr) {}
+      }
+      if (depth >= 2 || pdfFilesCount >= MAX_SCAN) return;
+      const subIter = folder.getFolders();
+      while (subIter.hasNext()) {
+        scanFolder_(subIter.next(), depth + 1);
+        if (folderScanTruncated) break;
+      }
+    };
+    scanFolder_(rootFolder, 0);
+  }
+
+  return {
+    ok: true,
+    versaoScript: "2.15-supabase-local-sync",
+    accountEmail: accountEmail || null,
+    storageUsedBytes,
+    storageLimitBytes: storageLimitBytes !== null && storageLimitBytes > 0 ? storageLimitBytes : null,
+    unlimitedStorage: storageLimitBytes === -1,
+    folderFound: Boolean(rootFolder),
+    folderName: ROOT_FOLDER_NAME,
+    folderUrl: rootFolder ? rootFolder.getUrl() : null,
+    pdfFilesCount,
+    pdfFilesBytes,
+    folderScanTruncated,
+    checkedAt: new Date().toISOString(),
   };
 }
 
