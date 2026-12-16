@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { getSupabaseClient } from "../../lib/supabaseClient";
-import { formatCurrencyBRL } from "../../services/checklistClient";
-import { loadChecklistReview, type ChecklistReviewResult } from "../../services/checklistReview";
+import { getSupabaseClient } from "../lib/supabaseClient";
+import { formatCurrencyBRL } from "../services/checklistClient";
+import { loadChecklistReview, type ChecklistReviewResult } from "../services/checklistReview";
 
 export function ChecklistReviewPanel({ online }: { online: boolean }) {
   const [result, setResult] = useState<ChecklistReviewResult | null>(null);

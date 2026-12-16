@@ -1,0 +1,74 @@
+import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
+import type { SeloItem } from "../types/checklist";
+
+export type ChecklistOwnerRecord = {
+  id: string;
+  selo_id?: string | null;
+  localizacao: string;
+  poligonal: string;
+  numero_selo: string;
+  proprietario: string;
+};
+
+type ChecklistSealMatch = Pick<SeloItem, "id" | "localizacao" | "poligonal" | "numero_selo">;
+
+export function formatChecklistLot(value?: string | null): string {
+  const clean = String(value || "").trim();
+  if (!clean) return "";
+
+  const match = clean.match(/^(?:lote\s*)?0*(\d+)([a-z]?)(?:\s*[-–—/].*)?$/i);
+  return match ? `Lote ${Number(match[1])}${match[2].toUpperCase()}` : clean;
+}
+
+export function buildChecklistOwnerNamesBySealId(
+  seals: ChecklistSealMatch[],
+  owners: ChecklistOwnerRecord[],
+): Map<string, string[]> {
+  const sealIds = new Set(seals.map((seal) => seal.id));
+  const sealIdsByMatchKey = new Map<string, string[]>();
+
+  for (const seal of seals) {
+    const locationKey = normalizeArea(seal.localizacao);
+    const polygonKey = normalizeText(seal.poligonal);
+    const sealKey = normalizeSeal(seal.numero_selo);
+    if (!locationKey || !polygonKey || !sealKey) continue;
+    const key = `${locationKey}::${polygonKey}::${sealKey}`;
+    const ids = sealIdsByMatchKey.get(key) || [];
+    ids.push(seal.id);
+    sealIdsByMatchKey.set(key, ids);
+  }
+
+  const namesBySealId = new Map<string, string[]>();
+  const nameKeysBySealId = new Map<string, Set<string>>();
+
+  for (const owner of owners) {
+    const name = owner.proprietario.replace(/\s+/g, " ").trim();
+    const nameKey = normalizeText(name);
+    if (!name || !nameKey) continue;
+
+    let matchedSealIds: string[] = [];
+    if (owner.selo_id) {
+      matchedSealIds = sealIds.has(owner.selo_id) ? [owner.selo_id] : [];
+    } else {
+      const locationKey = normalizeArea(owner.localizacao);
+      const polygonKey = normalizeText(owner.poligonal);
+      const sealKey = normalizeSeal(owner.numero_selo);
+      if (!locationKey || !polygonKey || !sealKey) continue;
+      const key = `${locationKey}::${polygonKey}::${sealKey}`;
+      const matchingIds = sealIdsByMatchKey.get(key) || [];
+      if (matchingIds.length === 1) matchedSealIds = matchingIds;
+    }
+
+    for (const sealId of matchedSealIds) {
+      const nameKeys = nameKeysBySealId.get(sealId) || new Set<string>();
+      if (nameKeys.has(nameKey)) continue;
+      nameKeys.add(nameKey);
+      nameKeysBySealId.set(sealId, nameKeys);
+      const names = namesBySealId.get(sealId) || [];
+      names.push(name);
+      namesBySealId.set(sealId, names);
+    }
+  }
+
+  return namesBySealId;
+}

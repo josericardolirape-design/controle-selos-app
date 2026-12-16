@@ -70,7 +70,7 @@ import type {
 } from "../types/checklist";
 import { PWAInstallButton } from "./PWAInstallButton";
 import { AppsScriptHelperCard } from "./sync/AppsScriptHelperCard";
-import { ChecklistReviewPanel } from "./sync/ChecklistReviewPanel";
+import { ChecklistReviewPanel } from "./ChecklistReviewPanel";
 
 const ExcelBatchImportTab = lazy(() =>
   import("./servicos/ExcelBatchImportTab").then((m) => ({

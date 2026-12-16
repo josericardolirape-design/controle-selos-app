@@ -13,6 +13,7 @@ export interface AreaItem {
   nome: string;
   construtora: string;
   link_localizacao?: string | null;
+  rnl2_coluna_a?: string;
   version?: number;
   legacy_id?: string | null;
   updated_at?: string;

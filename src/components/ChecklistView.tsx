@@ -24,6 +24,7 @@ import {
   X,
 } from "lucide-react";
 import { useIsDesktop } from "../hooks/useIsDesktop";
+import { getSupabaseClient } from "../lib/supabaseClient";
 import { resolveRegionMap } from "../services/regionMaps";
 import type {
   AreaItem,
@@ -61,6 +62,11 @@ import {
   type FinalizedSortOrder,
 } from "../utils/sealListFilter";
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
+import {
+  buildChecklistOwnerNamesBySealId,
+  formatChecklistLot,
+  type ChecklistOwnerRecord,
+} from "../utils/checklistDisplay";
 
 interface ChecklistViewProps {
   areas: AreaItem[];
@@ -161,6 +167,8 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const isDesktop = useIsDesktop();
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
   const [servicosOrcamentoCache, setServicosOrcamentoCache] = useState<ServicoSeloItem[]>([]);
+  const [checklistOwners, setChecklistOwners] = useState<ChecklistOwnerRecord[]>([]);
+  const [checklistOwnersError, setChecklistOwnersError] = useState("");
 
   // Search / selection state
   const [construtoraFilter, setConstrutoraFilter] = useState("");
@@ -362,6 +370,100 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     };
   }, [syncVersion]);
 
+  useEffect(() => {
+    let active = true;
+    setChecklistOwners([]);
+    setChecklistOwnersError("");
+
+    if (!selectedLocalizacao || !selectedPoligonal) {
+      return () => {
+        active = false;
+      };
+    }
+
+    const loadOwners = async () => {
+      const locationKey = normalizeArea(selectedLocalizacao);
+      const polygonKey = normalizeText(selectedPoligonal);
+      const localRows = await db.moradores_cpf
+        .where("localizacao_normalizada")
+        .equals(locationKey)
+        .toArray();
+      const localMatches = localRows.filter(
+        (row) => normalizeText(row.poligonal_normalizada || row.poligonal) === polygonKey,
+      );
+      if (active) setChecklistOwners(localMatches);
+
+      const supabase = isConnected ? getSupabaseClient() : null;
+      if (!supabase) return;
+
+      const { data, error } = await supabase
+        .from("moradores_cpf")
+        .select("id, selo_id, localizacao, poligonal, numero_selo, proprietario")
+        .eq("localizacao_normalizada", locationKey)
+        .eq("poligonal_normalizada", polygonKey);
+
+      if (error) {
+        if (active) {
+          setChecklistOwnersError(
+            `Não foi possível consultar os titulares no Supabase: ${error.message}`,
+          );
+        }
+        return;
+      }
+
+      const remoteRows: ChecklistOwnerRecord[] = (data || []).map((row) => ({
+        id: String(row.id || ""),
+        selo_id: row.selo_id ? String(row.selo_id) : null,
+        localizacao: String(row.localizacao || ""),
+        poligonal: String(row.poligonal || ""),
+        numero_selo: String(row.numero_selo || ""),
+        proprietario: String(row.proprietario || ""),
+      }));
+      const rowsById = new Map<string, ChecklistOwnerRecord>(
+        localMatches.map((row) => [row.id, row]),
+      );
+      for (const row of remoteRows) {
+        if (!row.id) continue;
+        const localRow = rowsById.get(row.id);
+        rowsById.set(
+          row.id,
+          !row.proprietario.trim() && localRow?.proprietario.trim()
+            ? { ...row, proprietario: localRow.proprietario }
+            : row,
+        );
+      }
+      if (active) setChecklistOwners(Array.from(rowsById.values()));
+    };
+
+    void loadOwners().catch((error: unknown) => {
+      if (active) {
+        setChecklistOwnersError(
+          error instanceof Error
+            ? `Não foi possível carregar os titulares do checklist: ${error.message}`
+            : "Não foi possível carregar os titulares do checklist.",
+        );
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [isConnected, selectedLocalizacao, selectedPoligonal, syncVersion]);
+
+  const sealsForSelectedChecklist = useMemo(() => {
+    const base = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    return base.filter(
+      (seal) =>
+        normalizeArea(seal.localizacao) === normalizeArea(selectedLocalizacao) &&
+        normalizeText(seal.poligonal) === normalizeText(selectedPoligonal),
+    );
+  }, [selosTodos, selosEmAndamento, selectedLocalizacao, selectedPoligonal]);
+
+  const checklistOwnerNamesBySealId = useMemo(
+    () => buildChecklistOwnerNamesBySealId(sealsForSelectedChecklist, checklistOwners),
+    [sealsForSelectedChecklist, checklistOwners],
+  );
+
   const orcamentoLookup = useMemo(() => {
     const exact = new Map<string, SeloOrcamentoAuditado>();
     const byLocAndSeal = new Map<string, SeloOrcamentoAuditado[]>();
@@ -421,6 +523,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     if (!key) return null;
     return areas.find((a) => normalizeArea(a.nome) === key) || null;
   }, [areas, selectedLocalizacao]);
+  const selectedLotLabel = formatChecklistLot(selectedArea?.rnl2_coluna_a);
 
   const selectedAreaTheme = useMemo(
     () => getConstrutoraTheme(selectedArea?.construtora),
@@ -1326,6 +1429,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     {areaSuggestions.map((area) => {
                       const polyCount = (poligonaisPorArea[normalizeArea(area.nome)] || []).length;
                       const compTheme = getConstrutoraTheme(area.construtora);
+                      const lotLabel = formatChecklistLot(area.rnl2_coluna_a);
                       return (
                         <button
                           key={area.id}
@@ -1344,12 +1448,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
                                 <span>{area.construtora}</span>
                               </span>
-                              {area.rnl2_coluna_a ? (
-                                <span className="text-[11px] font-mono-tabular font-medium text-slate-500">
-                                  ·{" "}
-                                  {/^\d+[A-Za-z]?$/.test(area.rnl2_coluna_a.trim())
-                                    ? `Lote ${area.rnl2_coluna_a.trim()}`
-                                    : area.rnl2_coluna_a.trim()}
+                              {lotLabel ? (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[11px] font-bold text-slate-600">
+                                  {lotLabel}
                                 </span>
                               ) : null}
                               {polyCount > 0 ? (
@@ -1749,14 +1850,12 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         <Building2 className={`w-3.5 h-3.5 ${selectedAreaTheme.iconClass}`} />
                         <span>{selectedArea?.construtora || "Construtora não definida"}</span>
                       </span>
-                      {selectedArea?.rnl2_coluna_a ? (
+                      {selectedLotLabel ? (
                         <span
-                          title={`Lote / Coluna A (RNL2): ${selectedArea.rnl2_coluna_a}`}
-                          className="inline-flex items-center px-2 py-0.5 rounded-md border border-slate-200/90 bg-white/85 text-[11px] font-semibold text-slate-600 font-mono-tabular max-w-full truncate"
+                          title={`Lote / Coluna A (RNL2): ${selectedArea?.rnl2_coluna_a || ""}`}
+                          className="inline-flex items-center px-2.5 py-1 rounded-lg border border-slate-200/90 bg-white/85 text-xs font-extrabold tracking-wide text-slate-600 max-w-full truncate"
                         >
-                          {/^\d+[A-Za-z]?$/.test(selectedArea.rnl2_coluna_a.trim())
-                            ? `Lote ${selectedArea.rnl2_coluna_a.trim()}`
-                            : selectedArea.rnl2_coluna_a.trim()}
+                          {selectedLotLabel}
                         </span>
                       ) : null}
                     </div>
@@ -1956,6 +2055,15 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     </div>
                   )}
 
+                  {checklistOwnersError && (
+                    <p
+                      role="alert"
+                      className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    >
+                      {checklistOwnersError}
+                    </p>
+                  )}
+
                   <p className="text-xs text-slate-500">
                     {sealListTab === "em_andamento"
                       ? "Toque em um selo abaixo para finalizar, editar ou anotar pendência."
@@ -2016,6 +2124,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                           const elapsed = daysElapsedLabel(selo.data_inicio);
                           const orcAudit = getSeloOrcamentoAudit(selo);
                           const pdfHref = buildOptimizedPdfOpenUrl(selo.laudo_pdf_url);
+                          const ownerNames = checklistOwnerNamesBySealId.get(selo.id) || [];
                           return (
                             <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
                               <div className="flex items-start justify-between gap-3">
@@ -2079,6 +2188,15 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                       </span>
                                     )}
                                   </div>
+                                  {ownerNames.length > 0 && (
+                                    <div className="flex items-start gap-1.5 text-xs text-slate-700">
+                                      <Users className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+                                      <span>
+                                        <span className="font-semibold">Titular(es): </span>
+                                        {ownerNames.join(" · ")}
+                                      </span>
+                                    </div>
+                                  )}
                                   <div className="text-xs text-slate-500 font-mono-tabular">
                                     Início: {formatDateBR(selo.data_inicio)}
                                     {elapsed ? (
@@ -2283,6 +2401,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                           const duration = computeDurationDays(selo.data_inicio, selo.data_fim);
                           const orcAudit = getSeloOrcamentoAudit(selo);
                           const pdfHref = buildOptimizedPdfOpenUrl(selo.laudo_pdf_url);
+                          const ownerNames = checklistOwnerNamesBySealId.get(selo.id) || [];
                           return (
                             <div key={selo.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2.5">
                               <div className="flex items-start justify-between gap-3">
@@ -2350,6 +2469,15 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                       </span>
                                     )}
                                   </div>
+                                  {ownerNames.length > 0 && (
+                                    <div className="flex items-start gap-1.5 text-xs text-slate-700">
+                                      <Users className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+                                      <span>
+                                        <span className="font-semibold">Titular(es): </span>
+                                        {ownerNames.join(" · ")}
+                                      </span>
+                                    </div>
+                                  )}
                                   <div className="text-xs text-slate-500 font-mono-tabular">
                                     {selo.data_fim ? `Fim: ${formatDateBR(selo.data_fim)}` : "Finalizado"}
                                     {selo.data_inicio ? (
