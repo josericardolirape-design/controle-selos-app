@@ -1,5 +1,7 @@
 import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
 import type { SeloItem } from "../types/checklist";
+import { extractPolyCore } from "./acompanhamentoSelosBatch";
+import type { SeloOrcamentoAuditado } from "./executiveAnalytics";
 
 export type ChecklistOwnerRecord = {
   id: string;
@@ -11,6 +13,46 @@ export type ChecklistOwnerRecord = {
 };
 
 type ChecklistSealMatch = Pick<SeloItem, "id" | "localizacao" | "poligonal" | "numero_selo">;
+
+export type ChecklistBudgetAudit = Pick<
+  SeloOrcamentoAuditado,
+  "isAcima" | "valorFinalTotal" | "teto" | "excedente" | "percentualTeto"
+>;
+
+export interface ChecklistBudgetLookup {
+  exact: Map<string, ChecklistBudgetAudit>;
+  byLocAndSeal: Map<string, ChecklistBudgetAudit[]>;
+}
+
+export function buildChecklistBudgetLookup(
+  audits: SeloOrcamentoAuditado[],
+): ChecklistBudgetLookup {
+  const exact = new Map<string, ChecklistBudgetAudit>();
+  const byLocAndSeal = new Map<string, ChecklistBudgetAudit[]>();
+
+  for (const item of audits) {
+    const locKey = normalizeArea(item.localizacao);
+    const polyCore = extractPolyCore(item.poligonal) || normalizeText(item.poligonal);
+    const sealKey = normalizeSeal(item.numeroSelo);
+    if (!locKey || !sealKey) continue;
+
+    const audit: ChecklistBudgetAudit = {
+      isAcima: item.isAcima,
+      valorFinalTotal: item.valorFinalTotal,
+      teto: item.teto,
+      excedente: item.excedente,
+      percentualTeto: item.percentualTeto,
+    };
+    exact.set(`${locKey}::${polyCore}::${sealKey}`, audit);
+
+    const locSealKey = `${locKey}::${sealKey}`;
+    const candidates = byLocAndSeal.get(locSealKey) || [];
+    candidates.push(audit);
+    byLocAndSeal.set(locSealKey, candidates);
+  }
+
+  return { exact, byLocAndSeal };
+}
 
 export function formatChecklistLot(value?: string | null): string {
   const clean = String(value || "").trim();

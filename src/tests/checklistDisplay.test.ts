@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildChecklistBudgetLookup,
   buildChecklistOwnerNamesBySealId,
   formatChecklistLot,
 } from "../utils/checklistDisplay";
@@ -14,6 +15,38 @@ describe("formatChecklistLot", () => {
     expect(formatChecklistLot("LOTE 01 - OS 12")).toBe("Lote 1");
     expect(formatChecklistLot("Coluna A")).toBe("Coluna A");
     expect(formatChecklistLot("  ")).toBe("");
+  });
+});
+
+describe("buildChecklistBudgetLookup", () => {
+  it("indexes audits and retains only values used by the checklist", () => {
+    const lookup = buildChecklistBudgetLookup([
+      {
+        key: "audit-1",
+        numeroSelo: "101",
+        localizacao: "Área A",
+        poligonal: "Poligonal 01",
+        construtora: "Construtora",
+        proprietario: "Titular",
+        status: "em_andamento",
+        valorFinalTotal: 1250,
+        teto: 1000,
+        excedente: 250,
+        percentualTeto: 125,
+        isAcima: true,
+        qtdItens: 3,
+        servicoIds: ["service-1", "service-2"],
+      },
+    ]);
+
+    expect(lookup.exact.get("area a::1::101")).toEqual({
+      isAcima: true,
+      valorFinalTotal: 1250,
+      teto: 1000,
+      excedente: 250,
+      percentualTeto: 125,
+    });
+    expect(lookup.byLocAndSeal.get("area a::101")).toHaveLength(1);
   });
 });
 

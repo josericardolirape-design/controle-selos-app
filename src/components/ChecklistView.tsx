@@ -31,7 +31,6 @@ import type {
   PoligonalItem,
   RegionMapsMap,
   SeloItem,
-  ServicoSeloItem,
 } from "../types/checklist";
 import { db } from "../db/dexieDb";
 import {
@@ -50,7 +49,6 @@ import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import {
   SELO_TETO_ORCAMENTO,
   computeSelosOrcamentoResumo,
-  type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
@@ -63,8 +61,11 @@ import {
 } from "../utils/sealListFilter";
 import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 import {
+  buildChecklistBudgetLookup,
   buildChecklistOwnerNamesBySealId,
   formatChecklistLot,
+  type ChecklistBudgetAudit,
+  type ChecklistBudgetLookup,
   type ChecklistOwnerRecord,
 } from "../utils/checklistDisplay";
 
@@ -166,7 +167,10 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
 }) => {
   const isDesktop = useIsDesktop();
   const [mode, setMode] = useState<"pesquisar" | "cadastrar">("pesquisar");
-  const [servicosOrcamentoCache, setServicosOrcamentoCache] = useState<ServicoSeloItem[]>([]);
+  const [orcamentoLookup, setOrcamentoLookup] = useState<ChecklistBudgetLookup>(() =>
+    buildChecklistBudgetLookup([]),
+  );
+  const [orcamentoError, setOrcamentoError] = useState("");
   const [checklistOwners, setChecklistOwners] = useState<ChecklistOwnerRecord[]>([]);
   const [checklistOwnersError, setChecklistOwnersError] = useState("");
 
@@ -357,18 +361,32 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
 
   useEffect(() => {
     let active = true;
+    const selosBase = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
+    setOrcamentoError("");
     void db.servicos_selos
       .toArray()
       .then((rows) => {
-        if (active) setServicosOrcamentoCache(rows);
+        const resumo = computeSelosOrcamentoResumo({
+          servicos: rows,
+          selos: selosBase,
+          areas,
+        });
+        if (active) setOrcamentoLookup(buildChecklistBudgetLookup(resumo.todosAuditados));
       })
-      .catch(() => {
-        if (active) setServicosOrcamentoCache([]);
+      .catch((error: unknown) => {
+        if (!active) return;
+        console.error("Erro ao carregar os dados de orçamento do checklist:", error);
+        setOrcamentoLookup(buildChecklistBudgetLookup([]));
+        setOrcamentoError(
+          error instanceof Error
+            ? `Não foi possível carregar os dados de orçamento: ${error.message}`
+            : "Não foi possível carregar os dados de orçamento do checklist.",
+        );
       });
     return () => {
       active = false;
     };
-  }, [syncVersion]);
+  }, [syncVersion, selosTodos, selosEmAndamento, areas]);
 
   useEffect(() => {
     let active = true;
@@ -464,33 +482,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     [sealsForSelectedChecklist, checklistOwners],
   );
 
-  const orcamentoLookup = useMemo(() => {
-    const exact = new Map<string, SeloOrcamentoAuditado>();
-    const byLocAndSeal = new Map<string, SeloOrcamentoAuditado[]>();
-    if (servicosOrcamentoCache.length === 0) {
-      return { exact, byLocAndSeal };
-    }
-    const selosBase = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
-    const resumo = computeSelosOrcamentoResumo({
-      servicos: servicosOrcamentoCache,
-      selos: selosBase,
-      areas,
-    });
-    for (const item of resumo.todosAuditados) {
-      const locKey = normalizeArea(item.localizacao);
-      const polyCore = extractPolyCore(item.poligonal) || normalizeText(item.poligonal);
-      const sealKey = normalizeSeal(item.numeroSelo);
-      if (!locKey || !sealKey) continue;
-      exact.set(`${locKey}::${polyCore}::${sealKey}`, item);
-      const lsKey = `${locKey}::${sealKey}`;
-      const list = byLocAndSeal.get(lsKey) || [];
-      list.push(item);
-      byLocAndSeal.set(lsKey, list);
-    }
-    return { exact, byLocAndSeal };
-  }, [servicosOrcamentoCache, selosTodos, selosEmAndamento, areas]);
-
-  const getSeloOrcamentoAudit = (selo: SeloItem): SeloOrcamentoAuditado | null => {
+  const getSeloOrcamentoAudit = (selo: SeloItem): ChecklistBudgetAudit | null => {
     const locKey = normalizeArea(selo.localizacao);
     const sealKey = normalizeSeal(selo.numero_selo);
     if (!locKey || !sealKey) return null;
@@ -2061,6 +2053,14 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                     >
                       {checklistOwnersError}
+                    </p>
+                  )}
+                  {orcamentoError && (
+                    <p
+                      role="alert"
+                      className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    >
+                      {orcamentoError}
                     </p>
                   )}
 

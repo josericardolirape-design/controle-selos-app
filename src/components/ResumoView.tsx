@@ -51,12 +51,12 @@ import {
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
 import {
-  groupSealsByLocationAlpha,
   type PrazoPrintOption,
   type ResumoLocalizacaoItem,
   type ResumoSeloEmAndamentoItem,
   type TetoPrintOption,
 } from "../utils/resumoPdf";
+import { groupSealsByLocationAlpha } from "../utils/resumoData";
 import { computeDurationDays } from "../utils/sealListFilter";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 
