@@ -585,6 +585,7 @@ export default function App() {
     adicao: number;
     supressao: number;
     responsavel: string;
+    allowDuplicate?: boolean;
   }): Promise<ServicoSeloItem> => {
     const created = await createLocalServicoSeloAndEnqueue(db, syncEngine, payload);
     await refreshFromDexie();

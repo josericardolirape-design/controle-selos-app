@@ -1,7 +1,7 @@
 import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
-import { round2, round3 } from "./excelServicosBatch";
+import { locationsAliasMatch, round2, round3 } from "./excelServicosBatch";
 import { getServicoOrigemInfo, isRowAppAdded } from "./servicosFinancials";
 import {
   createCanonicalSealLookupIndex,
@@ -16,6 +16,7 @@ export interface DedupCandidateRow extends ServicoSeloItem {
 
 export interface DedupSurvivorPatch {
   id: string;
+  expected_version: number;
   selo_id?: string | null;
   localizacao_tratada?: string;
   poligonal_tratada?: string;
@@ -37,6 +38,7 @@ export interface DedupAffectedSealSummary {
   poligonal: string;
   keptCount: number;
   deleteCount: number;
+  reviewCount: number;
   googleVsExcelCount: number;
   repeatedBatchCount: number;
 }
@@ -46,13 +48,49 @@ export interface ServicosDedupPlan {
   totalValidSeals: number;
   affectedSealsCount: number;
   duplicateRowsToDelete: number;
+  reviewRequiredRowsCount: number;
   googleVsExcelCount: number;
   repeatedBatchCount: number;
   normalizationFixesCount: number;
   deleteIds: string[];
+  deleteVersions: Record<string, number>;
   survivorPatches: DedupSurvivorPatch[];
   sealSamples: DedupAffectedSealSummary[];
   sqlPreview: string;
+}
+
+export function findPossibleManualServiceDuplicates(params: {
+  servicos: ServicoSeloItem[];
+  localizacao: string;
+  poligonal: string;
+  numeroSelo: string;
+  tipoServico: string;
+  servico: string;
+  quantidade: number;
+}): ServicoSeloItem[] {
+  const targetSeal = normalizeSeal(params.numeroSelo);
+  const targetPoly =
+    extractPolyCore(params.poligonal) || normalizeText(params.poligonal);
+  const targetType = normalizeArea(params.tipoServico);
+  const targetDescription = normalizeArea(params.servico);
+  const targetQuantity = round3(params.quantidade);
+
+  if (!targetSeal || !targetPoly || !targetType || !targetDescription) return [];
+
+  return params.servicos.filter((row) => {
+    const rowPoly =
+      extractPolyCore(row.poligonalTratada || "") ||
+      normalizeText(row.poligonalTratada || "");
+    return (
+      locationsAliasMatch(row.localizacaoTratada || "", params.localizacao) &&
+      normalizeSeal(row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`) ===
+        targetSeal &&
+      rowPoly === targetPoly &&
+      normalizeArea(row.colM?.valorFormatado || "") === targetType &&
+      normalizeArea(row.colO?.valorFormatado || "") === targetDescription &&
+      round3(getItemQtdPrevista(row)) === targetQuantity
+    );
+  });
 }
 
 function extractImportFileTag(log: string | undefined): string {
@@ -146,17 +184,26 @@ function buildRowServiceMatchTuple(row: DedupCandidateRow): {
   };
 }
 
-function buildSqlFallbackForPlan(deleteIds: string[]): string {
+function buildSqlFallbackForPlan(
+  deleteIds: string[],
+  deleteVersions: Record<string, number>,
+  survivorPatches: DedupSurvivorPatch[],
+): string {
   if (deleteIds.length === 0) {
     return "-- Nenhum registro duplicado encontrado para remoção.";
   }
+  if (survivorPatches.length > 0) {
+    return "-- SQL manual indisponível: este plano exige atualizar sobreviventes antes de excluir. Use a execução protegida no aplicativo.";
+  }
   const sampleIds = deleteIds.slice(0, 500);
-  const quoted = sampleIds.map((id) => `'${id.replace(/'/g, "")}'`).join(", ");
+  const versionedIds = sampleIds
+    .map((id) => `('${id.replace(/'/g, "")}', ${deleteVersions[id] ?? 1})`)
+    .join(", ");
   const truncationNote =
     deleteIds.length > sampleIds.length
       ? `\n-- Mostrando os primeiros ${sampleIds.length} de ${deleteIds.length} IDs duplicados. Use o botão "Remover duplicados agora" no aplicativo para limpar todos automaticamente.`
       : "";
-  return `-- Remoção segura apenas dos IDs excedentes identificados pela auditoria${truncationNote}\nDELETE FROM public.servicos_selos\nWHERE id IN (${quoted});`;
+  return `-- Remoção apenas se os registros ainda tiverem as versões verificadas pela auditoria${truncationNote}\nDELETE FROM public.servicos_selos\nWHERE (id, version) IN (${versionedIds});`;
 }
 
 export function buildServicosDedupPlan(params: {
@@ -203,6 +250,7 @@ export function buildServicosDedupPlan(params: {
   }
 
   const deleteIdSet = new Set<string>();
+  const deleteVersions: Record<string, number> = {};
   const survivorPatches: DedupSurvivorPatch[] = [];
   const sealSamples: DedupAffectedSealSummary[] = [];
   let googleVsExcelCount = 0;
@@ -253,13 +301,15 @@ export function buildServicosDedupPlan(params: {
     const absorbDuplicateOntoSurvivor = (
       survivorId: string,
       dupId: string,
-    ) => {
+    ): boolean => {
       const surv = activeStateById.get(survivorId);
       const dup = activeStateById.get(dupId);
-      if (!surv || !dup) return;
+      if (!surv || !dup) return false;
 
       const dupHasMeasure = dup.adicao !== 0 || dup.supressao !== 0;
       const survHasMeasure = surv.adicao !== 0 || surv.supressao !== 0;
+      if (dupHasMeasure && survHasMeasure) return false;
+
       if (dupHasMeasure && !survHasMeasure) {
         surv.adicao = dup.adicao;
         surv.supressao = dup.supressao;
@@ -285,9 +335,12 @@ export function buildServicosDedupPlan(params: {
         surv.colW = dup.colW;
         surv.modified = true;
       }
+
+      return true;
     };
 
     const sealDeletedIds = new Set<string>();
+    const sealReviewIds = new Set<string>();
     let sealGoogleVsExcel = 0;
     let sealRepeatedBatch = 0;
 
@@ -312,17 +365,24 @@ export function buildServicosDedupPlan(params: {
 
         if (matchingExcel && matchingExcel.id && pRow.id) {
           absorbedExcelIds.add(matchingExcel.id);
-          absorbDuplicateOntoSurvivor(matchingExcel.id, pRow.id);
-          sealDeletedIds.add(pRow.id);
-          deleteIdSet.add(pRow.id);
-          sealGoogleVsExcel += 1;
-          googleVsExcelCount += 1;
+          if (absorbDuplicateOntoSurvivor(matchingExcel.id, pRow.id)) {
+            sealDeletedIds.add(pRow.id);
+            deleteIdSet.add(pRow.id);
+            deleteVersions[pRow.id] = Number(pRow.version ?? 1);
+            sealGoogleVsExcel += 1;
+            googleVsExcelCount += 1;
+          } else {
+            sealReviewIds.add(pRow.id);
+          }
         }
+
       }
     }
 
     // 2. Deduplicação por serviço + ocorrência dentro do mesmo selo (ex.: variações de área/poligonal ou reenvio)
-    const remainingRows = bucket.rows.filter((r) => r.id && !sealDeletedIds.has(r.id));
+    const remainingRows = bucket.rows.filter(
+      (r) => r.id && !sealDeletedIds.has(r.id) && !sealReviewIds.has(r.id),
+    );
     const byServiceKey = new Map<string, DedupCandidateRow[]>();
     for (const r of remainingRows) {
       const tuple = buildRowServiceMatchTuple(r);
@@ -389,11 +449,15 @@ export function buildServicosDedupPlan(params: {
         for (let i = 1; i < ordered.length; i += 1) {
           const dup = ordered[i];
           if (!dup.id || !survivor.id) continue;
-          absorbDuplicateOntoSurvivor(survivor.id, dup.id);
-          sealDeletedIds.add(dup.id);
-          deleteIdSet.add(dup.id);
-          sealRepeatedBatch += 1;
-          repeatedBatchCount += 1;
+          if (absorbDuplicateOntoSurvivor(survivor.id, dup.id)) {
+            sealDeletedIds.add(dup.id);
+            deleteIdSet.add(dup.id);
+            deleteVersions[dup.id] = Number(dup.version ?? 1);
+            sealRepeatedBatch += 1;
+            repeatedBatchCount += 1;
+          } else {
+            sealReviewIds.add(dup.id);
+          }
         }
       }
     }
@@ -406,6 +470,7 @@ export function buildServicosDedupPlan(params: {
 
       const patch: DedupSurvivorPatch = {
         id: surv.id,
+        expected_version: Number(surv.version ?? 1),
         localItemPatch: {},
       };
       let hasChange = false;
@@ -492,14 +557,15 @@ export function buildServicosDedupPlan(params: {
       }
     }
 
-    if (sealDeletedIds.size > 0) {
+    if (sealDeletedIds.size > 0 || sealReviewIds.size > 0) {
       sealSamples.push({
         key: bucket.key,
         numeroSelo: bucket.numeroSelo,
         localizacao: bucket.localizacao,
         poligonal: bucket.poligonal,
-        keptCount: sealSurvivors.length,
+        keptCount: bucket.rows.length - sealDeletedIds.size,
         deleteCount: sealDeletedIds.size,
+        reviewCount: sealReviewIds.size,
         googleVsExcelCount: sealGoogleVsExcel,
         repeatedBatchCount: sealRepeatedBatch,
       });
@@ -519,12 +585,14 @@ export function buildServicosDedupPlan(params: {
     totalValidSeals: sealBuckets.size,
     affectedSealsCount: sealSamples.length,
     duplicateRowsToDelete: deleteIds.length,
+    reviewRequiredRowsCount: sealSamples.reduce((sum, sample) => sum + sample.reviewCount, 0),
+    deleteVersions,
     googleVsExcelCount,
     repeatedBatchCount,
     normalizationFixesCount,
     deleteIds,
     survivorPatches,
     sealSamples,
-    sqlPreview: buildSqlFallbackForPlan(deleteIds),
+    sqlPreview: buildSqlFallbackForPlan(deleteIds, deleteVersions, survivorPatches),
   };
 }

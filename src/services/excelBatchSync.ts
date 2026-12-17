@@ -12,7 +12,6 @@ import {
   type ExcelParsedServicoRow,
   type ExistingServicoFingerprintSource,
   buildExcelSealMatchKey,
-  extractBaseKeyFromExistingRow,
   formatNumberBR,
   isAppAddedSource,
   isLegacySheetSource,
@@ -105,8 +104,8 @@ export async function loadExistingActiveFingerprints(
 
       while (true) {
         const selectCols = includeImportHash
-          ? "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, import_hash"
-          : "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro";
+          ? "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, import_hash, version"
+          : "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, version";
 
         const { data, error } = await supabase
           .from("servicos_selos")
@@ -182,6 +181,7 @@ export async function loadExistingActiveFingerprints(
         supressao: local.supressao ?? 0,
         data_registro: local.dataRegistro || "",
         log_registro: local.logRegistro || "",
+        version: local.version ?? 1,
       });
     }
   }
@@ -214,6 +214,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       skippedByConstraintCount: 0,
       failedChunks: 0,
     };
+  }
+  if (rows.some((row) => !row.importHash.trim())) {
+    throw new Error("Importação cancelada: há linhas sem chave estável de deduplicação.");
   }
 
   const localSelos =
@@ -254,12 +257,11 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   const workingRows: ExcelParsedServicoRow[] = rows.map((r) => ({ ...r }));
   let replacedLegacyCount = 0;
   let preservedMeasurementsCount = 0;
+  const rowsToDelete: Array<{ id: string; expectedVersion: number }> = [];
 
   const candidateSources =
     params.existingSourcesSnapshot ||
     (await loadExistingActiveFingerprints(supabase)).sources;
-
-  const deletedOldIds = new Set<string>();
 
   if (replaceLegacy || replacePrevExcel) {
     const existingForUploadedSeals = candidateSources.filter((src) => {
@@ -294,7 +296,6 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       });
     });
 
-    const idsToDelete: string[] = [];
     const availableNewRowsBySeloIdAndDesc = new Map<string, ExcelParsedServicoRow[]>();
     const availableNewRowsBySealAndDesc = new Map<string, ExcelParsedServicoRow[]>();
     for (let idx = 0; idx < workingRows.length; idx += 1) {
@@ -369,41 +370,14 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       }
 
       if (oldRow.id) {
-        idsToDelete.push(String(oldRow.id));
-        deletedOldIds.add(String(oldRow.id));
+        rowsToDelete.push({
+          id: String(oldRow.id),
+          expectedVersion: Number(oldRow.version ?? 1),
+        });
       }
     }
 
-    if (idsToDelete.length > 0) {
-      const delChunkSize = 150;
-      for (let i = 0; i < idsToDelete.length; i += delChunkSize) {
-        const delChunk = idsToDelete.slice(i, i + delChunkSize);
-        const { error: delErr } = await supabase
-          .from("servicos_selos")
-          .delete()
-          .in("id", delChunk);
-        if (delErr) {
-          throw new Error(
-            `Não foi possível substituir os itens antigos da Planilha Google no Supabase (${delErr.message}). Confirme que seu perfil tem papel de administrador.`,
-          );
-        }
-        await db.servicos_selos.bulkDelete(delChunk);
-        replacedLegacyCount += delChunk.length;
-      }
-    }
   }
-
-  // Índice defensivo das chaves já existentes para o fallback caso `import_hash` ainda não exista no Supabase
-  const activeBaseCounts = new Map<string, number>();
-  const activeImportHashes = new Set<string>();
-  for (const src of candidateSources) {
-    if (src.id && deletedOldIds.has(String(src.id))) continue;
-    if (replaceLegacy && isLegacySheetSource(src)) continue;
-    if (src.import_hash) activeImportHashes.add(String(src.import_hash));
-    const bKey = extractBaseKeyFromExistingRow(src);
-    activeBaseCounts.set(bKey, (activeBaseCounts.get(bKey) ?? 0) + 1);
-  }
-  const fallbackInsertedCounters = new Map<string, number>();
 
   const chunkSize = 200;
   const nowStr = nowTimestampBR();
@@ -469,15 +443,6 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
           }
         : basePayload;
 
-      const withExtended = supportsExtendedCols
-        ? {
-            ...withColW,
-            laudo: row.laudo,
-            item_numero: row.itemNumero,
-            import_hash: row.importHash,
-          }
-        : withColW;
-
       return {
         row,
         id,
@@ -488,27 +453,43 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         valorFinalDisplay,
         basePayload,
         withColW,
-        withExtended,
       };
     });
 
     let insertedIds: Set<string> | null = null;
     let chunkError: string | null = null;
 
-    if (supportsExtendedCols) {
+    for (let attempt = 0; attempt < 3 && !insertedIds && !chunkError; attempt += 1) {
+      const payloadList = prepared.map((p) => {
+        const base = supportsColW ? p.withColW : p.basePayload;
+        const withHash = { ...base, import_hash: p.row.importHash };
+        return supportsExtendedCols
+          ? {
+              ...withHash,
+              laudo: p.row.laudo,
+              item_numero: p.row.itemNumero,
+            }
+          : withHash;
+      });
       const { data, error } = await supabase
         .from("servicos_selos")
-        .upsert(
-          prepared.map((p) => p.withExtended),
-          { onConflict: "import_hash", ignoreDuplicates: true },
-        )
+        .upsert(payloadList, {
+          onConflict: "import_hash",
+          ignoreDuplicates: true,
+        })
         .select("id");
 
       if (!error) {
         insertedIds = new Set((data || []).map((d: { id: string }) => String(d.id)));
-      } else if (/import_hash|laudo|item_numero|on conflict|constraint/i.test(error.message)) {
+        break;
+      }
+
+      if (/import_hash|on conflict|constraint/i.test(error.message)) {
+        chunkError =
+          "Importação cancelada: o Supabase precisa da coluna import_hash e do respectivo índice único para garantir idempotência. Aplique a definição atual de supabase/schema.sql e tente novamente.";
+      } else if (supportsExtendedCols && /laudo|item_numero/i.test(error.message)) {
         supportsExtendedCols = false;
-      } else if (/col_w_|valor_final/i.test(error.message)) {
+      } else if (supportsColW && /col_w_|valor_final/i.test(error.message)) {
         supportsColW = false;
       } else {
         chunkError = error.message;
@@ -516,37 +497,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     }
 
     if (!insertedIds && !chunkError) {
-      const filteredForFallback = prepared.filter((p) => {
-        if (p.row.importHash && activeImportHashes.has(p.row.importHash)) return false;
-        const nextOcc = (fallbackInsertedCounters.get(p.row.baseKey) ?? 0) + 1;
-        fallbackInsertedCounters.set(p.row.baseKey, nextOcc);
-        const existingCount = activeBaseCounts.get(p.row.baseKey) ?? 0;
-        return nextOcc > existingCount;
-      });
-      if (filteredForFallback.length === 0) {
-        insertedIds = new Set<string>();
-      } else {
-        const payloadList = filteredForFallback.map((p) =>
-          supportsColW ? p.withColW : p.basePayload,
-        );
-        const res = await supabase.from("servicos_selos").insert(payloadList).select("id");
-        if (res.error && supportsColW && /col_w_|valor_final/i.test(res.error.message)) {
-          supportsColW = false;
-          const retry = await supabase
-            .from("servicos_selos")
-            .insert(filteredForFallback.map((p) => p.basePayload))
-            .select("id");
-          if (retry.error) {
-            chunkError = retry.error.message;
-          } else {
-            insertedIds = new Set((retry.data || []).map((d: { id: string }) => String(d.id)));
-          }
-        } else if (res.error) {
-          chunkError = res.error.message;
-        } else {
-          insertedIds = new Set((res.data || []).map((d: { id: string }) => String(d.id)));
-        }
-      }
+      chunkError = "Importação cancelada: não foi possível confirmar a gravação idempotente.";
     }
 
     if (chunkError) {
@@ -624,6 +575,41 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       sent: Math.min(start + chunk.length, workingRows.length),
       total: workingRows.length,
     });
+  }
+
+  if (rowsToDelete.length > 0) {
+    if (failedChunks > 0) {
+      lastErrorMessage = `${lastErrorMessage || "Falha na importação."} Os registros anteriores foram mantidos porque nem todos os novos itens foram gravados.`;
+    } else {
+      const deleteChunkSize = 50;
+      for (let i = 0; i < rowsToDelete.length; i += deleteChunkSize) {
+        const chunk = rowsToDelete.slice(i, i + deleteChunkSize);
+        const versionFilter = chunk
+          .map((row) => `and(id.eq.${row.id},version.eq.${row.expectedVersion})`)
+          .join(",");
+        const { data: deletedRows, error: delErr } = await supabase
+          .from("servicos_selos")
+          .delete()
+          .or(versionFilter)
+          .select("id");
+        if (delErr) {
+          failedChunks += 1;
+          lastErrorMessage = `Substituição interrompida no Supabase (${delErr.message}). Os itens novos foram gravados; os registros antigos restantes foram mantidos.`;
+          break;
+        }
+        const deletedIds = (deletedRows || []).map((row: { id: string }) => String(row.id));
+        if (deletedIds.length > 0) {
+          await db.servicos_selos.bulkDelete(deletedIds);
+          replacedLegacyCount += deletedIds.length;
+        }
+        if (deletedIds.length !== chunk.length) {
+          failedChunks += 1;
+          lastErrorMessage =
+            "Substituição interrompida porque um ou mais registros antigos mudaram desde a verificação. Os itens novos foram gravados; execute uma nova auditoria/importação para revisar o restante.";
+          break;
+        }
+      }
+    }
   }
 
   return {

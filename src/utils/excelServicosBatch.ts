@@ -78,6 +78,7 @@ export interface ExistingServicoFingerprintSource {
   data_registro?: string | null;
   log_registro?: string | null;
   import_hash?: string | null;
+  version?: number | null;
 }
 
 export interface ClassifyBatchOptions {

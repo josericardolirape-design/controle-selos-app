@@ -2048,6 +2048,7 @@ export async function createLocalServicoSeloAndEnqueue(
     adicao: number;
     supressao: number;
     responsavel: string;
+    allowDuplicate?: boolean;
   },
 ): Promise<ServicoSeloItem> {
   const loc = payload.localizacao.trim();
@@ -2084,7 +2085,7 @@ export async function createLocalServicoSeloAndEnqueue(
         normalizeArea(r.colO?.valorFormatado || "") === servNorm,
     )
     .first();
-  if (dupLocalPending) {
+  if (dupLocalPending && !payload.allowDuplicate) {
     return dupLocalPending;
   }
 

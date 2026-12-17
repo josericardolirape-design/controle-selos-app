@@ -216,10 +216,13 @@ export async function executeServicosDeduplication(params: {
         }
 
         if (Object.keys(remotePayload).length > 0) {
-          const { error } = await params.supabase
+          const { data, error } = await params.supabase
             .from("servicos_selos")
             .update(remotePayload)
-            .eq("id", patch.id);
+            .eq("id", patch.id)
+            .eq("version", patch.expected_version)
+            .select("id")
+            .maybeSingle();
           if (error && supportsColW && /col_w_|valor_final/i.test(error.message)) {
             supportsColW = false;
             delete remotePayload.valor_final;
@@ -229,20 +232,42 @@ export async function executeServicosDeduplication(params: {
               const retry = await params.supabase
                 .from("servicos_selos")
                 .update(remotePayload)
-                .eq("id", patch.id);
-              if (retry.error) {
-                errors.push(`Erro ao atualizar item ${patch.id}: ${retry.error.message}`);
+                .eq("id", patch.id)
+                .eq("version", patch.expected_version)
+                .select("id")
+                .maybeSingle();
+              if (retry.error || !retry.data) {
+                errors.push(
+                  `Erro ao confirmar atualização do sobrevivente ${patch.id}: ${
+                    retry.error?.message || "registro não encontrado ou sem permissão"
+                  }`,
+                );
                 continue;
               }
+            } else {
+              errors.push(
+                `Não foi possível atualizar o sobrevivente ${patch.id} com as colunas disponíveis.`,
+              );
+              continue;
             }
-          } else if (error) {
-            errors.push(`Erro ao atualizar item ${patch.id}: ${error.message}`);
+          } else if (error || !data) {
+            errors.push(
+              `Erro ao confirmar atualização do sobrevivente ${patch.id}: ${
+                error?.message || "registro não encontrado ou sem permissão"
+              }`,
+            );
             continue;
           }
         }
       }
 
       const existingLocal = await targetDb.servicos_selos.get(patch.id);
+      if (!existingLocal && !params.supabase) {
+        errors.push(
+          `Sobrevivente ${patch.id} não encontrado no cache local; nenhuma exclusão será feita.`,
+        );
+        continue;
+      }
       if (existingLocal) {
         localToPut.push(
           toServicoSeloRecord({
@@ -258,32 +283,90 @@ export async function executeServicosDeduplication(params: {
     if (localToPut.length > 0) {
       await targetDb.servicos_selos.bulkPut(localToPut);
     }
+
+    if (errors.length > 0) {
+      if (updatedSurvivorsCount > 0) {
+        await setMetaValue(targetDb, "servicos_last_pulled_at", null);
+      }
+      errors.push("Exclusão cancelada porque nem todas as atualizações dos sobreviventes foram confirmadas.");
+      return {
+        deletedCount,
+        updatedSurvivorsCount,
+        failedChunks,
+        errors,
+      };
+    }
   }
 
-  // 2. Remove os registros duplicados em lotes
-  const chunkSize = 150;
-  for (let i = 0; i < params.plan.deleteIds.length; i += chunkSize) {
-    const chunk = params.plan.deleteIds.slice(i, i + chunkSize);
+  // 2. Remove apenas registros que continuam nas versões avaliadas pela auditoria.
+  const deleteChunkSize = 50;
+  for (let i = 0; i < params.plan.deleteIds.length; i += deleteChunkSize) {
+    const ids = params.plan.deleteIds.slice(i, i + deleteChunkSize);
+    const versionedRows = ids.map((id) => ({
+      id,
+      version: params.plan.deleteVersions[id],
+    }));
+    const invalidVersion = versionedRows.find((row) => !Number.isInteger(row.version));
+    if (invalidVersion) {
+      failedChunks += 1;
+      errors.push(
+        `Exclusão cancelada: a auditoria não registrou a versão do item ${invalidVersion.id}.`,
+      );
+      break;
+    }
+
     params.onProgress?.(
-      `Removendo duplicados (${Math.min(i + chunk.length, params.plan.deleteIds.length)} de ${params.plan.deleteIds.length})...`,
+      `Removendo duplicados (${Math.min(i + ids.length, params.plan.deleteIds.length)} de ${params.plan.deleteIds.length})...`,
     );
 
     if (params.supabase) {
-      const { error } = await params.supabase
+      const versionFilter = versionedRows
+        .map((row) => `and(id.eq.${row.id},version.eq.${row.version})`)
+        .join(",");
+      const { data, error } = await params.supabase
         .from("servicos_selos")
         .delete()
-        .in("id", chunk);
+        .or(versionFilter)
+        .select("id");
       if (error) {
         failedChunks += 1;
         errors.push(
-          `Falha ao excluir lote do Supabase (${error.message}). Verifique se você está logado como Administrador.`,
+          `Falha ao excluir duplicados no Supabase (${error.message}). Nenhum outro lote será removido.`,
         );
-        continue;
+        break;
       }
-    }
 
-    await targetDb.servicos_selos.bulkDelete(chunk);
-    deletedCount += chunk.length;
+      const deletedIds = (data || []).map((row: { id: string }) => String(row.id));
+      if (deletedIds.length > 0) {
+        await targetDb.servicos_selos.bulkDelete(deletedIds);
+        deletedCount += deletedIds.length;
+      }
+      if (deletedIds.length !== ids.length) {
+        failedChunks += 1;
+        errors.push(
+          "A limpeza foi interrompida porque um ou mais registros mudaram desde a auditoria. Os registros restantes foram mantidos; execute uma nova auditoria.",
+        );
+        break;
+      }
+    } else {
+      const rowsToRemove: string[] = [];
+      for (const row of versionedRows) {
+        const currentLocal = await targetDb.servicos_selos.get(row.id);
+        if (!currentLocal || Number(currentLocal.version ?? 1) !== row.version) {
+          failedChunks += 1;
+          errors.push(
+            `Exclusão interrompida para o item ${row.id}: o registro mudou desde a auditoria. Execute uma nova auditoria antes de tentar novamente.`,
+          );
+          break;
+        }
+        rowsToRemove.push(row.id);
+      }
+      if (rowsToRemove.length > 0) {
+        await targetDb.servicos_selos.bulkDelete(rowsToRemove);
+        deletedCount += rowsToRemove.length;
+      }
+      if (rowsToRemove.length !== ids.length) break;
+    }
   }
 
   // Zera cursor incremental para garantir sincronização limpa e completa em seguida

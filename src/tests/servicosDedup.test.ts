@@ -8,9 +8,14 @@ import {
   type ExistingServicoFingerprintSource,
 } from "../utils/excelServicosBatch";
 import { auditSealDuplicatesAndFormatting } from "../utils/sealCanonical";
-import { buildServicosDedupPlan, type DedupCandidateRow } from "../utils/servicosDedup";
+import {
+  buildServicosDedupPlan,
+  findPossibleManualServiceDuplicates,
+  type DedupCandidateRow,
+} from "../utils/servicosDedup";
 import { buildSelosFinancialSummaries } from "../utils/servicosFinancials";
 import { groupServicosComAlteracao } from "../utils/servicosGroup";
+import { executeServicosDeduplication } from "../services/servicosDedup";
 
 function makeArea(id: string, nome: string, construtora = "Construtora Alfa"): AreaItem {
   return { id, nome, construtora };
@@ -101,6 +106,7 @@ function makeServicoRow(
     supressaoTitulo: overrides.supressaoTitulo ?? "Supressão",
     dataRegistro: overrides.dataRegistro ?? "",
     logRegistro: overrides.logRegistro ?? "Importado via Excel (lote_1.xlsx)",
+    version: overrides.version ?? 1,
     updated_at: overrides.updated_at ?? "2026-12-10T10:00:00.000Z",
     importHash: overrides.importHash ?? null,
   };
@@ -239,6 +245,33 @@ describe("Prevenção de duplicidade na importação Excel", () => {
   });
 });
 
+describe("Aviso de possível serviço manual repetido", () => {
+  it("reconhece variações normalizadas de selo, localização e poligonal sem bloquear a inclusão", () => {
+    const existing = makeServicoRow({
+      id: "existing-service",
+      rowNumber: 12,
+      localizacaoTratada: "Alto da bica",
+      poligonalTratada: "Poligonal 2",
+      seloConcatenado: "H06",
+      desc: "Chapisco tradicional",
+      qtd: 15,
+      logRegistro: "Importado da Planilha Google",
+    });
+
+    const matches = findPossibleManualServiceDuplicates({
+      servicos: [existing],
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "2",
+      numeroSelo: "H6",
+      tipoServico: "Fachada",
+      servico: "chapisco tradicional",
+      quantidade: 15,
+    });
+
+    expect(matches.map((row) => row.id)).toEqual(["existing-service"]);
+  });
+});
+
 describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
   const areas = [makeArea("area-1", "Alto da bica - Passarinho")];
   const selos = [makeSelo("selo-h6", "H6", "Alto da bica - Passarinho", "2", "area-1")];
@@ -289,6 +322,141 @@ describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
     expect(patch?.adicao).toBe(3);
     expect(patch?.selo_id).toBe("selo-h6");
     expect(patch?.log_registro).toContain("Adição: +3");
+    expect(plan.sqlPreview).toContain("SQL manual indisponível");
+  });
+
+  it("preserva para revisão duplicados quando os dois registros já têm medições", () => {
+    const planilhaRow = makeServicoRow({
+      id: "sheet-measured",
+      rowNumber: 45,
+      desc: "Emboço interno",
+      adicao: 3,
+      logRegistro: "Importado da Planilha Google",
+    });
+    const excelRow = makeServicoRow({
+      id: "excel-measured",
+      rowNumber: 0,
+      desc: "Emboço interno",
+      adicao: 1,
+      logRegistro: "Importado via Excel (base.xlsx)",
+    });
+
+    const plan = buildServicosDedupPlan({
+      servicos: [planilhaRow, excelRow],
+      areas,
+      selosReferencia: selos,
+    });
+
+    expect(plan.deleteIds).toEqual([]);
+    expect(plan.duplicateRowsToDelete).toBe(0);
+    expect(plan.reviewRequiredRowsCount).toBe(1);
+    expect(plan.sealSamples[0].reviewCount).toBe(1);
+  });
+
+  it("não exclui duplicados quando a atualização do sobrevivente falha", async () => {
+    const planilhaRow = makeServicoRow({
+      id: "sheet-update-failure",
+      rowNumber: 45,
+      desc: "Emboço interno",
+      adicao: 3,
+      logRegistro: "Importado da Planilha Google",
+    });
+    const excelRow = makeServicoRow({
+      id: "excel-update-failure",
+      rowNumber: 0,
+      desc: "Emboço interno",
+      logRegistro: "Importado via Excel (base.xlsx)",
+    });
+    const plan = buildServicosDedupPlan({
+      servicos: [planilhaRow, excelRow],
+      areas,
+      selosReferencia: selos,
+    });
+
+    let deleteCalled = false;
+    const fakeSupabase = {
+      from: () => ({
+        update: () => ({
+          eq: () => ({
+            eq: () => ({
+              select: () => ({
+                maybeSingle: async () => ({
+                  data: null,
+                  error: { message: "falha simulada" },
+                }),
+              }),
+            }),
+          }),
+        }),
+        delete: () => ({
+          in: async () => {
+            deleteCalled = true;
+            return { error: null };
+          },
+        }),
+      }),
+    };
+
+    const result = await executeServicosDeduplication({
+      supabase: fakeSupabase as never,
+      plan,
+    });
+
+    expect(result.deletedCount).toBe(0);
+    expect(deleteCalled).toBe(false);
+    expect(result.errors.join(" ")).toContain("Exclusão cancelada");
+  });
+
+  it("não exclui uma linha que mudou desde a auditoria", async () => {
+    const first = makeServicoRow({
+      id: "excel-stale-a",
+      selo_id: "selo-h6",
+      desc: "Portão metálico",
+      logRegistro: "Importado via Excel (a.xlsx)",
+      version: 3,
+      updated_at: "2026-12-10T10:00:00.000Z",
+    });
+    const second = makeServicoRow({
+      id: "excel-stale-b",
+      selo_id: "selo-h6",
+      desc: "Portão metálico",
+      logRegistro: "Importado via Excel (b.xlsx)",
+      version: 4,
+      updated_at: "2026-12-11T10:00:00.000Z",
+    });
+    const plan = buildServicosDedupPlan({
+      servicos: [first, second],
+      areas,
+      selosReferencia: selos,
+    });
+    let deleteAttempted = false;
+    const fakeSupabase = {
+      from: () => ({
+        delete: () => ({
+          or: (filter: string) => ({
+            select: async () => {
+              const staleId = plan.deleteIds[0];
+              expect(filter).toContain(
+                `and(id.eq.${staleId},version.eq.${plan.deleteVersions[staleId]})`,
+              );
+              deleteAttempted = true;
+              return { data: [], error: null };
+            },
+          }),
+        }),
+      }),
+    };
+
+    const result = await executeServicosDeduplication({
+      supabase: fakeSupabase as never,
+      plan,
+    });
+
+    expect(plan.deleteIds).toHaveLength(1);
+    expect(plan.sqlPreview).toContain("(id, version)");
+    expect(deleteAttempted).toBe(true);
+    expect(result.deletedCount).toBe(0);
+    expect(result.errors.join(" ")).toContain("mudaram desde a auditoria");
   });
 
   it("remove duplicados de reimportações Excel com grafias distintas, normaliza sobreviventes e mantém itens duplicados legítimos do mesmo lote", () => {

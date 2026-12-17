@@ -807,6 +807,38 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(syncedLocal?._conflict).toBeFalsy();
   });
 
+  it("permite serviço manual semelhante somente após confirmação explícita", async () => {
+    const { db: testDb, engine } = makeTestHarness();
+    const payload = {
+      localizacao: "Mustardinha",
+      poligonal: "1",
+      numero_selo: "J2",
+      proprietario: "Maria",
+      tipo_servico: "SERVIÇO EXTRA",
+      servico: "PINTURA EXTERNA",
+      quantidade: "12",
+      total: "360",
+      adicao: 0,
+      supressao: 0,
+      responsavel: "Alécio",
+    };
+
+    const first = await createLocalServicoSeloAndEnqueue(testDb, engine, payload);
+    const repeatedWithoutConfirmation = await createLocalServicoSeloAndEnqueue(
+      testDb,
+      engine,
+      payload,
+    );
+    const repeatedWithConfirmation = await createLocalServicoSeloAndEnqueue(testDb, engine, {
+      ...payload,
+      allowDuplicate: true,
+    });
+
+    expect(repeatedWithoutConfirmation.id).toBe(first.id);
+    expect(repeatedWithConfirmation.id).not.toBe(first.id);
+    expect(await engine.listOutbox()).toHaveLength(2);
+  });
+
   it("5. Inclusão de novo serviço no selo, relatório agrupado e espelho automático no Google Sheets", async () => {
     testDbCounter += 1;
     const testDb = createChecklistDb(`test_checklist_${testDbCounter}`);
@@ -3741,10 +3773,12 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     const fakeSupabase = {
       from: () => ({
         delete: () => ({
-          in: async (_col: string, ids: string[]) => {
-            deletedIds.push(...ids);
-            return { error: null };
-          },
+          or: () => ({
+            select: async () => {
+              deletedIds.push("old-sheet-row-id");
+              return { data: [{ id: "old-sheet-row-id" }], error: null };
+            },
+          }),
         }),
         upsert: (rows: Array<Record<string, unknown>>) => {
           upsertedPayloads.push(...rows);
@@ -3785,6 +3819,62 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(upsertedPayloads[0].adicao).toBe(2);
     // Saldo = 7.93 + 2 = 9.93 * 9.44 = 93.74
     expect(upsertedPayloads[0].valor_final).toBe(93.74);
+
+    let unsafeInsertCalled = false;
+    let oldRowsDeletedBeforeSafeInsert = false;
+    const missingUniqueIndexSupabase = {
+      from: () => ({
+        delete: () => ({
+          or: () => ({
+            select: async () => {
+            oldRowsDeletedBeforeSafeInsert = true;
+              return { data: [{ id: "old-sheet-row-id" }], error: null };
+            },
+          }),
+        }),
+        upsert: () => ({
+          select: async () => ({
+            data: null,
+            error: {
+              message:
+                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+            },
+          }),
+        }),
+        insert: () => {
+          unsafeInsertCalled = true;
+          return {
+            select: async () => ({ data: [], error: null }),
+          };
+        },
+      }),
+    };
+    const rejectedWithoutUniqueIndex = await syncVerifiedExcelRowsToSupabase({
+      supabase: missingUniqueIndexSupabase as never,
+      rows: withPriority.novos,
+      responsavel: "Admin",
+      selosReferencia: [
+        {
+          id: "selo-h11",
+          numero_selo: "H11",
+          localizacao: "Alto da bica - Passarinho",
+          poligonal: "2",
+          data_inicio: "2026-10-01",
+          data_fim: null,
+          status: "em_andamento",
+          pendencia: "",
+        },
+      ],
+      replaceLegacySheetRowsForUploadedSeals: true,
+      replaceExistingExcelRowsForUploadedSeals: false,
+      existingSourcesSnapshot: [legacySheetRow],
+    });
+
+    expect(rejectedWithoutUniqueIndex.insertedCount).toBe(0);
+    expect(rejectedWithoutUniqueIndex.failedChunks).toBe(1);
+    expect(rejectedWithoutUniqueIndex.errorMessage).toContain("índice único");
+    expect(unsafeInsertCalled).toBe(false);
+    expect(oldRowsDeletedBeforeSafeInsert).toBe(false);
   });
 
   it("normaliza links do Google Drive para abertura leve no celular e bloqueia URLs inseguras", () => {

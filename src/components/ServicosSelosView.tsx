@@ -65,6 +65,8 @@ import {
 import { getSupabaseClient } from "../lib/supabaseClient";
 import { deleteOrphanServicos } from "../services/orphanServicosFix";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
+import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
+import { findPossibleManualServiceDuplicates } from "../utils/servicosDedup";
 import type {
   AreaItem,
   SeloItem,
@@ -117,6 +119,7 @@ interface ServicosSelosViewProps {
     adicao: number;
     supressao: number;
     responsavel: string;
+    allowDuplicate?: boolean;
   }) => Promise<ServicoSeloItem>;
   syncVersion?: number;
   onSearchFocusChange?: (focused: boolean) => void;
@@ -149,6 +152,24 @@ function parseDecimalInput(raw: string): number | null {
   if (!cleaned) return null;
   const parsed = Number(cleaned);
   return Number.isFinite(parsed) ? Math.round(parsed * 100) / 100 : Number.NaN;
+}
+
+function buildManualServiceDuplicateKey(params: {
+  localizacao: string;
+  poligonal: string;
+  numeroSelo: string;
+  tipoServico: string;
+  servico: string;
+  quantidade: string;
+}): string {
+  return JSON.stringify([
+    normalizeArea(params.localizacao),
+    extractPolyCore(params.poligonal) || normalizeText(params.poligonal),
+    normalizeSeal(params.numeroSelo),
+    normalizeArea(params.tipoServico || "SERVIÇO EXTRA"),
+    normalizeArea(params.servico),
+    parseMoneyValue(params.quantidade) ?? normalizeText(params.quantidade),
+  ]);
 }
 
 export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
@@ -231,6 +252,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   const [newAdicao, setNewAdicao] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creatingService, setCreatingService] = useState(false);
+  const [createDuplicatePrompt, setCreateDuplicatePrompt] = useState<{
+    key: string;
+    rows: ServicoSeloItem[];
+  } | null>(null);
 
   // Catálogo dependente Tipo de serviço (Col M) -> Descrição do serviço (Col O)
   const [allCachedServicos, setAllCachedServicos] = useState<ServicoSeloItem[]>([]);
@@ -1395,6 +1420,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       totalAposAdicaoValor,
     };
   }, [createUnitPrice, newAdicao, newQuantidade, newTotal]);
+  const currentCreateDuplicateKey = buildManualServiceDuplicateKey({
+    localizacao: newLocalizacao.trim(),
+    poligonal: newPoligonal.trim(),
+    numeroSelo: formatCanonicalSealNumber(newNumeroSelo.trim(), "strip0") || newNumeroSelo.trim(),
+    tipoServico: newTipoServico.trim(),
+    servico: newServico.trim(),
+    quantidade: newQuantidade,
+  });
+  const activeCreateDuplicatePrompt =
+    createDuplicatePrompt?.key === currentCreateDuplicateKey ? createDuplicatePrompt : null;
 
   const openCreateModal = () => {
     setNewLocalizacao(localizacaoQuery.trim());
@@ -1417,6 +1452,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     setLiveCreateSealRows([]);
     setNewAdicao("");
     setCreateError(null);
+    setCreateDuplicatePrompt(null);
     setShowCreateModal(true);
   };
 
@@ -1427,10 +1463,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     setShowServicoDropdown(false);
     setShowCreateModal(false);
     setCreateError(null);
+    setCreateDuplicatePrompt(null);
   };
 
-  const handleCreateService = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCreateService = async (
+    e?: React.FormEvent,
+    allowPossibleDuplicate = false,
+  ) => {
+    e?.preventDefault();
     setCreateError(null);
 
     const locTrim = newLocalizacao.trim();
@@ -1458,6 +1498,40 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
     const qtdParsed = parseMoneyValue(newQuantidade);
     const totalParsed = parseMoneyValue(newTotal);
+    const duplicateKey = buildManualServiceDuplicateKey({
+      localizacao: locTrim,
+      poligonal: polyTrim,
+      numeroSelo: seloTrim,
+      tipoServico: newTipoServico.trim() || "SERVIÇO EXTRA",
+      servico: servicoTrim,
+      quantidade: newQuantidade,
+    });
+    const uniqueServiceRows = new Map<string, ServicoSeloItem>();
+    for (const row of [...allCachedServicos, ...liveCreateSealRows, ...results]) {
+      const key = row.id
+        ? `id:${row.id}`
+        : row.rowNumber > 0
+          ? `row:${row.rowNumber}`
+          : `row:${row.localizacaoTratada}:${row.poligonalTratada}:${row.seloConcatenado}:${row.colO?.valorFormatado}`;
+      uniqueServiceRows.set(key, row);
+    }
+    const possibleDuplicates = findPossibleManualServiceDuplicates({
+      servicos: Array.from(uniqueServiceRows.values()),
+      localizacao: locTrim,
+      poligonal: polyTrim,
+      numeroSelo: seloTrim,
+      tipoServico: newTipoServico.trim() || "SERVIÇO EXTRA",
+      servico: servicoTrim,
+      quantidade: qtdParsed ?? 0,
+    });
+    if (
+      possibleDuplicates.length > 0 &&
+      (!allowPossibleDuplicate || createDuplicatePrompt?.key !== duplicateKey)
+    ) {
+      setCreateDuplicatePrompt({ key: duplicateKey, rows: possibleDuplicates });
+      return;
+    }
+    setCreateDuplicatePrompt(null);
 
     setCreatingService(true);
     try {
@@ -1476,7 +1550,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       };
 
       const created = onCreateServicoSelo
-        ? await onCreateServicoSelo(servicePayload)
+        ? await onCreateServicoSelo({
+            ...servicePayload,
+            allowDuplicate: allowPossibleDuplicate,
+          })
         : await createServicoSeloRow(servicePayload, gasUrl);
 
       setLocalizacaoQuery(locTrim);
@@ -1485,6 +1562,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       setResults((prev) => [created, ...prev]);
       setHasSearched(true);
       setShowCreateModal(false);
+      setCreateDuplicatePrompt(null);
       await loadReportItems();
       setSuccessNotice(
         onCreateServicoSelo
@@ -3811,6 +3889,37 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 </div>
               )}
 
+              {activeCreateDuplicatePrompt && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 space-y-2.5"
+                >
+                  <div className="text-xs text-amber-950">
+                    Encontramos {activeCreateDuplicatePrompt.rows.length} serviço(s) com os mesmos
+                    dados principais no cache. Confira antes de incluir; repetições legítimas ainda
+                    podem ser confirmadas.
+                  </div>
+                  <ul className="space-y-1.5 text-[11px] text-amber-950">
+                    {activeCreateDuplicatePrompt.rows.slice(0, 3).map((row, index) => (
+                      <li key={row.id || row.rowNumber || index}>
+                        {row.localizacaoTratada} · Pol. {row.poligonalTratada} · Selo{" "}
+                        {row.seloConcatenado} · {row.colO?.valorFormatado || "Serviço"} · Qtd{" "}
+                        {row.colQ?.valorFormatado || "—"} · Adição {formatNumInputDisplay(row.adicao)} /
+                        Supressão {formatNumInputDisplay(row.supressao)}
+                      </li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    disabled={creatingService}
+                    onClick={() => void handleCreateService(undefined, true)}
+                    className="min-h-[38px] px-3.5 rounded-lg bg-amber-800 hover:bg-amber-900 disabled:opacity-60 text-white text-xs font-bold"
+                  >
+                    Incluir mesmo assim
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-2.5 pt-1">
                 <button
                   type="button"
@@ -3822,11 +3931,17 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={creatingService}
+                  disabled={creatingService || Boolean(activeCreateDuplicatePrompt)}
                   className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-70 text-white text-sm font-semibold flex items-center justify-center gap-2"
                 >
                   <Plus className="w-4 h-4" />
-                  <span>{creatingService ? "Salvando..." : "Incluir serviço"}</span>
+                  <span>
+                    {creatingService
+                      ? "Salvando..."
+                      : activeCreateDuplicatePrompt
+                        ? "Revise a possível repetição"
+                        : "Incluir serviço"}
+                  </span>
                 </button>
               </div>
             </form>

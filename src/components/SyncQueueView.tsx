@@ -1451,6 +1451,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   <span
                     className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                       dedupAudit.servicosPlan.duplicateRowsToDelete > 0 ||
+                      dedupAudit.servicosPlan.reviewRequiredRowsCount > 0 ||
                       dedupAudit.sealAudit.duplicateGroups.length > 0
                         ? "bg-amber-100 text-amber-900"
                         : "bg-emerald-100 text-emerald-900"
@@ -1458,12 +1459,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                   >
                     {dedupAudit.servicosPlan.duplicateRowsToDelete > 0
                       ? `${dedupAudit.servicosPlan.duplicateRowsToDelete.toLocaleString("pt-BR")} duplicado(s)`
-                      : "Base limpa (0 duplicados)"}
+                      : dedupAudit.servicosPlan.reviewRequiredRowsCount > 0
+                        ? `${dedupAudit.servicosPlan.reviewRequiredRowsCount.toLocaleString("pt-BR")} p/ revisão`
+                        : dedupAudit.sealAudit.duplicateGroups.length > 0
+                          ? `${dedupAudit.sealAudit.duplicateGroups.length.toLocaleString("pt-BR")} selo(s) repetido(s)`
+                          : "Base limpa (0 duplicados)"}
                   </span>
                 )}
               </h2>
               <p className="text-xs text-slate-500">
-                Detecta e remove serviços duplicados (Planilha Google × Excel ou reenvios com variações de área/poligonal) preservando todas as medições de Adição e Supressão.
+                Detecta duplicidades entre origens e reenvios. Registros com medições em ambos os candidatos ficam preservados para revisão; a limpeza não os apaga automaticamente.
               </p>
             </div>
 
@@ -1521,7 +1526,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono-tabular">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono-tabular">
                 <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
                   <div className="text-[11px] text-slate-500 font-sans">Total analisado</div>
                   <div className="text-sm font-bold text-slate-900">
@@ -1547,7 +1552,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     {dedupAudit.servicosPlan.normalizationFixesCount.toLocaleString("pt-BR")}
                   </div>
                 </div>
+                <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-2.5">
+                  <div className="text-[11px] text-amber-900 font-sans">Medições p/ revisão</div>
+                  <div className="text-sm font-bold text-amber-950">
+                    {dedupAudit.servicosPlan.reviewRequiredRowsCount.toLocaleString("pt-BR")}
+                  </div>
+                </div>
               </div>
+
+              {dedupAudit.servicosPlan.reviewRequiredRowsCount > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                  Esses candidatos têm Adição ou Supressão nos dois registros. Eles foram excluídos
+                  da remoção automática para evitar sobrescrever medições; confira-os antes de corrigir.
+                </div>
+              )}
 
               {dedupAudit.sealAudit.duplicateGroups.length > 0 && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
@@ -1589,8 +1607,18 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                         </div>
                         <div className="font-mono-tabular text-[11px] shrink-0">
                           <span className="text-[#176b4d] font-bold">mantém {sample.keptCount}</span>
-                          {" · "}
-                          <span className="text-red-700 font-bold">remove {sample.deleteCount}</span>
+                          {sample.deleteCount > 0 && (
+                            <>
+                              {" · "}
+                              <span className="text-red-700 font-bold">remove {sample.deleteCount}</span>
+                            </>
+                          )}
+                          {sample.reviewCount > 0 && (
+                            <>
+                              {" · "}
+                              <span className="text-amber-800 font-bold">revisar {sample.reviewCount}</span>
+                            </>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -1601,13 +1629,19 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               {(dedupAudit.servicosPlan.duplicateRowsToDelete > 0 ||
                 dedupAudit.servicosPlan.normalizationFixesCount > 0) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setShowDedupSql((v) => !v)}
-                    className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
-                  >
-                    {showDedupSql ? "Ocultar SQL" : "Ver SQL de limpeza (Supabase)"}
-                  </button>
+                  {dedupAudit.servicosPlan.survivorPatches.length === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowDedupSql((v) => !v)}
+                      className="min-h-[36px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+                    >
+                      {showDedupSql ? "Ocultar SQL" : "Ver SQL de limpeza (Supabase)"}
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-amber-900">
+                      SQL manual desativado: este plano precisa atualizar sobreviventes primeiro.
+                    </span>
+                  )}
 
                   {!dedupConfirming ? (
                     <button
@@ -1654,7 +1688,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </div>
               )}
 
-              {showDedupSql && (
+              {showDedupSql &&
+                dedupAudit.servicosPlan.survivorPatches.length === 0 && (
                 <div className="rounded-xl border border-slate-200 bg-slate-900 text-slate-100 p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-semibold text-slate-300">
@@ -1677,7 +1712,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     {dedupAudit.servicosPlan.sqlPreview}
                   </pre>
                 </div>
-              )}
+                )}
             </div>
           )}
           </section>
