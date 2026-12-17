@@ -124,6 +124,7 @@ interface ServicosSelosViewProps {
     localizacao: string;
     poligonal: string;
     numeroSelo: string;
+    servicoIds: string[];
     requestId: number;
   } | null;
 }
@@ -745,8 +746,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
   };
 
+  const openSeloOrder = () => {
+    setExpandedTipos(Object.fromEntries(groupedResults.map((group) => [group.tipoKey, true])));
+    document.getElementById("servicos-selo-os")?.scrollIntoView({
+      behavior: "smooth",
+      block: "start",
+    });
+  };
+
   const executeSearch = useCallback(
-    async (rawLoc: string, rawPoly: string, rawSelo: string) => {
+    async (rawLoc: string, rawPoly: string, rawSelo: string, servicoIds?: string[]) => {
       setSearchError(null);
       setSuccessNotice(null);
       setShowLocSuggestions(false);
@@ -769,6 +778,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         poligonal: polyTrim,
         selo: seloTrim,
         apenasCruzados: true,
+        servicoIds,
       });
 
       const localTableHasData = (await db.servicos_selos.count()) > 0;
@@ -925,6 +935,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       initialLookup.localizacao,
       initialLookup.poligonal,
       initialLookup.numeroSelo,
+      initialLookup.servicoIds,
     );
   }, [initialLookup, executeSearch]);
 
@@ -2178,25 +2189,29 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                 </div>
 
                 {hasDuplicatesOrMixed && (
-                  <div className="rounded-xl bg-amber-50 border border-amber-300 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                      origemAudit.exactDuplicateExtraCount > 0
+                        ? "bg-amber-50 border-amber-300 text-amber-950"
+                        : "bg-sky-50 border-sky-200 text-sky-950"
+                    }`}
+                  >
                     <div className="space-y-0.5 min-w-0">
                       <p className="font-bold">
-                        Auditoria de origem ({orc.itens.length} itens somados neste selo):
+                        Verificação informativa — não indica erro ({orc.itens.length} linhas de serviço neste selo):
                       </p>
-                      <p className="text-[11px] text-amber-900 font-mono-tabular">
+                      <p className="text-[11px] font-mono-tabular">
                         {origemAudit.planilhaCount > 0 && (
                           <span>
-                            Planilha Google: {origemAudit.planilhaCount}{" "}
-                            {origemAudit.planilhaCount === 1 ? "item" : "itens"} (
-                            {formatCurrencyBRL(origemAudit.planilhaValorOriginal)})
+                            Planilha Google: {origemAudit.planilhaCount} linhas · soma original{" "}
+                            {formatCurrencyBRL(origemAudit.planilhaValorOriginal)}
                           </span>
                         )}
                         {origemAudit.planilhaCount > 0 && origemAudit.excelCount > 0 && " · "}
                         {origemAudit.excelCount > 0 && (
                           <span>
-                            Importado Excel: {origemAudit.excelCount}{" "}
-                            {origemAudit.excelCount === 1 ? "item" : "itens"} (
-                            {formatCurrencyBRL(origemAudit.excelValorOriginal)})
+                            Importado do Excel: {origemAudit.excelCount} linhas · soma original{" "}
+                            {formatCurrencyBRL(origemAudit.excelValorOriginal)}
                           </span>
                         )}
                         {origemAudit.duplicateExtraCount > 0 && (
@@ -2204,22 +2219,37 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                             {" "}
                             · {origemAudit.duplicateExtraCount}{" "}
                             {origemAudit.duplicateExtraCount === 1
-                              ? "serviço repetido"
-                              : "serviços repetidos"}
+                              ? "linha além da primeira com descrição já usada"
+                              : "linhas além da primeira com descrição já usada"}
                           </span>
                         )}
                       </p>
-                      <p className="text-[11px] text-amber-800">
-                        Se o valor estiver maior que sua planilha Excel atual, expanda os grupos abaixo ou exporte o Excel para identificar e excluir itens antigos/duplicados.
+                      <p className="text-[11px]">
+                        {origemAudit.exactDuplicateExtraCount > 0
+                          ? `${origemAudit.exactDuplicateExtraCount} linha(s) extra(s) são iguais em tipo, descrição, quantidade e valores. Isso é apenas um candidato a duplicidade: confira a OS antes de corrigir. Valor dessas linhas: ${formatCurrencyBRL(origemAudit.exactDuplicateFinalValue)}.`
+                          : origemAudit.duplicateExtraCount > 0
+                            ? "Descrição repetida não significa serviço duplicado. Não encontramos linhas iguais também em quantidade e valores; não exclua serviços só por terem o mesmo nome."
+                            : "Este selo reúne itens de mais de uma origem. É apenas um resumo de procedência, não um erro."}
                       </p>
+                      {origemAudit.exactDuplicateGroups.length > 0 && (
+                        <ul className="max-h-28 overflow-y-auto space-y-0.5 text-[10px]">
+                          {origemAudit.exactDuplicateGroups.map((group) => (
+                            <li key={group.key}>
+                              {group.tipo && `${group.tipo} · `}
+                              {group.descricao} · {group.count} linhas · possível excesso{" "}
+                              {formatCurrencyBRL(group.valorFinalDuplicado)}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
-                    {!allGroupsExpanded && groupedResults.length > 0 && (
+                    {groupedResults.length > 0 && (
                       <button
                         type="button"
-                        onClick={toggleAllGroups}
-                        className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-900/10 hover:bg-amber-900/20 text-amber-950 border border-amber-400/70 text-[11px] font-bold shrink-0 transition-colors"
+                        onClick={openSeloOrder}
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-900/10 hover:bg-amber-900/20 text-amber-950 border border-amber-400/70 text-[11px] font-bold shrink-0 transition-colors"
                       >
-                        Expandir e auditar itens
+                        Abrir OS do selo
                       </button>
                     )}
                   </div>
@@ -2448,7 +2478,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div
+            id="servicos-selo-os"
+            className="flex flex-wrap items-center justify-between gap-2 px-1 scroll-mt-4"
+          >
             <div>
               <h2 className="text-sm font-bold text-slate-800">
                 {results.length === 0
@@ -2681,7 +2714,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                                   {isDuplicateDesc && (
                                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800">
                                       <AlertTriangle className="w-3 h-3" />
-                                      <span>Possível duplicado</span>
+                                      <span>Descrição repetida</span>
                                     </span>
                                   )}
                                 </div>

@@ -184,6 +184,18 @@ export interface SeloOrigemAudit {
   appCount: number;
   duplicateDescKeys: Set<string>;
   duplicateExtraCount: number;
+  exactDuplicateGroups: Array<{
+    key: string;
+    tipo: string;
+    descricao: string;
+    count: number;
+    extraCount: number;
+    valorOriginalDuplicado: number;
+    valorFinalDuplicado: number;
+  }>;
+  exactDuplicateExtraCount: number;
+  exactDuplicateOriginalValue: number;
+  exactDuplicateFinalValue: number;
 }
 
 export function auditSeloOrigemAndDuplicates(
@@ -195,6 +207,16 @@ export function auditSeloOrigemAndDuplicates(
   let excelValorOriginal = 0;
   let appCount = 0;
   const descCounts = new Map<string, number>();
+  const exactLineGroups = new Map<
+    string,
+    {
+      tipo: string;
+      descricao: string;
+      count: number;
+      valorOriginal: number;
+      valorFinal: number;
+    }
+  >();
 
   for (const { item, fin } of orc.itens) {
     const origem = getServicoOrigemInfo(item);
@@ -211,6 +233,34 @@ export function auditSeloOrigemAndDuplicates(
     if (descNorm) {
       descCounts.set(descNorm, (descCounts.get(descNorm) ?? 0) + 1);
     }
+
+    const tipo = String(item.colM?.valorFormatado || "").trim();
+    const descricao = String(item.colO?.valorFormatado || "").trim();
+    if (descNorm) {
+      const fingerprint = JSON.stringify([
+        normalizeArea(tipo),
+        descNorm,
+        round3(fin.qtdOriginal),
+        fin.unitPrice === null ? null : round4(fin.unitPrice),
+        round2(fin.valorOriginal),
+        round3(fin.adicao),
+        round3(fin.supressao),
+        round2(fin.valorFinalCalculado),
+        fin.valorColW === null ? null : round2(fin.valorColW),
+      ]);
+      const group = exactLineGroups.get(fingerprint);
+      if (group) {
+        group.count += 1;
+      } else {
+        exactLineGroups.set(fingerprint, {
+          tipo,
+          descricao,
+          count: 1,
+          valorOriginal: round2(fin.valorOriginal),
+          valorFinal: round2(fin.valorFinalCalculado),
+        });
+      }
+    }
   }
 
   const duplicateDescKeys = new Set<string>();
@@ -222,6 +272,31 @@ export function auditSeloOrigemAndDuplicates(
     }
   }
 
+  const exactDuplicateGroups: SeloOrigemAudit["exactDuplicateGroups"] = [];
+  let exactDuplicateExtraCount = 0;
+  let exactDuplicateOriginalValue = 0;
+  let exactDuplicateFinalValue = 0;
+  for (const [key, group] of exactLineGroups) {
+    if (group.count <= 1) continue;
+    const extraCount = group.count - 1;
+    exactDuplicateGroups.push({
+      key,
+      tipo: group.tipo,
+      descricao: group.descricao,
+      count: group.count,
+      extraCount,
+      valorOriginalDuplicado: round2(group.valorOriginal * extraCount),
+      valorFinalDuplicado: round2(group.valorFinal * extraCount),
+    });
+    exactDuplicateExtraCount += extraCount;
+    exactDuplicateOriginalValue = round2(
+      exactDuplicateOriginalValue + group.valorOriginal * extraCount,
+    );
+    exactDuplicateFinalValue = round2(
+      exactDuplicateFinalValue + group.valorFinal * extraCount,
+    );
+  }
+
   return {
     planilhaCount,
     planilhaValorOriginal,
@@ -230,6 +305,10 @@ export function auditSeloOrigemAndDuplicates(
     appCount,
     duplicateDescKeys,
     duplicateExtraCount,
+    exactDuplicateGroups,
+    exactDuplicateExtraCount,
+    exactDuplicateOriginalValue,
+    exactDuplicateFinalValue,
   };
 }
 

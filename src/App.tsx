@@ -204,6 +204,7 @@ export default function App() {
     localizacao: string;
     poligonal: string;
     numeroSelo: string;
+    servicoIds: string[];
     requestId: number;
   } | null>(null);
   const lookupRequestCounterRef = useRef(0);
@@ -228,7 +229,12 @@ export default function App() {
   );
 
   const handleInspectSeloServicos = useCallback(
-    (target: { localizacao: string; poligonal: string; numeroSelo: string }) => {
+    (target: {
+      localizacao: string;
+      poligonal: string;
+      numeroSelo: string;
+      servicoIds: string[];
+    }) => {
       lookupRequestCounterRef.current += 1;
       setServicosLookupTarget({
         ...target,

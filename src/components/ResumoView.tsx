@@ -29,6 +29,7 @@ import { syncColunaWFromGoogleSheets } from "../services/sheetsImporter";
 import { deleteOrphanServicos, reassignOrphanServicos } from "../services/orphanServicosFix";
 import type {
   AreaItem,
+  MoradorCpfItem,
   PoligonalItem,
   ResumoResponse,
   SeloItem,
@@ -47,9 +48,11 @@ import {
   computeControlePrazosSelos,
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
+  getServicoValorFinal,
   SELO_TETO_ORCAMENTO,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
+import { matchBudgetAuditOwners } from "../utils/budgetAuditOwners";
 import {
   type PrazoPrintOption,
   type ResumoLocalizacaoItem,
@@ -77,6 +80,7 @@ interface ResumoViewProps {
     localizacao: string;
     poligonal: string;
     numeroSelo: string;
+    servicoIds: string[];
   }) => void;
 }
 
@@ -95,6 +99,11 @@ function formatDurationEstimate(days: number): string {
     maximumFractionDigits: 1,
   });
   return `~${days} dias (${months} meses)`;
+}
+
+function maskCpf(value: string): string {
+  const digits = String(value || "").replace(/\D/g, "");
+  return digits.length === 11 ? `***.***.***-${digits.slice(-2)}` : "CPF incompleto";
 }
 
 export const ResumoView: React.FC<ResumoViewProps> = ({
@@ -120,6 +129,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [data, setData] = useState<ResumoResponse | null>(null);
   const [allSelosCache, setAllSelosCache] = useState<SeloItem[]>([]);
   const [allServicosCache, setAllServicosCache] = useState<ServicoSeloItem[]>([]);
+  const [allMoradoresCpfCache, setAllMoradoresCpfCache] = useState<MoradorCpfItem[]>([]);
   const [servicosTetoLoaded, setServicosTetoLoaded] = useState(false);
   const [loadingServicosTeto, setLoadingServicosTeto] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -145,6 +155,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [tetoListFilter, setTetoListFilter] = useState<TetoListFilter>("acima");
   const [printTetoOption, setPrintTetoOption] = useState<TetoPrintOption>("todos");
   const [searchTeto, setSearchTeto] = useState("");
+  const [expandedAuditOrderKeys, setExpandedAuditOrderKeys] = useState<Set<string>>(new Set());
 
   // Sincronização direta da Coluna W da planilha (PC apenas)
   const [syncingColW, setSyncingColW] = useState(false);
@@ -235,13 +246,18 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const loadServicosTeto = useCallback(async () => {
     if (!isDesktop || activeSubTab !== "teto") {
       setAllServicosCache([]);
+      setAllMoradoresCpfCache([]);
       setServicosTetoLoaded(false);
       return;
     }
     setLoadingServicosTeto(true);
     try {
-      const servicosDexie = await db.servicos_selos.toArray();
+      const [servicosDexie, moradoresDexie] = await Promise.all([
+        db.servicos_selos.toArray(),
+        db.moradores_cpf.toArray(),
+      ]);
       setAllServicosCache(servicosDexie);
+      setAllMoradoresCpfCache(moradoresDexie);
       setServicosTetoLoaded(true);
     } finally {
       setLoadingServicosTeto(false);
@@ -2490,33 +2506,85 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 </p>
               ) : (
                 <div className="space-y-3">
+                  {allMoradoresCpfCache.length === 0 && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      O cadastro local de titulares/CPFs está vazio. Importe ou sincronize a planilha
+                      de CPFs para habilitar o cruzamento nesta auditoria.
+                    </div>
+                  )}
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse min-w-[820px]">
                       <thead>
                         <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
                           <th className="py-2.5 px-3">Selo</th>
                           <th className="py-2.5 px-3">Localização / Poligonal</th>
-                          <th className="py-2.5 px-3">Proprietário</th>
+                          <th className="py-2.5 px-3">Titular / CPF</th>
                           <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
                           <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
                           <th className="py-2.5 px-3 text-right">% do teto</th>
                           {onInspectSeloServicos && (
-                            <th className="py-2.5 px-3 text-right">Serviços</th>
+                            <th className="py-2.5 px-3 text-right">OS / Serviços</th>
                           )}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 text-sm">
                         {selosOrcamentoFiltrados.slice(0, visibleTetoCount).map((item) => {
                           const compTheme = getConstrutoraTheme(item.construtora);
+                          const serviceIds = new Set(item.servicoIds || []);
+                          const auditServices = allServicosCache.filter(
+                            (service) => service.id && serviceIds.has(service.id),
+                          );
+                          const auditOwners = matchBudgetAuditOwners(
+                            item,
+                            auditServices,
+                            selosAtivos,
+                            allMoradoresCpfCache,
+                          );
+                          const serviceOwners = Array.from(
+                            new Map(
+                              [
+                                ...auditServices.map((service) =>
+                                  String(service.proprietario || "").trim(),
+                                ),
+                                item.proprietario,
+                              ]
+                                .filter(Boolean)
+                                .map((name) => [normalizeText(name), name]),
+                            ).values(),
+                          );
+                          const cpfOwnerNames = new Set(
+                            auditOwners
+                              .map((owner) => normalizeArea(owner.proprietario))
+                              .filter(Boolean),
+                          );
+                          const matchedOwnerCount = serviceOwners.filter((name) =>
+                            cpfOwnerNames.has(normalizeArea(name)),
+                          ).length;
+                          const ownerMatchStatus =
+                            auditOwners.length === 0
+                              ? "CPF não localizado"
+                              : serviceOwners.length === 0
+                                ? "Titular não informado na OS"
+                                : matchedOwnerCount === serviceOwners.length
+                                  ? "Titular confere"
+                                  : "Divergência titular/CPF";
+                          const ownerStatusClass =
+                            auditOwners.length === 0
+                              ? "text-amber-700"
+                              : serviceOwners.length > 0 &&
+                                  matchedOwnerCount !== serviceOwners.length
+                                ? "text-rose-700"
+                                : "text-emerald-700";
+                          const isOrderExpanded = expandedAuditOrderKeys.has(item.key);
                           const canInspect =
                             Boolean(onInspectSeloServicos) &&
                             Boolean(item.localizacao) &&
                             Boolean(item.numeroSelo);
                           return (
-                            <tr
-                              key={item.key}
-                              className={item.isAcima ? "hover:bg-rose-50/40" : "hover:bg-slate-50/70"}
-                            >
+                            <React.Fragment key={item.key}>
+                              <tr
+                                className={item.isAcima ? "hover:bg-rose-50/40" : "hover:bg-slate-50/70"}
+                              >
                               <td className="py-3 px-3">
                                 <div className="font-bold font-mono-tabular text-slate-900">
                                   Selo {item.numeroSelo}
@@ -2554,7 +2622,24 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 </div>
                               </td>
                               <td className="py-3 px-3 text-xs text-slate-700">
-                                {item.proprietario || "—"}
+                                <div className="font-medium">{item.proprietario || "—"}</div>
+                                {auditOwners.length > 0 ? (
+                                  <div className="mt-1 space-y-0.5 text-[10px] text-slate-500">
+                                    {auditOwners.map((owner) => (
+                                      <div key={owner.id}>
+                                        {owner.proprietario || "Titular sem nome"} ·{" "}
+                                        {maskCpf(owner.cpf_digits || owner.cpf)}
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="mt-1 text-[10px] text-amber-700">
+                                    CPF não localizado
+                                  </div>
+                                )}
+                                <div className={`mt-1 text-[10px] font-semibold ${ownerStatusClass}`}>
+                                  {ownerMatchStatus}
+                                </div>
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
@@ -2582,7 +2667,28 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 </span>
                               </td>
                               {(onInspectSeloServicos || !item.localizacao) && (
-                                <td className="py-3 px-3 text-right">
+                                <td className="py-3 px-3">
+                                  <div className="flex flex-col items-end gap-1">
+                                    <button
+                                      type="button"
+                                      aria-expanded={isOrderExpanded}
+                                      onClick={() =>
+                                        setExpandedAuditOrderKeys((previous) => {
+                                          const next = new Set(previous);
+                                          if (next.has(item.key)) next.delete(item.key);
+                                          else next.add(item.key);
+                                          return next;
+                                        })
+                                      }
+                                      className="min-h-[34px] px-2.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                                    >
+                                      {isOrderExpanded ? (
+                                        <ChevronUp className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>{isOrderExpanded ? "Fechar OS" : `Abrir OS (${item.qtdItens})`}</span>
+                                    </button>
                                   {item.localizacao ? (
                                     <button
                                       type="button"
@@ -2590,8 +2696,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                       onClick={() =>
                                         onInspectSeloServicos?.({
                                           localizacao: item.localizacao,
-                                          poligonal: item.poligonal || "1",
+                                          poligonal: item.poligonal,
                                           numeroSelo: item.numeroSelo,
+                                          servicoIds: item.servicoIds || [],
                                         })
                                       }
                                       className="min-h-[34px] px-2.5 rounded-lg border border-violet-200 bg-violet-50/80 hover:bg-violet-100 disabled:opacity-40 text-[#5b21b6] text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
@@ -2609,9 +2716,127 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                       <span>Ajustar ({item.qtdItens})</span>
                                     </button>
                                   )}
+                                  </div>
                                 </td>
                               )}
-                            </tr>
+                              </tr>
+                              {isOrderExpanded && (
+                                <tr className="bg-blue-50/40">
+                                <td colSpan={7} className="px-4 pb-4">
+                                  <div className="rounded-xl border border-blue-200 bg-white p-3 sm:p-4 space-y-3">
+                                    <div className="flex flex-wrap items-start justify-between gap-2">
+                                      <div>
+                                        <h4 className="text-sm font-bold text-slate-900">
+                                          OS do Selo {item.numeroSelo} · Serviços e valores
+                                        </h4>
+                                        <p className="mt-0.5 text-xs text-slate-600">
+                                          Cruzamento do titular da planilha com o cadastro de CPF.
+                                        </p>
+                                      </div>
+                                      <span className={`text-xs font-bold ${ownerStatusClass}`}>
+                                        {ownerMatchStatus}
+                                      </span>
+                                    </div>
+                                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                                      <div className="font-semibold text-slate-700">
+                                        Titular(es) no cadastro de CPF
+                                      </div>
+                                      {auditOwners.length > 0 ? (
+                                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                                          {auditOwners.map((owner) => (
+                                            <span key={owner.id} className="text-slate-600">
+                                              {owner.proprietario || "Titular sem nome"} ·{" "}
+                                              {maskCpf(owner.cpf_digits || owner.cpf)}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      ) : (
+                                        <p className="mt-1 text-amber-700">
+                                          Nenhum registro de CPF foi encontrado para este selo.
+                                        </p>
+                                      )}
+                                      {serviceOwners.length > 0 && (
+                                        <p className="mt-1 text-slate-600">
+                                          Titular(es) na OS: {serviceOwners.join(", ")}
+                                        </p>
+                                      )}
+                                    </div>
+                                    {auditServices.length > 0 ? (
+                                      <div className="overflow-x-auto">
+                                        <table className="w-full min-w-[1200px] text-left text-xs">
+                                          <thead>
+                                            <tr className="border-b border-slate-200 text-slate-500">
+                                              <th className="py-2 pr-3">Tipo</th>
+                                              <th className="py-2 pr-3">Serviço</th>
+                                              <th className="py-2 pr-3">Titular na OS</th>
+                                              <th className="py-2 pr-3 text-right">Quantidade</th>
+                                              <th className="py-2 pr-3 text-right">Total original (Q)</th>
+                                              <th className="py-2 pr-3 text-right">Adição</th>
+                                              <th className="py-2 pr-3 text-right">Supressão</th>
+                                              <th className="py-2 text-right">Valor final (W)</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-100">
+                                            {auditServices.map((service) => {
+                                              const finalValue = getServicoValorFinal(service);
+                                              return (
+                                                <tr key={service.id}>
+                                                  <td className="py-2 pr-3 text-slate-600">
+                                                    {service.colM.valorFormatado || "—"}
+                                                  </td>
+                                                  <td className="py-2 pr-3 font-medium text-slate-800">
+                                                    {service.colO.valorFormatado || "—"}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-slate-600">
+                                                    {service.proprietario || "—"}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right tabular-nums">
+                                                    {service.colP.valorFormatado || "—"}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right tabular-nums">
+                                                    {service.colQ.valorFormatado || "—"}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right tabular-nums">
+                                                    {service.adicao === null
+                                                      ? "—"
+                                                      : formatCurrencyBRL(service.adicao)}
+                                                  </td>
+                                                  <td className="py-2 pr-3 text-right tabular-nums">
+                                                    {service.supressao === null
+                                                      ? "—"
+                                                      : formatCurrencyBRL(service.supressao)}
+                                                  </td>
+                                                  <td className="py-2 text-right font-semibold tabular-nums">
+                                                    {finalValue === null
+                                                      ? "—"
+                                                      : formatCurrencyBRL(finalValue)}
+                                                  </td>
+                                                </tr>
+                                              );
+                                            })}
+                                          </tbody>
+                                          <tfoot>
+                                            <tr className="border-t border-slate-300 font-bold text-slate-900">
+                                              <td colSpan={7} className="py-2 pr-3 text-right">
+                                                Total auditado do selo
+                                              </td>
+                                              <td className="py-2 text-right">
+                                                {formatCurrencyBRL(item.valorFinalTotal)}
+                                              </td>
+                                            </tr>
+                                          </tfoot>
+                                        </table>
+                                      </div>
+                                    ) : (
+                                      <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                                        Os serviços que compõem este valor não estão disponíveis no cache local.
+                                      </p>
+                                    )}
+                                  </div>
+                                </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
                           );
                         })}
                       </tbody>

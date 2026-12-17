@@ -561,12 +561,14 @@ export async function queryOfflineServicosSelos(
     poligonal: string;
     selo: string;
     apenasCruzados?: boolean;
+    servicoIds?: string[];
   },
 ): Promise<ServicoSeloBuscaResponse> {
   const locKey = normalizeArea(params.localizacao);
   const polyRaw = String(params.poligonal || "").trim();
   const sealKey = normalizeSeal(params.selo);
   const apenasCruzados = params.apenasCruzados !== false;
+  const selectedServiceIds = new Set((params.servicoIds || []).filter(Boolean));
 
   const [allSelos, allServicos] = await Promise.all([
     targetDb.selos.filter((s) => !s.deleted_at).toArray(),
@@ -574,10 +576,12 @@ export async function queryOfflineServicosSelos(
   ]);
 
   const selosMap = new Map<string, SeloRecord>();
+  const selosById = new Map<string, SeloRecord>();
   const matchedSelosAba: SeloItem[] = [];
   for (const s of allSelos) {
     const key = `${s.localizacao_normalizada}::${s.poligonal_normalizada}::${s.numero_selo_normalizado}`;
     selosMap.set(key, s);
+    if (s.id) selosById.set(s.id, s);
     const matchLoc = !locKey || s.localizacao_normalizada.includes(locKey);
     const matchPoly = !polyRaw || matchPolyOffline(s.poligonal, polyRaw);
     const matchSeal = !sealKey || s.numero_selo_normalizado === sealKey;
@@ -588,6 +592,9 @@ export async function queryOfflineServicosSelos(
 
   const matchedItems: ServicoSeloItem[] = [];
   for (const row of allServicos) {
+    const selectedById = selectedServiceIds.has(row.id);
+    if (selectedServiceIds.size > 0 && !selectedById) continue;
+
     const rLoc = row.localizacao_normalizada;
     const rPoly = row.poligonal_normalizada;
     const rSeal =
@@ -598,14 +605,21 @@ export async function queryOfflineServicosSelos(
       rLoc.includes(locKey) ||
       normalizeArea(row.colunaG || "").includes(locKey) ||
       (rLoc.length >= 4 && locKey.includes(rLoc));
-    if (!matchesLoc) {
+    if (!selectedById && !matchesLoc) {
       continue;
     }
-    if (polyRaw && !matchPolyOffline(row.poligonalTratada || rPoly, polyRaw)) continue;
-    if (sealKey && rSeal !== sealKey) continue;
+    if (
+      !selectedById &&
+      polyRaw &&
+      !matchPolyOffline(row.poligonalTratada || rPoly, polyRaw)
+    ) {
+      continue;
+    }
+    if (!selectedById && sealKey && rSeal !== sealKey) continue;
 
     const crossKey = `${rLoc}::${rPoly}::${rSeal}`;
-    let matchedSelo = selosMap.get(crossKey) || null;
+    let matchedSelo =
+      (row.selo_id ? selosById.get(row.selo_id) : null) || selosMap.get(crossKey) || null;
     if (!matchedSelo && rSeal && rLoc.length >= 4) {
       matchedSelo =
         allSelos.find(
@@ -617,7 +631,7 @@ export async function queryOfflineServicosSelos(
         ) || null;
     }
     const cruzadoComSelos = Boolean(matchedSelo);
-    if (apenasCruzados && !cruzadoComSelos) continue;
+    if (apenasCruzados && !cruzadoComSelos && !selectedById) continue;
 
     matchedItems.push({
       ...row,

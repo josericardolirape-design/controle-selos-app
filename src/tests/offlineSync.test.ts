@@ -2091,6 +2091,17 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     });
     expect(res.itens).toHaveLength(1);
     expect(res.itens[0].id).toBe("ss-avenca-1");
+
+    const selectedByAudit = await queryOfflineServicosSelos(db, {
+      localizacao: "Outra localização",
+      poligonal: "9",
+      selo: "B99",
+      apenasCruzados: true,
+      servicoIds: ["ss-avenca-1"],
+    });
+    expect(selectedByAudit.itens).toHaveLength(1);
+    expect(selectedByAudit.itens[0].id).toBe("ss-avenca-1");
+    expect(selectedByAudit.itens[0].cruzadoComSelos).toBe(true);
   });
 
   it("extrai último texto após hífens da Coluna G (Poligonal) preservando áreas oficiais com hífen", () => {
@@ -3479,6 +3490,17 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(audit.excelCount).toBe(1);
     expect(audit.excelValorOriginal).toBe(74.86);
     expect(audit.duplicateExtraCount).toBe(1);
+    expect(audit.exactDuplicateExtraCount).toBe(0);
+
+    const duplicatedExcelRow = { ...excelDupRow, id: "excel-h11-dup-copy" };
+    const exactDuplicateSummary = buildSelosFinancialSummaries({
+      servicos: [excelDupRow, duplicatedExcelRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    const exactDuplicateAudit = auditSeloOrigemAndDuplicates(exactDuplicateSummary[0]);
+    expect(exactDuplicateAudit.exactDuplicateExtraCount).toBe(1);
+    expect(exactDuplicateAudit.exactDuplicateGroups[0].count).toBe(2);
+    expect(exactDuplicateAudit.exactDuplicateFinalValue).toBe(74.86);
 
     const wb = buildServicosReportWorkbook({
       selosSummaries: summaries,
