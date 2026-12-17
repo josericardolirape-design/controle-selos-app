@@ -747,6 +747,7 @@ export function reconcileAcompanhamentoSelos(params: {
   selos: SeloItem[];
   communityMappingByKey: Record<string, string | null>;
   polyOverrideByRowKey?: Record<string, string>;
+  candidateOverrideByRowKey?: Record<string, string>;
 }): ReconciledAcompanhamentoRow[] {
   const areasByNorm = new Map<string, AreaItem[]>();
   for (const a of params.areas) {
@@ -847,12 +848,16 @@ export function reconcileAcompanhamentoSelos(params: {
     const knownPolys = Array.from(knownPolySet.values());
     const planPolyCore = extractPolyCore(row.poligonalPlanilha);
     const manualPoly = params.polyOverrideByRowKey?.[rowKey];
+    const manualCandidateId = params.candidateOverrideByRowKey?.[rowKey];
     const effectiveColunaA = row.colunaA || matchedArea.rnl2_coluna_a || "";
 
     let appSelo: SeloItem | null = null;
     let ambiguous = false;
 
-    if (manualPoly) {
+    if (manualCandidateId) {
+      appSelo = candidates.find((candidate) => candidate.id === manualCandidateId) || null;
+      ambiguous = !appSelo;
+    } else if (manualPoly) {
       appSelo =
         candidates.find((c) => normalizeText(c.poligonal) === normalizeText(manualPoly)) || null;
     } else if (candidates.length === 1) {

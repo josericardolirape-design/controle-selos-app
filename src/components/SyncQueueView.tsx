@@ -692,7 +692,18 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 rounded-2xl border border-slate-200 bg-white p-1.5">
+          <details
+            open={
+              syncSubTab === "previstos" ||
+              syncSubTab === "padronizar_selos" ||
+              syncSubTab === "mapa_regiao"
+            }
+            className="rounded-2xl border border-slate-200 bg-white p-1.5"
+          >
+            <summary className="cursor-pointer px-3 py-2 text-xs font-bold text-slate-600">
+              Ferramentas administrativas
+            </summary>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
             <button
               type="button"
               onClick={() => setSyncSubTab("previstos")}
@@ -731,7 +742,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <MapIcon className="w-4 h-4 text-[#176b4d] shrink-0" />
               <span className="truncate">Mapa da Região</span>
             </button>
-          </div>
+            </div>
+          </details>
         </div>
       )}
 
@@ -890,12 +902,20 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
       </div>
 
       {/* Recuperação de Checklist & Limpeza do Conflito do Excel (Administrador) */}
-      {isAdmin && <ChecklistReviewPanel online={syncStatus.online} />}
       {isAdmin && (
-        <section
-          ref={conflictRecoveryRef}
-          className="bg-white rounded-2xl border border-amber-300 p-4 sm:p-5 space-y-3"
-        >
+        <details className="rounded-2xl border border-slate-200 bg-white">
+          <summary className="cursor-pointer px-4 py-3.5 text-sm font-bold text-slate-800">
+            Revisão e recuperação do Checklist
+            <span className="ml-2 text-xs font-normal text-slate-500">
+              Ferramentas administrativas
+            </span>
+          </summary>
+          <div className="space-y-3 p-3 sm:p-4 pt-0">
+            <ChecklistReviewPanel online={syncStatus.online} />
+            <section
+              ref={conflictRecoveryRef}
+              className="bg-white rounded-2xl border border-amber-300 p-4 sm:p-5 space-y-3"
+            >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1 min-w-0">
               <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2 flex-wrap">
@@ -1189,7 +1209,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               })()}
             </div>
           )}
-        </section>
+            </section>
+          </div>
+        </details>
       )}
 
       {/* Monitor compacto: Atualizações Vercel + Saúde do Supabase */}
@@ -1412,7 +1434,14 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       {/* Auditoria e Limpeza Automática de Duplicados (Administrador) */}
       {isAdmin && (
-        <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
+        <details className="rounded-2xl border border-slate-200 bg-white">
+          <summary className="cursor-pointer px-4 py-3.5 text-sm font-bold text-slate-800">
+            Auditoria e limpeza de duplicados
+            <span className="ml-2 text-xs font-normal text-slate-500">
+              Ferramenta administrativa opcional
+            </span>
+          </summary>
+          <section className="bg-white rounded-2xl p-4 sm:p-5 pt-0 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1 min-w-0">
               <h2 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2 flex-wrap">
@@ -1651,7 +1680,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               )}
             </div>
           )}
-        </section>
+          </section>
+        </details>
       )}
 
       {syncStatus.sheetsMirrorWarning && (

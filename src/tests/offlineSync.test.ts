@@ -2044,6 +2044,63 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(rowSul.reconciliationStatus).toBe("sem_poligonal");
   });
 
+  it("RNL2: resolves ambiguous seal matches only after explicit candidate confirmation", () => {
+    const parsed = buildAcompanhamentoFromMatrices("RNL2.xlsx", [
+      {
+        name: "R2 LOTE 2",
+        matrix: [
+          ["LOTE / SETOR", "CONSTRUTORA", "COMUNIDADE", "SELO", "POLIGONAL", "DATA DE INÍCIO", "DATA DE CONCLUSÃO"],
+          ["2", "ELITE", "Alto da Bica", "A14", "", "12/08/2026", ""],
+        ],
+      },
+    ]);
+    const row = parsed.rows[0];
+    const areas: AreaItem[] = [
+      { id: "area-bica", nome: "Alto da Bica", construtora: "Elite" },
+    ];
+    const selos: SeloItem[] = [
+      {
+        id: "selo-bica-1",
+        numero_selo: "A14",
+        localizacao: "Alto da Bica",
+        poligonal: "Poligonal 1",
+        data_inicio: "2026-08-12",
+        data_fim: null,
+        status: "em_andamento",
+        pendencia: "",
+      },
+      {
+        id: "selo-bica-2",
+        numero_selo: "A14",
+        localizacao: "Alto da Bica",
+        poligonal: "Poligonal 2",
+        data_inicio: "2026-08-12",
+        data_fim: "2026-11-20",
+        status: "finalizado",
+        pendencia: "",
+      },
+    ];
+    const baseParams = {
+      rows: parsed.rows,
+      areas,
+      poligonaisPorArea: { "alto da bica": ["Poligonal 1", "Poligonal 2"] },
+      selos,
+      communityMappingByKey: { [row.pairKey]: "Alto da Bica" },
+    };
+
+    const ambiguous = reconcileAcompanhamentoSelos(baseParams);
+    expect(ambiguous[0].reconciliationStatus).toBe("ambiguo_poligonal");
+    expect(ambiguous[0].selectedForSync).toBe(false);
+
+    const confirmed = reconcileAcompanhamentoSelos({
+      ...baseParams,
+      candidateOverrideByRowKey: { [ambiguous[0].rowKey]: "selo-bica-2" },
+    });
+    expect(confirmed[0].appSelo?.id).toBe("selo-bica-2");
+    expect(confirmed[0].reconciliationStatus).toBe("divergente_app_prevalece");
+    expect(confirmed[0].selectedForSync).toBe(false);
+  });
+
   it("queryOfflineServicosSelos cruza corretamente '1' com 'Poligonal 1' e variações de hífen", async () => {
     const { db } = makeTestHarness();
     await db.selos.put(

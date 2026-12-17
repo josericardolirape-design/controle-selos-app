@@ -107,6 +107,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   const [savedAliases, setSavedAliases] = useState<Record<string, string>>({});
   const [communityMap, setCommunityMap] = useState<Record<string, string | null>>({});
   const [polyOverrideByRowKey, setPolyOverrideByRowKey] = useState<Record<string, string>>({});
+  const [candidateOverrideByRowKey, setCandidateOverrideByRowKey] = useState<Record<string, string>>({});
+  const [ambiguityDialogRowKey, setAmbiguityDialogRowKey] = useState<string | null>(null);
   const [selectionOverrides, setSelectionOverrides] = useState<Record<string, boolean>>({});
 
   const [statusFilter, setStatusFilter] = useState<
@@ -279,6 +281,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setConfirmCleanupAIniciar(false);
       setAIniciarAreaFilter("__ALL__");
       setPolyOverrideByRowKey({});
+      setCandidateOverrideByRowKey({});
+      setAmbiguityDialogRowKey(null);
       setPage(1);
 
       try {
@@ -351,6 +355,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setConfirmCleanupAIniciar(false);
     setAIniciarAreaFilter("__ALL__");
     setPolyOverrideByRowKey({});
+    setCandidateOverrideByRowKey({});
+    setAmbiguityDialogRowKey(null);
     setPage(1);
 
     try {
@@ -474,6 +480,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       selos: liveSelos,
       communityMappingByKey: communityMap,
       polyOverrideByRowKey,
+      candidateOverrideByRowKey,
     });
     return base.map((row) => ({
       ...row,
@@ -490,6 +497,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     }));
   }, [
     communityMap,
+    candidateOverrideByRowKey,
     liveAreas,
     livePolysPorArea,
     liveSelos,
@@ -497,6 +505,9 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     polyOverrideByRowKey,
     selectionOverrides,
   ]);
+  const ambiguityDialogRow = reconciledRows.find(
+    (row) => row.rowKey === ambiguityDialogRowKey && row.reconciliationStatus === "ambiguo_poligonal",
+  );
 
   const counts = useMemo(() => {
     let paraEnviar = 0;
@@ -758,6 +769,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setSyncError(null);
     setCommunityMap({});
     setPolyOverrideByRowKey({});
+    setCandidateOverrideByRowKey({});
+    setAmbiguityDialogRowKey(null);
     setSelectionOverrides({});
     setCleanupSelectionOverrides({});
     setCleanupAIniciarSummary(null);
@@ -1730,25 +1743,13 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                         </td>
                         <td className="px-3 py-2 align-top">
                           {row.reconciliationStatus === "ambiguo_poligonal" ? (
-                            <select
-                              value=""
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                if (!val) return;
-                                setPolyOverrideByRowKey((prev) => ({
-                                  ...prev,
-                                  [row.rowKey]: val,
-                                }));
-                              }}
-                              className="px-2 py-1 rounded border border-red-300 bg-red-50 text-xs font-semibold text-red-900"
+                            <button
+                              type="button"
+                              onClick={() => setAmbiguityDialogRowKey(row.rowKey)}
+                              className="min-h-[36px] px-2.5 py-1 rounded-lg border border-red-300 bg-red-50 text-xs font-semibold text-red-900 hover:bg-red-100"
                             >
-                              <option value="">Escolher poligonal...</option>
-                              {row.candidateSelos.map((c) => (
-                                <option key={c.id} value={c.poligonal}>
-                                  {c.poligonal} ({c.status === "finalizado" ? "Fin." : "And."})
-                                </option>
-                              ))}
-                            </select>
+                              Revisar correspondência
+                            </button>
                           ) : row.reconciliationStatus === "sem_poligonal" ? (
                             <div className="space-y-1">
                               <span className="text-[11px] font-bold text-red-700 block">
@@ -1850,6 +1851,80 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
             </div>
           )}
         </section>
+      )}
+
+      {ambiguityDialogRow && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rnl2-ambiguity-title"
+        >
+          <section className="w-full sm:max-w-2xl bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto p-5 space-y-4">
+            <div className="space-y-1">
+              <h2 id="rnl2-ambiguity-title" className="text-base font-bold text-slate-900">
+                Confirmar correspondência do selo
+              </h2>
+              <p className="text-xs text-slate-600">
+                Há mais de um selo com este número nesta área. Escolha o cadastro correto; esta decisão
+                só resolve a correspondência e não grava nem altera dados.
+              </p>
+            </div>
+
+            <div className="rounded-xl border border-violet-200 bg-violet-50/60 p-3 text-xs text-violet-950 space-y-1">
+              <div className="font-bold">RNL2 · {ambiguityDialogRow.sheetName} · linha {ambiguityDialogRow.sourceRow}</div>
+              <div>
+                {ambiguityDialogRow.mappedAreaName} · Selo {ambiguityDialogRow.selo} · Poligonal{" "}
+                {ambiguityDialogRow.poligonalPlanilha || "não informada"}
+              </div>
+              <div>
+                Início: {formatDateBR(ambiguityDialogRow.dataInicioIso)} · Fim:{" "}
+                {formatDateBR(ambiguityDialogRow.dataFimIso)}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {ambiguityDialogRow.candidateSelos.map((candidate) => (
+                <button
+                  key={candidate.id}
+                  type="button"
+                  onClick={() => {
+                    setCandidateOverrideByRowKey((prev) => ({
+                      ...prev,
+                      [ambiguityDialogRow.rowKey]: candidate.id,
+                    }));
+                    setAmbiguityDialogRowKey(null);
+                  }}
+                  className="w-full rounded-xl border border-slate-200 bg-white hover:bg-emerald-50 hover:border-emerald-300 p-3 text-left transition-colors"
+                >
+                  <span className="block text-sm font-bold text-slate-900">
+                    Cadastro do app · Poligonal {candidate.poligonal}
+                  </span>
+                  <span className="mt-1 block text-xs text-slate-600">
+                    {candidate.status === "finalizado" ? "Finalizado" : "Em andamento"} · Início:{" "}
+                    {formatDateBR(candidate.data_inicio)} · Fim: {formatDateBR(candidate.data_fim)}
+                  </span>
+                  <span className="mt-1 block text-[11px] text-slate-500">
+                    Versão {candidate.version ?? 1}
+                    {candidate.updated_at
+                      ? ` · Atualizado ${new Date(candidate.updated_at).toLocaleString("pt-BR")}`
+                      : ""}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setAmbiguityDialogRowKey(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700"
+              >
+                Fechar sem escolher
+              </button>
+            </div>
+          </section>
+        </div>
       )}
     </div>
   );

@@ -1441,7 +1441,9 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 <span>{area.construtora}</span>
                               </span>
                               {lotLabel ? (
-                                <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[11px] font-bold text-slate-600">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                                >
                                   {lotLabel}
                                 </span>
                               ) : null}
@@ -1845,7 +1847,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       {selectedLotLabel ? (
                         <span
                           title={`Lote / Coluna A (RNL2): ${selectedArea?.rnl2_coluna_a || ""}`}
-                          className="inline-flex items-center px-2.5 py-1 rounded-lg border border-slate-200/90 bg-white/85 text-xs font-extrabold tracking-wide text-slate-600 max-w-full truncate"
+                          className={`inline-flex items-center px-2.5 py-1 rounded-lg border text-xs font-extrabold tracking-wide max-w-full truncate ${selectedAreaTheme.badgeClass}`}
                         >
                           {selectedLotLabel}
                         </span>
