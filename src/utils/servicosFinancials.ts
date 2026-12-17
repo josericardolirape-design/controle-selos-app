@@ -491,9 +491,16 @@ export function computeRowFinancialBreakdown(
   const valorAdicao = unitPrice !== null && unitPrice > 0 ? round2(adicao * unitPrice) : 0;
   const valorSupressao = unitPrice !== null && unitPrice > 0 ? round2(supressao * unitPrice) : 0;
   const impactoLiquido = round2(valorAdicao - valorSupressao);
+  const isUneditedExcelImport =
+    !isAppAdded &&
+    (row.rowNumber ?? 0) <= 0 &&
+    String(row.proprietarioColuna || "").trim().toUpperCase() === "C" &&
+    !hasAppEditLog(row);
 
   let valorFinalCalculado: number;
-  if (
+  if (isUneditedExcelImport && vf !== null) {
+    valorFinalCalculado = vf;
+  } else if (
     !isAppAdded &&
     adicao === 0 &&
     supressao === 0 &&

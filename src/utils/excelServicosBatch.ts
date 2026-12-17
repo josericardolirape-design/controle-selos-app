@@ -731,15 +731,13 @@ export function parseServicosRowsFromMatrix(
     const saldo = round3(quantidade + adicao - supressao);
     const rawValorFinal = parseFlexibleExcelNumber(getCell(cols.valorFinal));
     const valorFinal =
-      adicao === 0 && supressao === 0
-        ? rawValorFinal !== null
-          ? round2(rawValorFinal)
-          : valorTotal
-        : precoUnitario > 0
-          ? round2(saldo * precoUnitario)
-          : rawValorFinal !== null
-            ? round2(rawValorFinal)
-            : valorTotal;
+      rawValorFinal !== null
+        ? round2(rawValorFinal)
+        : adicao !== 0 || supressao !== 0
+          ? precoUnitario > 0
+            ? round2(saldo * precoUnitario)
+            : valorTotal
+          : valorTotal;
     const logAlteracao = cleanCellString(getCell(cols.logAlteracao));
 
     const baseKey = buildServicoBaseKey(
