@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   CloudOff,
   Copy,
@@ -183,6 +184,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const [showMonitorDetails, setShowMonitorDetails] = useState(false);
   const [showSheetsSection, setShowSheetsSection] = useState(Boolean(initialOpenAppsScriptNonce));
   const [showRecoverySection, setShowRecoverySection] = useState(false);
+  const [showMaintenanceTools, setShowMaintenanceTools] = useState(false);
+  const [showIntegrationTools, setShowIntegrationTools] = useState(false);
+  const [showChecklistTools, setShowChecklistTools] = useState(false);
   const [dedupScanning, setDedupScanning] = useState(false);
   const [dedupExecuting, setDedupExecuting] = useState(false);
   const [dedupProgress, setDedupProgress] = useState<string | null>(null);
@@ -213,6 +217,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
     if (initialOpenAppsScriptNonce) {
       setSyncSubTab("fila");
       setShowSheetsSection(true);
+      setShowMaintenanceTools(true);
+      setShowIntegrationTools(true);
     }
   }, [initialOpenAppsScriptNonce]);
 
@@ -788,6 +794,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             onGoToPdfUpload={() => setSyncSubTab("upload_pdfs")}
             onGoToConflictRecovery={() => {
               setSyncSubTab("fila");
+              setShowMaintenanceTools(true);
+              setShowChecklistTools(true);
               window.setTimeout(() => {
                 conflictRecoveryRef.current?.scrollIntoView({
                   behavior: "smooth",
@@ -903,7 +911,44 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       {/* Recuperação de Checklist & Limpeza do Conflito do Excel (Administrador) */}
       {isAdmin && (
-        <details className="rounded-2xl border border-slate-200 bg-white">
+        <details
+          open={showMaintenanceTools}
+          onToggle={(event) => setShowMaintenanceTools(event.currentTarget.open)}
+          className="rounded-2xl border border-slate-200 bg-white"
+        >
+          <summary className="cursor-pointer list-none px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-800">Ferramentas de manutenção</span>
+            <span className="text-xs text-slate-500">Checklist, auditoria e saúde do sistema</span>
+            {healthSnapshot && (
+              <span
+                className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                  healthSnapshot.vercel.status === "desatualizado" ||
+                  healthSnapshot.supabase.pendingActions.length > 0 ||
+                  healthSnapshot.supabase.errorMessage
+                    ? "bg-amber-100 text-amber-900"
+                    : "bg-emerald-100 text-emerald-900"
+                }`}
+              >
+                {healthSnapshot.vercel.status === "desatualizado" ||
+                healthSnapshot.supabase.pendingActions.length > 0 ||
+                healthSnapshot.supabase.errorMessage
+                  ? "Verificação necessária"
+                  : "Sem pendências"}
+              </span>
+            )}
+            <ChevronDown
+              className={`w-4 h-4 text-slate-500 transition-transform ${
+                showMaintenanceTools ? "rotate-180" : ""
+              }`}
+            />
+          </summary>
+          <div className="space-y-3 p-3 sm:p-4 pt-0">
+        {/* Recuperação e revisão do Checklist */}
+        <details
+          open={showChecklistTools}
+          onToggle={(event) => setShowChecklistTools(event.currentTarget.open)}
+          className="rounded-2xl border border-slate-200 bg-white"
+        >
           <summary className="cursor-pointer px-4 py-3.5 text-sm font-bold text-slate-800">
             Revisão e recuperação do Checklist
             <span className="ml-2 text-xs font-normal text-slate-500">
@@ -956,6 +1001,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 type="button"
                 disabled={scanningRecovery || restoringRecovery || !supabaseReady || !syncStatus.online}
                 onClick={() => {
+                  setShowMaintenanceTools(true);
+                  setShowIntegrationTools(true);
                   setShowRecoverySection(true);
                   void handleScanFieldRecovery();
                   window.setTimeout(() => {
@@ -974,6 +1021,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 type="button"
                 disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
                 onClick={() => {
+                  setShowIntegrationTools(true);
                   setShowSheetsSection(true);
                   void runGoogleSheetsImport(true);
                 }}
@@ -1212,7 +1260,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </section>
           </div>
         </details>
-      )}
 
       {/* Monitor compacto: Atualizações Vercel + Saúde do Supabase */}
       <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-3">
@@ -1718,6 +1765,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </section>
         </details>
       )}
+          </div>
+        </details>
+      )}
 
       {syncStatus.sheetsMirrorWarning && (
         <section className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-2.5 text-xs text-amber-950">
@@ -1863,6 +1913,21 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
 
       {/* Integração Google Sheets & Apps Script (centralizado no Sync; visível apenas para Administrador) */}
       {isAdmin && (
+        <details
+          open={showIntegrationTools}
+          onToggle={(event) => setShowIntegrationTools(event.currentTarget.open)}
+          className="rounded-2xl border border-slate-200 bg-white"
+        >
+          <summary className="cursor-pointer list-none px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-bold text-slate-800">Integrações e histórico de campo</span>
+            <span className="text-xs text-slate-500">Google Sheets, Apps Script e recuperação de campo</span>
+            <ChevronDown
+              className={`w-4 h-4 text-slate-500 transition-transform ${
+                showIntegrationTools ? "rotate-180" : ""
+              }`}
+            />
+          </summary>
+          <div className="space-y-3 p-3 sm:p-4 pt-0">
         <section className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">
@@ -2016,7 +2081,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </div>
           )}
         </section>
-      )}
 
       {/* Recuperação de alterações de campo no histórico do Supabase (Administrador) */}
       {isAdmin && (
@@ -2216,6 +2280,9 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             </>
           )}
         </section>
+      )}
+          </div>
+        </details>
       )}
         </>
       )}
