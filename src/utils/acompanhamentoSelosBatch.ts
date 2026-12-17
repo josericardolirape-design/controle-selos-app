@@ -66,6 +66,23 @@ export interface ReconciledAcompanhamentoRow extends AcompanhamentoRawRow {
   effectiveStatus: "em_andamento" | "finalizado";
 }
 
+export type Rnl2DateField = "data_inicio" | "data_fim";
+
+export interface Rnl2DateReviewItem {
+  key: string;
+  seloId: string;
+  numeroSelo: string;
+  areaName: string;
+  poligonal: string;
+  field: Rnl2DateField;
+  currentDate: string;
+  proposedDate: string | null;
+  sourceDates: string[];
+  sourceRows: string[];
+  expectedVersion: number;
+  conflictingSourceDates: boolean;
+}
+
 export interface AcompanhamentoParseResult {
   fileName: string;
   sheetsRead: string[];
@@ -228,7 +245,7 @@ export function parseExcelDateToIso(raw: unknown): string | null {
 
 export function isR2LoteSheetName(name: string): boolean {
   const norm = normalizeArea(name);
-  return /^r2\s*lote\s*\d+/.test(norm);
+  return /^(?:r2|rnl2)\s*(?:lote|setor)\s*\d+/.test(norm);
 }
 
 interface AcompanhamentoCols {
@@ -296,7 +313,7 @@ function detectAcompanhamentoHeader(matrix: unknown[][]): {
     construtora: findCol([(h) => h.includes("construtor")], 1),
     comunidade: findCol([(h) => h.includes("comunidade") || h.includes("localizacao")], 2),
     selo: findCol([(h) => h === "selo" || h.includes("numero selo")], 3),
-    poligonal: findCol([(h) => h === "poligonal" || h.includes("poligonal")], 4),
+    poligonal: 4,
     quadra: findCol([(h) => h === "quadra"], 6),
     unidade: findCol([(h) => h === "unidade"], 7),
     dataInicio: findCol([(h) => h.includes("data de inicio") || h === "inicio"], 12),
@@ -1033,6 +1050,77 @@ export function reconcileAcompanhamentoSelos(params: {
   }
 
   return results;
+}
+
+export function buildRnl2DateReview(
+  rows: ReconciledAcompanhamentoRow[],
+): Rnl2DateReviewItem[] {
+  const grouped = new Map<
+    string,
+    {
+      selo: SeloItem;
+      areaName: string;
+      field: Rnl2DateField;
+      currentDate: string;
+      sourceDates: Set<string>;
+      sourceRows: Set<string>;
+    }
+  >();
+
+  for (const row of rows) {
+    const selo = row.appSelo;
+    if (!selo || !row.mappedAreaId || !row.mappedAreaName || row.poligonalDivergente) continue;
+
+    for (const [field, sourceDate] of [
+      ["data_inicio", row.dataInicioIso],
+      ["data_fim", row.dataFimIso],
+    ] as const) {
+      if (!sourceDate) continue;
+      const key = `${selo.id}:${field}`;
+      const currentDate = String(selo[field] || "").slice(0, 10);
+      const entry = grouped.get(key) || {
+        selo,
+        areaName: row.mappedAreaName,
+        field,
+        currentDate,
+        sourceDates: new Set<string>(),
+        sourceRows: new Set<string>(),
+      };
+      entry.sourceDates.add(sourceDate);
+      entry.sourceRows.add(`${row.sheetName} · L${row.sourceRow}`);
+      grouped.set(key, entry);
+    }
+  }
+
+  const review: Rnl2DateReviewItem[] = [];
+  for (const [groupKey, entry] of grouped) {
+    const sourceDates = Array.from(entry.sourceDates).sort();
+    const conflictingSourceDates = sourceDates.length > 1;
+    const proposedDate = conflictingSourceDates ? null : sourceDates[0] || null;
+    if (!conflictingSourceDates && proposedDate === entry.currentDate) continue;
+
+    review.push({
+      key: `${groupKey}:${sourceDates.join(",")}`,
+      seloId: entry.selo.id,
+      numeroSelo: entry.selo.numero_selo,
+      areaName: entry.areaName,
+      poligonal: entry.selo.poligonal,
+      field: entry.field,
+      currentDate: entry.currentDate,
+      proposedDate,
+      sourceDates,
+      sourceRows: Array.from(entry.sourceRows),
+      expectedVersion: entry.selo.version ?? 1,
+      conflictingSourceDates,
+    });
+  }
+
+  return review.sort(
+    (a, b) =>
+      a.areaName.localeCompare(b.areaName, "pt-BR") ||
+      a.numeroSelo.localeCompare(b.numeroSelo, "pt-BR", { numeric: true }) ||
+      a.field.localeCompare(b.field),
+  );
 }
 
 export function findRnl2AIniciarConflicts(params: {

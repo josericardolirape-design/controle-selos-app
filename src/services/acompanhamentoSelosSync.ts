@@ -47,6 +47,119 @@ export interface Rnl2ColunaASyncResult {
   warning?: string;
 }
 
+export interface ApprovedRnl2DateUpdate {
+  seloId: string;
+  expectedVersion: number;
+  data_inicio?: string;
+  data_fim?: string;
+}
+
+export interface Rnl2DateUpdateResult {
+  updatedCount: number;
+  conflictCount: number;
+  failedCount: number;
+  errors: string[];
+}
+
+export async function applyApprovedRnl2DateUpdates(params: {
+  supabase: SupabaseClient;
+  updates: ApprovedRnl2DateUpdate[];
+}): Promise<Rnl2DateUpdateResult> {
+  const seenIds = new Set<string>();
+  const errors: string[] = [];
+  let updatedCount = 0;
+  let conflictCount = 0;
+  let failedCount = 0;
+
+  for (const update of params.updates) {
+    const seloId = String(update.seloId || "").trim();
+    const dataInicio = update.data_inicio?.trim();
+    const dataFim = update.data_fim?.trim();
+    if (!seloId || seenIds.has(seloId)) {
+      failedCount += 1;
+      errors.push("Atualização inválida: selo ausente ou repetido na autorização.");
+      continue;
+    }
+    seenIds.add(seloId);
+
+    const validDate = (value: string | undefined) => {
+      if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const date = new Date(`${value}T00:00:00.000Z`);
+      return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+    };
+    if (
+      update.expectedVersion < 1 ||
+      (!dataInicio && !dataFim) ||
+      (dataInicio && !validDate(dataInicio)) ||
+      (dataFim && !validDate(dataFim))
+    ) {
+      failedCount += 1;
+      errors.push(`Selo ${seloId}: data aprovada inválida.`);
+      continue;
+    }
+
+    const patch: Record<string, string> = {};
+    if (dataInicio) patch.data_inicio = dataInicio;
+    if (dataFim) {
+      patch.data_fim = dataFim;
+      patch.status = "finalizado";
+    }
+
+    try {
+      const { data, error } = await params.supabase
+        .from("selos")
+        .update(patch)
+        .eq("id", seloId)
+        .eq("version", update.expectedVersion)
+        .is("deleted_at", null)
+        .select(
+          "id, legacy_id, area_id, numero_selo, localizacao, poligonal, data_inicio, data_fim, status, pendencia, laudo_pdf_url, deleted_at, version, updated_at",
+        )
+        .maybeSingle();
+
+      if (error) {
+        failedCount += 1;
+        errors.push(`Selo ${seloId}: ${error.message}`);
+        continue;
+      }
+      if (!data) {
+        conflictCount += 1;
+        continue;
+      }
+
+      updatedCount += 1;
+      try {
+        await db.selos.put(
+          toSeloRecord({
+            id: String(data.id),
+            legacy_id: data.legacy_id ? String(data.legacy_id) : null,
+            area_id: data.area_id ? String(data.area_id) : null,
+            numero_selo: String(data.numero_selo || ""),
+            localizacao: String(data.localizacao || ""),
+            poligonal: String(data.poligonal || ""),
+            data_inicio: String(data.data_inicio || ""),
+            data_fim: data.data_fim ? String(data.data_fim) : null,
+            status: data.status === "finalizado" ? "finalizado" : "em_andamento",
+            pendencia: String(data.pendencia || ""),
+            laudo_pdf_url: data.laudo_pdf_url ? String(data.laudo_pdf_url) : null,
+            deleted_at: null,
+            version: typeof data.version === "number" ? data.version : update.expectedVersion + 1,
+            updated_at: data.updated_at ? String(data.updated_at) : undefined,
+          }),
+        );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        errors.push(`Selo ${seloId} foi atualizado no Supabase, mas o cache local falhou: ${detail}`);
+      }
+    } catch (err) {
+      failedCount += 1;
+      errors.push(`Selo ${seloId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return { updatedCount, conflictCount, failedCount, errors };
+}
+
 export async function loadCommunityAliases(): Promise<Record<string, string>> {
   try {
     const saved = await getMetaValue<Record<string, string>>(db, COMMUNITY_ALIAS_META_KEY);

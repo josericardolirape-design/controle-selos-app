@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  CalendarDays,
   Check,
   CheckCircle2,
   ChevronLeft,
@@ -19,8 +20,10 @@ import {
 import { getSupabaseClient } from "../../lib/supabaseClient";
 import {
   type AcompanhamentoSyncSummary,
+  type Rnl2DateUpdateResult,
   type Rnl2ColunaAAreaUpdate,
   type Rnl2ColunaASyncResult,
+  applyApprovedRnl2DateUpdates,
   cleanupRnl2AIniciarFalseSelos,
   fetchLiveSelosAndAreasFromSupabase,
   fetchProtectedSeloIdsForRnl2,
@@ -43,7 +46,9 @@ import {
   type AcompanhamentoParseResult,
   type ComunidadeMappingSuggestion,
   type ReconciledAcompanhamentoRow,
+  type Rnl2DateReviewItem,
   type SeloReconciliationStatus,
+  buildRnl2DateReview,
   buildAcompanhamentoFromMatrices,
   buildCommunityMappings,
   construtorasMatch,
@@ -110,6 +115,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   const [candidateOverrideByRowKey, setCandidateOverrideByRowKey] = useState<Record<string, string>>({});
   const [ambiguityDialogRowKey, setAmbiguityDialogRowKey] = useState<string | null>(null);
   const [selectionOverrides, setSelectionOverrides] = useState<Record<string, boolean>>({});
+  const [dateApprovalOverrides, setDateApprovalOverrides] = useState<Record<string, boolean>>({});
 
   const [statusFilter, setStatusFilter] = useState<
     | "todos"
@@ -128,6 +134,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   const [savingColunaA, setSavingColunaA] = useState(false);
   const [syncProgressText, setSyncProgressText] = useState("");
   const [syncSummary, setSyncSummary] = useState<AcompanhamentoSyncSummary | null>(null);
+  const [dateUpdateSummary, setDateUpdateSummary] = useState<Rnl2DateUpdateResult | null>(null);
+  const [applyingApprovedDates, setApplyingApprovedDates] = useState(false);
   const [colunaASyncResult, setColunaASyncResult] = useState<Rnl2ColunaASyncResult | null>(null);
   const [copiedColASql, setCopiedColASql] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -151,9 +159,17 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   }, []);
 
   useEffect(() => {
-    const busy = syncing || savingColunaA || loadingFromDrive || loadingFile || cleaningAIniciar;
+    const busy =
+      syncing ||
+      applyingApprovedDates ||
+      savingColunaA ||
+      loadingFromDrive ||
+      loadingFile ||
+      cleaningAIniciar;
     const label = cleaningAIniciar
       ? cleanupAIniciarProgress || "Limpando selos 'A iniciar' do Checklist..."
+      : applyingApprovedDates
+        ? "Aplicando datas RNL2 autorizadas..."
       : syncing
         ? syncProgressText || "Conciliando RNL2..."
         : savingColunaA
@@ -168,6 +184,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   }, [
     cleaningAIniciar,
     cleanupAIniciarProgress,
+    applyingApprovedDates,
     loadingFile,
     loadingFromDrive,
     onBusyChange,
@@ -273,9 +290,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
       setParseError(null);
       setDriveError(null);
       setSyncSummary(null);
+      setDateUpdateSummary(null);
       setColunaASyncResult(null);
       setSyncError(null);
       setSelectionOverrides({});
+      setDateApprovalOverrides({});
       setCleanupSelectionOverrides({});
       setCleanupAIniciarSummary(null);
       setConfirmCleanupAIniciar(false);
@@ -347,9 +366,11 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setParseError(null);
     setDriveError(null);
     setSyncSummary(null);
+    setDateUpdateSummary(null);
     setColunaASyncResult(null);
     setSyncError(null);
     setSelectionOverrides({});
+    setDateApprovalOverrides({});
     setCleanupSelectionOverrides({});
     setCleanupAIniciarSummary(null);
     setConfirmCleanupAIniciar(false);
@@ -505,6 +526,13 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     polyOverrideByRowKey,
     selectionOverrides,
   ]);
+  const dateReviewItems: Rnl2DateReviewItem[] = useMemo(
+    () => buildRnl2DateReview(reconciledRows),
+    [reconciledRows],
+  );
+  const selectedDateReviewItems = dateReviewItems.filter(
+    (item) => !item.conflictingSourceDates && item.proposedDate && dateApprovalOverrides[item.key],
+  );
   const ambiguityDialogRow = reconciledRows.find(
     (row) => row.rowKey === ambiguityDialogRowKey && row.reconciliationStatus === "ambiguo_poligonal",
   );
@@ -678,6 +706,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setSyncing(true);
     setSyncError(null);
     setSyncSummary(null);
+    setDateUpdateSummary(null);
     setColunaASyncResult(null);
     setSyncProgressText("Iniciando sincronização...");
 
@@ -701,6 +730,70 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     } finally {
       setSyncing(false);
       setSyncProgressText("");
+    }
+  };
+
+  const handleToggleAllDateApprovals = (approve: boolean) => {
+    setDateApprovalOverrides((previous) => {
+      const next = { ...previous };
+      for (const item of dateReviewItems) {
+        if (!item.conflictingSourceDates && item.proposedDate) {
+          next[item.key] = approve;
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleApplyApprovedDates = async () => {
+    if (selectedDateReviewItems.length === 0) return;
+    if (!supabase || !isOnline) {
+      setSyncError("Conecte-se ao Supabase para gravar as datas autorizadas.");
+      return;
+    }
+    if (!usingLiveServer) {
+      setSyncError("Recarregue a base do Supabase antes de autorizar datas.");
+      return;
+    }
+
+    const updatesBySelo = new Map<
+      string,
+      { seloId: string; expectedVersion: number; data_inicio?: string; data_fim?: string }
+    >();
+    for (const item of selectedDateReviewItems) {
+      if (!item.proposedDate) continue;
+      const update = updatesBySelo.get(item.seloId) || {
+        seloId: item.seloId,
+        expectedVersion: item.expectedVersion,
+      };
+      update[item.field] = item.proposedDate;
+      updatesBySelo.set(item.seloId, update);
+    }
+
+    setApplyingApprovedDates(true);
+    setSyncError(null);
+    setDateUpdateSummary(null);
+    try {
+      const result = await applyApprovedRnl2DateUpdates({
+        supabase,
+        updates: Array.from(updatesBySelo.values()),
+      });
+      setDateUpdateSummary(result);
+      setDateApprovalOverrides({});
+      if (result.errors.length > 0) {
+        setSyncError(result.errors.slice(0, 3).join(" · "));
+      } else if (result.conflictCount > 0) {
+        setSyncError(
+          `${result.conflictCount} selo(s) mudaram desde a conferência. Recarregue a base e revise as datas novamente.`,
+        );
+      }
+      await Promise.all([refreshLiveBase(), Promise.resolve(onBatchSyncComplete?.())]);
+    } catch (err) {
+      setSyncError(
+        err instanceof Error ? err.message : "Erro ao aplicar as datas RNL2 autorizadas.",
+      );
+    } finally {
+      setApplyingApprovedDates(false);
     }
   };
 
@@ -765,6 +858,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setLoadedSourceLabel(null);
     setParseError(null);
     setSyncSummary(null);
+    setDateUpdateSummary(null);
     setColunaASyncResult(null);
     setSyncError(null);
     setCommunityMap({});
@@ -772,6 +866,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     setCandidateOverrideByRowKey({});
     setAmbiguityDialogRowKey(null);
     setSelectionOverrides({});
+    setDateApprovalOverrides({});
     setCleanupSelectionOverrides({});
     setCleanupAIniciarSummary(null);
     setConfirmCleanupAIniciar(false);
@@ -1460,6 +1555,168 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                 </table>
               </div>
             </>
+          )}
+        </section>
+      )}
+
+      {parsedWorkbook && (dateReviewItems.length > 0 || dateUpdateSummary) && (
+        <section className="bg-white rounded-2xl border border-blue-200 p-4 sm:p-5 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
+                <CalendarDays className="w-4 h-4 text-blue-700" />
+                Autorizar datas da RNL2
+              </h3>
+              <p className="text-xs text-slate-600">
+                Só compara selos já existentes com correspondência segura. Cada data fica
+                desmarcada até sua autorização; campos vazios, outros dados e registros sem
+                correspondência não serão alterados nem apagados.
+              </p>
+            </div>
+            {dateReviewItems.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleToggleAllDateApprovals(true)}
+                  disabled={applyingApprovedDates}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  Autorizar datas seguras
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleToggleAllDateApprovals(false)}
+                  disabled={applyingApprovedDates}
+                  className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold disabled:opacity-50"
+                >
+                  Rejeitar todas
+                </button>
+              </div>
+            )}
+          </div>
+
+          {dateReviewItems.length > 0 ? (
+            <>
+              <div className="overflow-x-auto rounded-xl border border-slate-200">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wide text-slate-500">
+                      <th className="px-3 py-2">Autorizar</th>
+                      <th className="px-3 py-2">Selo</th>
+                      <th className="px-3 py-2">Área / Poligonal</th>
+                      <th className="px-3 py-2">Campo</th>
+                      <th className="px-3 py-2">Data atual</th>
+                      <th className="px-3 py-2">Data RNL2</th>
+                      <th className="px-3 py-2">Origem / Conferência</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {dateReviewItems.map((item) => (
+                      <tr
+                        key={item.key}
+                        className={
+                          item.conflictingSourceDates ? "bg-amber-50/70" : "hover:bg-blue-50/40"
+                        }
+                      >
+                        <td className="px-3 py-2">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(dateApprovalOverrides[item.key])}
+                            disabled={item.conflictingSourceDates || applyingApprovedDates}
+                            aria-label={`Autorizar ${item.field === "data_inicio" ? "início" : "conclusão"} do selo ${item.numeroSelo}`}
+                            onChange={(event) =>
+                              setDateApprovalOverrides((previous) => ({
+                                ...previous,
+                                [item.key]: event.target.checked,
+                              }))
+                            }
+                            className="rounded border-slate-300 text-blue-700 focus:ring-blue-700"
+                          />
+                        </td>
+                        <td className="px-3 py-2 font-bold text-slate-900">{item.numeroSelo}</td>
+                        <td className="px-3 py-2">
+                          <div className="font-semibold text-slate-900">{item.areaName}</div>
+                          <div className="text-[11px] text-slate-500">{item.poligonal || "—"}</div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          {item.field === "data_inicio" ? "Data de início" : "Data de conclusão"}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-mono-tabular">
+                          {formatDateBR(item.currentDate) || "Vazia"}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-mono-tabular font-bold">
+                          {item.conflictingSourceDates
+                            ? item.sourceDates.map((value) => formatDateBR(value)).join(" / ")
+                            : formatDateBR(item.proposedDate || "")}
+                        </td>
+                        <td className="px-3 py-2 text-[11px]">
+                          {item.conflictingSourceDates ? (
+                            <span className="font-semibold text-amber-900">
+                              Datas diferentes entre linhas da RNL2; requer revisão manual.
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">{item.sourceRows.join(", ")}</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-600">
+                  {selectedDateReviewItems.length} data(s) autorizada(s) para gravação ·{" "}
+                  {dateReviewItems.filter((item) => item.conflictingSourceDates).length} conflito(s)
+                  entre datas da planilha bloqueado(s).
+                </p>
+                <button
+                  type="button"
+                  disabled={
+                    selectedDateReviewItems.length === 0 ||
+                    !isOnline ||
+                    !supabase ||
+                    !usingLiveServer ||
+                    applyingApprovedDates
+                  }
+                  onClick={() => void handleApplyApprovedDates()}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {applyingApprovedDates
+                    ? "Aplicando datas autorizadas..."
+                    : `Autorizar e gravar ${selectedDateReviewItems.length} data(s)`}
+                </button>
+              </div>
+              {(!isOnline || !supabase || !usingLiveServer) && (
+                <p className="text-xs font-medium text-amber-800">
+                  Para autorizar, conecte ao Supabase e recarregue a base ao vivo.
+                </p>
+              )}
+            </>
+          ) : null}
+
+          {dateUpdateSummary && (
+            <div
+              className={`rounded-xl border p-3 text-xs ${
+                dateUpdateSummary.failedCount > 0 || dateUpdateSummary.conflictCount > 0
+                  ? "border-amber-300 bg-amber-50 text-amber-950"
+                  : "border-emerald-300 bg-emerald-50 text-emerald-950"
+              }`}
+              role="status"
+            >
+              <strong>{dateUpdateSummary.updatedCount} selo(s) atualizado(s)</strong>
+              {dateUpdateSummary.conflictCount > 0 &&
+                ` · ${dateUpdateSummary.conflictCount} conflito(s) por edição concorrente`}
+              {dateUpdateSummary.failedCount > 0 &&
+                ` · ${dateUpdateSummary.failedCount} falha(s)`}
+              {dateUpdateSummary.errors.length > 0 && (
+                <ul className="mt-1 list-disc pl-5">
+                  {dateUpdateSummary.errors.slice(0, 3).map((error) => (
+                    <li key={error}>{error}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </section>
       )}
