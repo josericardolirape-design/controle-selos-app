@@ -57,9 +57,11 @@ import {
 } from "../utils/servicosGroup";
 import {
   auditSeloOrigemAndDuplicates,
+  buildServicoDuplicateLineKey,
   buildCatalogoUnitPriceMap,
   buildSelosFinancialSummaries,
   computeRowFinancialBreakdown,
+  getServicoAuditSourceKey,
   getServicoOrigemInfo,
 } from "../utils/servicosFinancials";
 import { getSupabaseClient } from "../lib/supabaseClient";
@@ -677,18 +679,25 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
   };
 
-  const duplicateDescKeysInResults = useMemo(() => {
-    const counts = new Map<string, number>();
+  const duplicateLineKeysInResults = useMemo(() => {
+    const sourcesByLine = new Map<string, Set<string>>();
     for (const r of results) {
-      const key = normalizeArea(r.colO?.valorFormatado || "");
-      if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+      const fin = computeRowFinancialBreakdown(r, catalogoUnitPriceMap);
+      const key = buildServicoDuplicateLineKey(
+        r.colM?.valorFormatado || "",
+        r.colO?.valorFormatado || "",
+        fin.qtdOriginal,
+      );
+      const sources = sourcesByLine.get(key) || new Set<string>();
+      sources.add(getServicoAuditSourceKey(r));
+      sourcesByLine.set(key, sources);
     }
-    const dups = new Set<string>();
-    for (const [k, c] of counts.entries()) {
-      if (c > 1) dups.add(k);
-    }
-    return dups;
-  }, [results]);
+    return new Set(
+      Array.from(sourcesByLine.entries())
+        .filter(([, sources]) => sources.size > 1)
+        .map(([key]) => key),
+    );
+  }, [catalogoUnitPriceMap, results]);
 
   const groupedResults = useMemo(() => {
     const groups = new Map<
@@ -2308,16 +2317,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                             {" "}
                             · {origemAudit.duplicateExtraCount}{" "}
                             {origemAudit.duplicateExtraCount === 1
-                              ? "linha além da primeira com descrição já usada"
-                              : "linhas além da primeira com descrição já usada"}
+                              ? "linha com mesmo serviço e quantidade em outra origem"
+                              : "linhas com mesmo serviço e quantidade em outra origem"}
                           </span>
                         )}
                       </p>
                       <p className="text-[11px]">
                         {origemAudit.exactDuplicateExtraCount > 0
-                          ? `${origemAudit.exactDuplicateExtraCount} linha(s) extra(s) são iguais em tipo, descrição, quantidade e valores. Isso é apenas um candidato a duplicidade: confira a OS antes de corrigir. Valor dessas linhas: ${formatCurrencyBRL(origemAudit.exactDuplicateFinalValue)}.`
+                          ? `${origemAudit.exactDuplicateExtraCount} linha(s) de origens diferentes são iguais em tipo, descrição, quantidade e valores. É apenas um candidato a duplicidade: confira a OS antes de corrigir. Valor dessas linhas: ${formatCurrencyBRL(origemAudit.exactDuplicateFinalValue)}.`
                           : origemAudit.duplicateExtraCount > 0
-                            ? "Descrição repetida não significa serviço duplicado. Não encontramos linhas iguais também em quantidade e valores; não exclua serviços só por terem o mesmo nome."
+                            ? "Descrição repetida sozinha não indica duplicidade. O alerta considera também tipo, quantidade e origem; não exclua serviços sem conferir a OS."
                             : "Este selo reúne itens de mais de uma origem. É apenas um resumo de procedência, não um erro."}
                       </p>
                       {origemAudit.exactDuplicateGroups.length > 0 && (
@@ -2762,10 +2771,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                               ? formatCurrencyBRL(fin.unitPrice)
                               : "—";
                           const origemInfo = getServicoOrigemInfo(item);
-                          const descNorm = normalizeArea(item.colO?.valorFormatado || "");
-                          const isDuplicateDesc = Boolean(
-                            descNorm && duplicateDescKeysInResults.has(descNorm),
+                          const duplicateLineKey = buildServicoDuplicateLineKey(
+                            item.colM?.valorFormatado || "",
+                            item.colO?.valorFormatado || "",
+                            fin.qtdOriginal,
                           );
+                          const isDuplicateLine = duplicateLineKeysInResults.has(duplicateLineKey);
                           const isConfirmingDelete = Boolean(item.id && confirmDeleteItemId === item.id);
                           const isDeletingThis = Boolean(item.id && deletingItemId === item.id);
 
@@ -2800,10 +2811,10 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                                   >
                                     {origemInfo.label}
                                   </span>
-                                  {isDuplicateDesc && (
+                                  {isDuplicateLine && (
                                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800">
                                       <AlertTriangle className="w-3 h-3" />
-                                      <span>Descrição repetida</span>
+                                      <span>Mesmo serviço e quantidade em outra origem</span>
                                     </span>
                                   )}
                                 </div>

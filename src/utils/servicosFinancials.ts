@@ -182,7 +182,7 @@ export interface SeloOrigemAudit {
   excelCount: number;
   excelValorOriginal: number;
   appCount: number;
-  duplicateDescKeys: Set<string>;
+  duplicateLineKeys: Set<string>;
   duplicateExtraCount: number;
   exactDuplicateGroups: Array<{
     key: string;
@@ -198,6 +198,25 @@ export interface SeloOrigemAudit {
   exactDuplicateFinalValue: number;
 }
 
+export function getServicoAuditSourceKey(item: ServicoSeloItem): string {
+  const origem = getServicoOrigemInfo(item);
+  if (origem.kind === "planilha") return "planilha-google";
+  if (origem.kind === "excel") return `excel:${origem.label}`;
+  return "app";
+}
+
+export function buildServicoDuplicateLineKey(
+  tipo: string,
+  descricao: string,
+  quantidade: number,
+): string {
+  return JSON.stringify([
+    normalizeArea(tipo),
+    normalizeArea(descricao),
+    round3(quantidade).toFixed(3),
+  ]);
+}
+
 export function auditSeloOrigemAndDuplicates(
   orc: Pick<SeloOrcamentoDetalhado, "itens">,
 ): SeloOrigemAudit {
@@ -206,13 +225,15 @@ export function auditSeloOrigemAndDuplicates(
   let excelCount = 0;
   let excelValorOriginal = 0;
   let appCount = 0;
-  const descCounts = new Map<string, number>();
+  const lineGroups = new Map<string, Map<string, number>>();
   const exactLineGroups = new Map<
     string,
     {
       tipo: string;
       descricao: string;
+      lineKey: string;
       count: number;
+      countsBySource: Map<string, number>;
       valorOriginal: number;
       valorFinal: number;
     }
@@ -230,13 +251,14 @@ export function auditSeloOrigemAndDuplicates(
       appCount += 1;
     }
     const descNorm = normalizeArea(item.colO?.valorFormatado || "");
-    if (descNorm) {
-      descCounts.set(descNorm, (descCounts.get(descNorm) ?? 0) + 1);
-    }
-
     const tipo = String(item.colM?.valorFormatado || "").trim();
     const descricao = String(item.colO?.valorFormatado || "").trim();
     if (descNorm) {
+      const sourceKey = getServicoAuditSourceKey(item);
+      const lineKey = buildServicoDuplicateLineKey(tipo, descricao, fin.qtdOriginal);
+      const lineCounts = lineGroups.get(lineKey) || new Map<string, number>();
+      lineCounts.set(sourceKey, (lineCounts.get(sourceKey) ?? 0) + 1);
+      lineGroups.set(lineKey, lineCounts);
       const fingerprint = JSON.stringify([
         normalizeArea(tipo),
         descNorm,
@@ -251,11 +273,18 @@ export function auditSeloOrigemAndDuplicates(
       const group = exactLineGroups.get(fingerprint);
       if (group) {
         group.count += 1;
+        group.countsBySource.set(
+          sourceKey,
+          (group.countsBySource.get(sourceKey) ?? 0) + 1,
+        );
       } else {
+        const countsBySource = new Map<string, number>([[sourceKey, 1]]);
         exactLineGroups.set(fingerprint, {
           tipo,
           descricao,
+          lineKey,
           count: 1,
+          countsBySource,
           valorOriginal: round2(fin.valorOriginal),
           valorFinal: round2(fin.valorFinalCalculado),
         });
@@ -263,12 +292,18 @@ export function auditSeloOrigemAndDuplicates(
     }
   }
 
-  const duplicateDescKeys = new Set<string>();
+  const duplicateLineKeys = new Set<string>();
   let duplicateExtraCount = 0;
-  for (const [desc, count] of descCounts.entries()) {
-    if (count > 1) {
-      duplicateDescKeys.add(desc);
-      duplicateExtraCount += count - 1;
+  for (const [lineKey, countsBySource] of lineGroups.entries()) {
+    const totalCount = Array.from(countsBySource.values()).reduce(
+      (sum, count) => sum + count,
+      0,
+    );
+    const largestSameSourceCount = Math.max(...countsBySource.values());
+    const extraCount = totalCount - largestSameSourceCount;
+    if (extraCount > 0) {
+      duplicateLineKeys.add(lineKey);
+      duplicateExtraCount += extraCount;
     }
   }
 
@@ -277,8 +312,10 @@ export function auditSeloOrigemAndDuplicates(
   let exactDuplicateOriginalValue = 0;
   let exactDuplicateFinalValue = 0;
   for (const [key, group] of exactLineGroups) {
-    if (group.count <= 1) continue;
-    const extraCount = group.count - 1;
+    const largestSameSourceCount = Math.max(...group.countsBySource.values());
+    const extraCount = group.count - largestSameSourceCount;
+    if (extraCount <= 0) continue;
+    duplicateLineKeys.add(group.lineKey);
     exactDuplicateGroups.push({
       key,
       tipo: group.tipo,
@@ -303,7 +340,7 @@ export function auditSeloOrigemAndDuplicates(
     excelCount,
     excelValorOriginal,
     appCount,
-    duplicateDescKeys,
+    duplicateLineKeys,
     duplicateExtraCount,
     exactDuplicateGroups,
     exactDuplicateExtraCount,

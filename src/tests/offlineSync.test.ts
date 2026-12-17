@@ -3578,8 +3578,22 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(audit.planilhaValorOriginal).toBe(15.34);
     expect(audit.excelCount).toBe(1);
     expect(audit.excelValorOriginal).toBe(74.86);
-    expect(audit.duplicateExtraCount).toBe(1);
+    expect(audit.duplicateExtraCount).toBe(0);
     expect(audit.exactDuplicateExtraCount).toBe(0);
+
+    const sameQuantityExcelRow: ServicoSeloItem = {
+      ...sheetRow,
+      id: "excel-h11-same-quantity",
+      rowNumber: 0,
+      logRegistro: "[10/12/2026] Admin: Importado via Excel (Laudo_7314.xlsx)",
+    };
+    const sameQuantitySummary = buildSelosFinancialSummaries({
+      servicos: [sheetRow, sameQuantityExcelRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    const sameQuantityAudit = auditSeloOrigemAndDuplicates(sameQuantitySummary[0]);
+    expect(sameQuantityAudit.duplicateExtraCount).toBe(1);
+    expect(sameQuantityAudit.exactDuplicateExtraCount).toBe(1);
 
     const duplicatedExcelRow = { ...excelDupRow, id: "excel-h11-dup-copy" };
     const exactDuplicateSummary = buildSelosFinancialSummaries({
@@ -3587,9 +3601,35 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
     });
     const exactDuplicateAudit = auditSeloOrigemAndDuplicates(exactDuplicateSummary[0]);
-    expect(exactDuplicateAudit.exactDuplicateExtraCount).toBe(1);
-    expect(exactDuplicateAudit.exactDuplicateGroups[0].count).toBe(2);
-    expect(exactDuplicateAudit.exactDuplicateFinalValue).toBe(74.86);
+    expect(exactDuplicateAudit.exactDuplicateExtraCount).toBe(0);
+
+    const repeatedUploadRow = {
+      ...excelDupRow,
+      id: "excel-h11-reimport",
+      logRegistro: "[11/12/2026] Admin: Importado via Excel (Laudo_7315.xlsx)",
+    };
+    const repeatedUploadSummary = buildSelosFinancialSummaries({
+      servicos: [excelDupRow, repeatedUploadRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    const repeatedUploadAudit = auditSeloOrigemAndDuplicates(repeatedUploadSummary[0]);
+    expect(repeatedUploadAudit.exactDuplicateExtraCount).toBe(1);
+    expect(repeatedUploadAudit.exactDuplicateGroups[0].count).toBe(2);
+    expect(repeatedUploadAudit.exactDuplicateFinalValue).toBe(74.86);
+
+    const differentQuantityRow = {
+      ...excelDupRow,
+      id: "excel-h11-different-quantity",
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: "8,000", valorFormatado: "8,00" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 75.6, valorFormatado: "R$ 75,60" },
+      valorFinal: 75.6,
+    };
+    const differentQuantitySummary = buildSelosFinancialSummaries({
+      servicos: [excelDupRow, differentQuantityRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    const differentQuantityAudit = auditSeloOrigemAndDuplicates(differentQuantitySummary[0]);
+    expect(differentQuantityAudit.exactDuplicateExtraCount).toBe(0);
 
     const wb = buildServicosReportWorkbook({
       selosSummaries: summaries,
@@ -3601,7 +3641,7 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(wsComp["F6"]?.v).toBe(15.34);
     expect(wsComp["F6"]?.f).toBeUndefined();
     expect(String(wsComp["M6"]?.v)).toContain("Planilha Google (L.14)");
-    expect(String(wsComp["M6"]?.v)).toContain("Possível duplicado");
+    expect(String(wsComp["M6"]?.v)).not.toContain("repetidos em outra origem");
     expect(String(wb.Sheets["Resumo da Obra"]["A7"]?.v)).toContain("0 com aditivo");
   });
 

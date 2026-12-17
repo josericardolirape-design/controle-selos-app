@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx";
-import { normalizeArea } from "../services/checklistClient";
 import {
   auditSeloOrigemAndDuplicates,
+  buildServicoDuplicateLineKey,
   getServicoOrigemInfo,
   type SeloOrcamentoDetalhado,
 } from "./servicosFinancials";
@@ -247,8 +247,12 @@ export function buildServicosReportWorkbook({
       for (const { item, fin } of selo.itens) {
         const unitForSheet = fin.unitPrice ?? 0;
         const origem = getServicoOrigemInfo(item);
-        const descNorm = normalizeArea(item.colO?.valorFormatado || "");
-        const isDupDesc = Boolean(descNorm && origemAudit.duplicateDescKeys.has(descNorm));
+        const duplicateLineKey = buildServicoDuplicateLineKey(
+          item.colM?.valorFormatado || "",
+          item.colO?.valorFormatado || "",
+          fin.qtdOriginal,
+        );
+        const isDuplicateLine = origemAudit.duplicateLineKeys.has(duplicateLineKey);
         const baseStatus =
           fin.adicao > 0 && fin.supressao > 0
             ? "Adição + Supressão"
@@ -259,7 +263,9 @@ export function buildServicosReportWorkbook({
               : fin.supressao > 0
                 ? "Supressão"
                 : "Original";
-        const statusTag = `${baseStatus} · ${origem.detail}${isDupDesc ? " · Possível duplicado" : ""}`;
+        const statusTag = `${baseStatus} · ${origem.detail}${
+          isDuplicateLine ? " · Serviço e quantidade repetidos em outra origem" : ""
+        }`;
 
         compAoa.push([
           item.colM?.valorFormatado || "Serviço",
