@@ -92,7 +92,7 @@ def detectar_linha_rotulos(ws, max_scan=20):
 
 def mapear_colunas_lote(ws, linha_rotulos):
     colunas = {
-        "poligonal": None,
+        "poligonal": 5,
         "construtora": None,
         "comunidade": None,
         "selo": None,
@@ -104,9 +104,7 @@ def mapear_colunas_lote(ws, linha_rotulos):
         texto = normalizar_rotulo(ws.cell(linha_rotulos, coluna).value)
         if not texto:
             continue
-        if colunas["poligonal"] is None and texto.startswith("POLIGONAL"):
-            colunas["poligonal"] = coluna
-        elif colunas["construtora"] is None and texto.startswith("CONSTRUTORA"):
+        if texto.startswith("CONSTRUTORA"):
             colunas["construtora"] = coluna
         elif colunas["comunidade"] is None and texto.startswith("COMUNIDADE"):
             colunas["comunidade"] = coluna
@@ -124,8 +122,6 @@ def mapear_colunas_lote(ws, linha_rotulos):
             colunas["data_fim"] = coluna
         elif colunas["status"] is None and texto.startswith("STATUS") and "CADASTR" not in texto:
             colunas["status"] = coluna
-    if colunas["poligonal"] is None:
-        colunas["poligonal"] = 5
     return colunas
 
 
@@ -267,7 +263,7 @@ def processar(caminho_entrada, caminho_saida=None):
                 coluna = colunas[chave]
                 return ws_origem.cell(linha_origem, coluna).value if coluna else None
 
-            poligonal = str(valor_campo("poligonal") or "").strip()
+            poligonal = str(valor_campo("poligonal") or "").strip() or "0"
             construtora = str(valor_campo("construtora") or "").strip()
             comunidade = str(valor_campo("comunidade") or "").strip()
             selo = str(valor_campo("selo") or "").strip()
@@ -538,7 +534,7 @@ def processar(caminho_entrada, caminho_saida=None):
         ("ENTRADAS DA SIMULAÇÃO", "B7", "Avanço dos itens em execução", "Editável (padrão 50%)", "Apenas o saldo não executado entra no cálculo."),
         ("SALDO", "Coluna G (SIM)", "Saldo a executar", "=F + E * (1 - B7)", "Concluídos são descontados; itens em execução recebem apenas o saldo restante."),
         ("FILA", "Colunas H a J (SIM)", "Duração e datas", "Distribuição por frentes simultâneas", "Estima o início e a conclusão de cada área."),
-        ("PLANEJAMENTO", "Coluna A", "POLIGONAL", "Origem: lote/setor", "Identificador usado para relacionar a planilha de efetivo."),
+        ("PLANEJAMENTO", "Coluna A", "POLIGONAL", "Origem: coluna E (POLIGONAL); vazio = 0", "Identificador usado para relacionar a planilha de efetivo."),
         ("VALORES VAZIOS", "Células numéricas", "Valor ausente", "Considerado 0", "Campos de efetivo sem valor não interrompem a análise."),
     ]
     for linha, registro in enumerate(linhas_guia, start=5):
