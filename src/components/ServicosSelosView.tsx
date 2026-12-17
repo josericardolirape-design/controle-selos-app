@@ -67,6 +67,7 @@ import { deleteOrphanServicos } from "../services/orphanServicosFix";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import { findPossibleManualServiceDuplicates } from "../utils/servicosDedup";
+import { formatChecklistLot } from "../utils/checklistDisplay";
 import type {
   AreaItem,
   SeloItem,
@@ -1864,6 +1865,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               <div className="absolute z-20 left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-60 overflow-y-auto divide-y divide-slate-100">
                 {areaSuggestions.map((area) => {
                   const compTheme = getConstrutoraTheme(area.construtora);
+                  const lotLabel = formatChecklistLot(area.rnl2_coluna_a);
                   return (
                     <button
                       key={area.id}
@@ -1877,11 +1879,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                       <span className="text-sm font-medium text-slate-900 truncate">
                         {area.nome}
                       </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${compTheme.badgeClass}`}
-                      >
-                        <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                        <span>{area.construtora}</span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                          <span>{area.construtora}</span>
+                        </span>
+                        {lotLabel ? (
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                          >
+                            {lotLabel}
+                          </span>
+                        ) : null}
                       </span>
                     </button>
                   );
@@ -3296,6 +3307,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   <div className="absolute z-40 left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-lg max-h-56 overflow-y-auto divide-y divide-slate-100">
                     {createAreaSuggestions.map((area) => {
                       const compTheme = getConstrutoraTheme(area.construtora);
+                      const lotLabel = formatChecklistLot(area.rnl2_coluna_a);
                       return (
                         <button
                           key={area.id}
@@ -3312,11 +3324,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                           <span className="text-sm font-medium text-slate-900 truncate">
                             {area.nome}
                           </span>
-                          <span
-                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold shrink-0 ${compTheme.badgeClass}`}
-                          >
-                            <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
-                            <span>{area.construtora}</span>
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                            >
+                              <span className={`w-1.5 h-1.5 rounded-full ${compTheme.dotClass}`} />
+                              <span>{area.construtora}</span>
+                            </span>
+                            {lotLabel ? (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-bold ${compTheme.badgeClass}`}
+                              >
+                                {lotLabel}
+                              </span>
+                            ) : null}
                           </span>
                         </button>
                       );

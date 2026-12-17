@@ -5006,19 +5006,18 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     });
 
     expect(seedRes.reusedSelosCount).toBe(1);
-    expect(seedRes.createdSelosCount).toBe(1);
+    expect(seedRes.createdSelosCount).toBe(0);
+    expect(seedRes.blockedImportCreationCount).toBe(1);
     expect(seedRes.resolvedByChave.get("dois unidos 1::1::b6")?.id).toBe("selo-b6-existente");
-    const createdA52 = seedRes.resolvedByChave.get("mustardinha::1::a52");
-    expect(createdA52).toBeDefined();
-    expect(createdA52?.numero_selo).toBe("A52");
+    expect(seedRes.resolvedByChave.has("mustardinha::1::a52")).toBe(false);
 
     const allAreas = await db.areas.toArray();
     const allSelos = await db.selos.toArray();
-    expect(allAreas).toHaveLength(2); // "Dois unidos I" + "Mustardinha" (não duplicou "Dois Unidos 1")
-    expect(allSelos).toHaveLength(2); // "B6" + "A52"
+    expect(allAreas).toHaveLength(1); // Apenas a área já existente pode permanecer
+    expect(allSelos).toHaveLength(1); // Apenas o selo já existente permanece
 
     const updatedMorador = await db.moradores_cpf.get("morador-jaqueline-a52");
-    expect(updatedMorador?.selo_id).toBe(createdA52?.id);
+    expect(updatedMorador?.selo_id).toBeNull();
   });
 
   it("não inventa a data de hoje e preserva finalização de selo antigo ao cruzar importações", async () => {
@@ -5061,7 +5060,8 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
 
     expect(result.reusedSelosCount).toBe(1);
     expect(result.createdSelosCount).toBe(0);
-    expect(result.skippedWithoutDateCount).toBe(1);
+    expect(result.skippedWithoutDateCount).toBe(0);
+    expect(result.blockedImportCreationCount).toBe(1);
     expect(result.resolvedByChave.get("mustardinha::1::h8")?.data_fim).toBe("2025-09-20");
     expect(result.resolvedByChave.has("mustardinha::1::h9")).toBe(false);
 

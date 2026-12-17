@@ -513,8 +513,16 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const selectedArea = useMemo(() => {
     const key = normalizeArea(selectedLocalizacao);
     if (!key) return null;
-    return areas.find((a) => normalizeArea(a.nome) === key) || null;
-  }, [areas, selectedLocalizacao]);
+    const matches = areas.filter((a) => normalizeArea(a.nome) === key);
+    if (construtoraFilter) {
+      return (
+        matches.find(
+          (a) => normalizeText(a.construtora) === normalizeText(construtoraFilter),
+        ) || matches[0] || null
+      );
+    }
+    return matches[0] || null;
+  }, [areas, construtoraFilter, selectedLocalizacao]);
   const selectedLotLabel = formatChecklistLot(selectedArea?.rnl2_coluna_a);
 
   const selectedAreaTheme = useMemo(

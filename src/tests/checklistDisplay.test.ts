@@ -17,6 +17,11 @@ describe("formatChecklistLot", () => {
     expect(formatChecklistLot("Coluna A")).toBe("Coluna A");
     expect(formatChecklistLot("  ")).toBe("");
   });
+
+  it("formats common numbered lot prefixes without changing unrelated text", () => {
+    expect(formatChecklistLot("02 B")).toBe("Lote 2B");
+    expect(formatChecklistLot("Nº 007")).toBe("Lote 7");
+  });
 });
 
 describe("buildChecklistBudgetLookup", () => {

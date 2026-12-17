@@ -632,12 +632,12 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
   };
 
   const handleToggleBulkNovos = (checked: boolean) => {
+    // RNL2 é somente referência: selos novos só podem ser criados no aplicativo.
+    void checked;
     setSelectionOverrides((prev) => {
       const next = { ...prev };
       for (const r of reconciledRows) {
-        if (r.reconciliationStatus === "novo_no_app" && r.mappedAreaId && r.poligonalFinal) {
-          next[r.rowKey] = checked;
-        }
+        if (r.reconciliationStatus === "novo_no_app") next[r.rowKey] = false;
       }
       return next;
     });
@@ -843,8 +843,8 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
     switch (status) {
       case "novo_no_app":
         return (
-          <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-bold text-[11px]">
-            Novo (referência)
+          <span className="inline-flex px-2 py-0.5 rounded-md bg-red-50 border border-red-200 text-red-800 font-bold text-[11px]">
+            Criação bloqueada — use o aplicativo
           </span>
         );
       case "complemento_conclusao":
@@ -1694,8 +1694,7 @@ export const AcompanhamentoSelosImportTab: React.FC<AcompanhamentoSelosImportTab
                     const canSelect =
                       Boolean(row.mappedAreaId) &&
                       Boolean(row.poligonalFinal) &&
-                      (row.reconciliationStatus === "novo_no_app" ||
-                        row.reconciliationStatus === "complemento_conclusao");
+                      row.reconciliationStatus === "complemento_conclusao";
                     const areaNorm = row.mappedAreaName ? normalizeArea(row.mappedAreaName) : "";
                     const areaPolys = areaNorm ? livePolysPorArea[areaNorm] || [] : [];
                     return (

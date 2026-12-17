@@ -58,8 +58,10 @@ export function formatChecklistLot(value?: string | null): string {
   const clean = String(value || "").trim();
   if (!clean) return "";
 
-  const match = clean.match(/^(?:lote\s*)?0*(\d+)([a-z]?)(?:\s*[-–—/].*)?$/i);
-  return match ? `Lote ${Number(match[1])}${match[2].toUpperCase()}` : clean;
+  const match = clean.match(
+    /^(?:lote\s*)?(?:n(?:º|°|\.)?\s*)?0*(\d+)(?:\s*([a-z]))?(?:\s*[-–—/].*)?$/i,
+  );
+  return match ? `Lote ${Number(match[1])}${(match[2] || "").toUpperCase()}` : clean;
 }
 
 export function buildChecklistOwnerNamesBySealId(

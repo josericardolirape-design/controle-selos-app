@@ -30,7 +30,6 @@ import {
   MORADORES_CPF_SCHEMA_SQL,
   type MoradoresCpfSyncResult,
   buildMoradoresCpfFromExcelRows,
-  ensureChecklistSelosExist,
   parseFlexibleDateToIso,
   syncMoradoresCpfRegistry,
 } from "../../services/moradoresCpfSync";
@@ -130,7 +129,6 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [copiedCpfSql, setCopiedCpfSql] = useState(false);
   const [showCpfSqlPreview, setShowCpfSqlPreview] = useState(false);
   const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(true);
-  const [includeNewSealsInChecklist, setIncludeNewSealsInChecklist] = useState(false);
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   useEffect(() => {
@@ -290,57 +288,6 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
       }
 
-      if (autoSyncOnDrop && includeNewSealsInChecklist && builtMoradores.length > 0) {
-        setPhase("syncing");
-        setProgressPct(65);
-        setProgressText(
-          `Verificando e incluindo selos novos no Checklist (${builtMoradores.length.toLocaleString("pt-BR")} moradores)...`,
-        );
-        try {
-          const seedRes = await ensureChecklistSelosExist({
-            supabase: isOnline ? supabase : null,
-            items: builtMoradores.map((m) => ({
-              localizacao: m.localizacao,
-              poligonal: m.poligonal,
-              numero_selo: m.numero_selo,
-              chave_unica: m.chave_unica,
-              cpf_digits: m.cpf_digits,
-              data_inicio: visitDateByChave.get(m.chave_unica) || null,
-            })),
-            skipMoradoresLink: true,
-            onProgress: ({ current, total, detail }) => {
-              const ratio = total > 0 ? current / total : 1;
-              setProgressPct(65 + Math.round(ratio * 10));
-              setProgressText(detail);
-            },
-          });
-          pendingCreatedSelosCount = seedRes.createdSelosCount;
-          if (seedRes.skippedWithoutDateCount > 0) {
-            setVerifyWarning(`${seedRes.skippedWithoutDateCount} selo(s) novo(s) não foram criados porque a planilha não informa uma data de visita válida.`);
-          }
-          if (seedRes.createdSelosCount > 0) {
-            shouldRefreshApp = true;
-            finishedAutoSync = true;
-          }
-          if (seedRes.errorMessage && !seedRes.resolvedByChave.size) {
-            setVerifyWarning((prev) => prev || `Aviso Checklist: ${seedRes.errorMessage}`);
-          }
-          if (seedRes.resolvedByChave.size > 0) {
-            enrichedMoradores = builtMoradores.map((m) => {
-              const resolved = seedRes.resolvedByChave.get(m.chave_unica);
-              return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
-            });
-            const byId = new Map(selosReferencia.map((s) => [s.id, s]));
-            for (const s of seedRes.resolvedByChave.values()) {
-              if (!byId.has(s.id)) byId.set(s.id, s);
-            }
-            effectiveSelosRef = Array.from(byId.values());
-          }
-        } catch {
-          // Selos também serão garantidos no upload dos PDFs se necessário
-        }
-      }
-
       if (enrichedMoradores.length > 0) {
         setProgressPct(76);
         setProgressText(
@@ -444,7 +391,6 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     [
       areas,
       autoSyncOnDrop,
-      includeNewSealsInChecklist,
       isOnline,
       onBatchSyncComplete,
       priorizarExcel,
@@ -586,51 +532,6 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
       if (moradoresCpfItems.length > 0) {
         let enrichedItems = moradoresCpfItems;
-        if (includeNewSealsInChecklist) {
-          const visitDateByChave = new Map<string, string>();
-          const todayIso = new Date().toISOString().slice(0, 10);
-          const knownNames = areas.map((a) => a.nome);
-          for (const r of allRows) {
-            const iso = parseFlexibleDateToIso(r.dataVisita);
-            if (!iso || iso >= todayIso) continue;
-            const loc = r.localizacaoTratada || r.nucleo || "";
-            const seal = r.seloConcatenado || `${r.quadra}${r.unidade}`;
-            if (!loc || !seal) continue;
-            const k = buildExcelSealMatchKey(loc, r.poligonalTratada || "", seal, knownNames);
-            if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
-          }
-          setProgressPct(93);
-          setProgressText(
-            `Incluindo selos novos na página inicial do Checklist (${moradoresCpfItems.length.toLocaleString("pt-BR")} moradores)...`,
-          );
-          const seedRes = await ensureChecklistSelosExist({
-            supabase,
-            items: moradoresCpfItems.map((m) => ({
-              localizacao: m.localizacao,
-              poligonal: m.poligonal,
-              numero_selo: m.numero_selo,
-              chave_unica: m.chave_unica,
-              cpf_digits: m.cpf_digits,
-              data_inicio: visitDateByChave.get(m.chave_unica) || null,
-            })),
-            skipMoradoresLink: true,
-            onProgress: ({ current, total, detail }) => {
-              const ratio = total > 0 ? current / total : 1;
-              setProgressPct(93 + Math.round(ratio * 4));
-              setProgressText(detail);
-            },
-          });
-          setCreatedChecklistSelosCount((prev) => prev + seedRes.createdSelosCount);
-          if (seedRes.skippedWithoutDateCount > 0) {
-            setVerifyWarning(`${seedRes.skippedWithoutDateCount} selo(s) novo(s) não foram criados porque a planilha não informa uma data de visita válida.`);
-          }
-
-          enrichedItems = moradoresCpfItems.map((m) => {
-            const resolved = seedRes.resolvedByChave.get(m.chave_unica);
-            return resolved && !m.selo_id ? { ...m, selo_id: resolved.id } : m;
-          });
-        }
-
         setProgressPct(98);
         setProgressText(
           `Gravando cadastro de ${enrichedItems.length} morador(es) e CPF para cruzamento com OS...`,
@@ -995,13 +896,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             <label className="inline-flex items-center justify-center gap-2 text-[11px] text-slate-500 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={includeNewSealsInChecklist}
-                disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                onChange={(e) => setIncludeNewSealsInChecklist(e.target.checked)}
+                checked={false}
+                disabled
                 className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
               />
               <span>
-                Autorizar selos inéditos no Checklist somente quando a planilha tiver data de visita; sem data, nada é criado
+                Criação de selos inéditos pelo Excel bloqueada; cadastre novos selos pelo aplicativo
               </span>
             </label>
           </div>

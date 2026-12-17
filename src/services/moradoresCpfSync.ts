@@ -774,6 +774,7 @@ export interface EnsureChecklistSelosResult {
   createdSelosCount: number;
   reusedSelosCount: number;
   skippedWithoutDateCount: number;
+  blockedImportCreationCount: number;
   resolvedByChave: Map<string, SeloItem>;
   errorMessage?: string;
 }
@@ -835,11 +836,20 @@ export async function ensureChecklistSelosExist(params: {
   defaultDataInicio?: string | null;
   onProgress?: (progress: { current: number; total: number; detail: string }) => void;
   skipMoradoresLink?: boolean;
+  allowCreateFromImport?: boolean;
 }): Promise<EnsureChecklistSelosResult> {
-  const { supabase, items, defaultDataInicio, onProgress, skipMoradoresLink } = params;
+  const { supabase, items, defaultDataInicio, onProgress, skipMoradoresLink } =
+    params;
+  const allowCreateFromImport = params.allowCreateFromImport === true;
   const resolvedByChave = new Map<string, SeloItem>();
   if (items.length === 0) {
-    return { createdSelosCount: 0, reusedSelosCount: 0, skippedWithoutDateCount: 0, resolvedByChave };
+    return {
+      createdSelosCount: 0,
+      reusedSelosCount: 0,
+      skippedWithoutDateCount: 0,
+      blockedImportCreationCount: 0,
+      resolvedByChave,
+    };
   }
 
   onProgress?.({
@@ -928,6 +938,7 @@ export async function ensureChecklistSelosExist(params: {
   let createdSelosCount = 0;
   let reusedSelosCount = 0;
   let skippedWithoutDateCount = 0;
+  let blockedImportCreationCount = 0;
   let lastError: string | undefined;
   const nowIso = new Date().toISOString();
 
@@ -1031,6 +1042,11 @@ export async function ensureChecklistSelosExist(params: {
     if (existing) {
       reusedSelosCount += 1;
       resolvedByChave.set(itemKey, existing);
+      continue;
+    }
+
+    if (!allowCreateFromImport) {
+      blockedImportCreationCount += 1;
       continue;
     }
 
@@ -1536,6 +1552,7 @@ export async function ensureChecklistSelosExist(params: {
     createdSelosCount,
     reusedSelosCount,
     skippedWithoutDateCount,
+    blockedImportCreationCount,
     resolvedByChave,
     errorMessage: lastError,
   };

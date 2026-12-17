@@ -119,16 +119,14 @@ describe("Alias de áreas, datas Excel e recuperação do conflito de selos auto
       skipMoradoresLink: true,
     });
 
-    expect(res.createdSelosCount).toBe(1);
+    expect(res.createdSelosCount).toBe(0);
+    expect(res.blockedImportCreationCount).toBe(1);
     const areasAfter = await db.areas.toArray();
     expect(areasAfter).toHaveLength(1);
     expect(areasAfter[0].construtora).toBe("Construtora A");
 
     const selosAfter = await db.selos.toArray();
-    expect(selosAfter).toHaveLength(1);
-    expect(selosAfter[0].area_id).toBe("area-favela-plastico");
-    expect(selosAfter[0].localizacao).toBe("Favela de plástico - Corrego Genipapo");
-    expect(selosAfter[0].data_inicio).toBe("2026-11-10");
+    expect(selosAfter).toHaveLength(0);
   });
 
   it("detecta apenas selos auto-criados pelo Excel e protege campo, legado, PDF e finalizados", () => {

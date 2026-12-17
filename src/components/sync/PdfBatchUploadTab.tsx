@@ -207,7 +207,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [rowStates, setRowStates] = useState<Record<string, RowUploadState>>({});
 
   const [autoUploadExactMatches, setAutoUploadExactMatches] = useState(false);
-  const [includeNewSealsInChecklist, setIncludeNewSealsInChecklist] = useState(false);
+  const [includeNewSealsInChecklist] = useState(false);
   const [scopeLocalizacao, setScopeLocalizacao] = useState("");
   const [scopePoligonal, setScopePoligonal] = useState("");
   const locationScopeRef = useRef<PdfLocationScope>({});
@@ -1760,11 +1760,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               <input
                 type="checkbox"
                 checked={includeNewSealsInChecklist}
-                disabled={uploading}
-                onChange={(e) => setIncludeNewSealsInChecklist(e.target.checked)}
+                disabled
                 className="rounded border-slate-300 text-amber-600 focus:ring-amber-600"
               />
-              <span>Autorizar criação de selos novos no Checklist, somente com data de início conhecida</span>
+              <span>Criação de selos inéditos pelo PDF bloqueada; cadastre novos selos pelo aplicativo</span>
             </label>
           </div>
         </div>

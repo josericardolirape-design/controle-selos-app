@@ -370,8 +370,7 @@ export async function syncAcompanhamentoSelosToSupabase(params: {
       r.mappedAreaName &&
       r.mappedAreaId &&
       Boolean(String(r.poligonalFinal || "").trim()) &&
-      (r.reconciliationStatus === "novo_no_app" ||
-        r.reconciliationStatus === "complemento_conclusao"),
+      r.reconciliationStatus === "complemento_conclusao",
   );
 
   let areasColunaAUpdatedCount = 0;
