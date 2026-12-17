@@ -648,13 +648,16 @@ export function auditUploadedSealPdfs(params: {
 
   // Agrupa selos que compartilham o mesmo arquivo (por Drive ID ou URL normalizada)
   const urlKeyToSelos = new Map<string, SeloItem[]>();
-  const batchBySeloId = new Map<string, PdfBatchMatchResult[]>();
+  const batchDocumentsBySeloId = new Map<string, Map<string, PdfBatchMatchResult>>();
 
   for (const r of params.batchResults || []) {
     if (r.matchedSelo) {
-      const list = batchBySeloId.get(r.matchedSelo.id) || [];
-      list.push(r);
-      batchBySeloId.set(r.matchedSelo.id, list);
+      const documents = batchDocumentsBySeloId.get(r.matchedSelo.id) || new Map();
+      const current = documents.get(r.documentKey);
+      if (!current || (r.isPrimaryVariant && !current.isPrimaryVariant)) {
+        documents.set(r.documentKey, r);
+      }
+      batchDocumentsBySeloId.set(r.matchedSelo.id, documents);
     }
   }
 
@@ -731,8 +734,10 @@ export function auditUploadedSealPdfs(params: {
           `${other.numero_selo} · ${other.localizacao} (Pol. ${other.poligonal})`,
       );
 
-    const batchMatchesForSelo = batchBySeloId.get(selo.id) || [];
-    const hasBatchMultiTargetConflict = batchMatchesForSelo.length > 1;
+    const batchDocumentsForSelo = Array.from(
+      batchDocumentsBySeloId.get(selo.id)?.values() || [],
+    );
+    const hasBatchMultiTargetConflict = batchDocumentsForSelo.length > 1;
     const isDriveUnoptimized = Boolean(
       cleanRaw && optimizedUrl && cleanRaw !== optimizedUrl && driveFileId,
     );
@@ -758,7 +763,7 @@ export function auditUploadedSealPdfs(params: {
     } else if (hasBatchMultiTargetConflict) {
       issueKind = "divergencia_com_lote";
       severity = "critico";
-      detail = `${batchMatchesForSelo.length} PDFs diferentes do lote carregado apontam para este selo: ${batchMatchesForSelo.map((m) => m.fileName).join(", ")}.`;
+      detail = `${batchDocumentsForSelo.length} documentos diferentes do lote carregado apontam para este selo: ${batchDocumentsForSelo.map((m) => m.fileName).join(", ")}.`;
       totalDivergentesLote += 1;
       coverage.divergentesLote += 1;
     } else if (isDriveUnoptimized) {

@@ -817,6 +817,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         item.row.file &&
         !item.oversize &&
         !item.isSecondaryVariant &&
+        !item.duplicateTargetInBatch &&
         (!skipExisting || !item.alreadyHasPdf) &&
         item.uploadState?.status !== "enviado"
       ) {

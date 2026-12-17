@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { SeloItem } from "../types/checklist";
 import { matchPdfBatchToSelos, parsePdfFilenameClues } from "../utils/pdfBatchMatcher";
+import { auditUploadedSealPdfs } from "../utils/pdfDivergenceReport";
 import {
   buildPdfDocumentKey,
   groupPdfFilesByDocument,
@@ -113,6 +114,49 @@ describe("Agrupamento de laudos e conflitos de associação", () => {
     expect(res.map((r) => r.matchedSelo?.id)).toEqual(["b4-passarinho", "b4-passarinho"]);
     expect(res.every((r) => r.duplicateTargetInBatch)).toBe(true);
     expect(new Set(res.map((r) => r.documentKey)).size).toBe(2);
+  });
+
+  it("auditoria não conta cópias do mesmo laudo como documentos diferentes", () => {
+    const target = selo(
+      "b4-passarinho",
+      "B4",
+      "Passarinho",
+      "1",
+      "https://drive.google.com/file/d/drive-pdf-1/view",
+    );
+    const res = matchPdfBatchToSelos({
+      selos: [target],
+      files: [
+        { id: "copy", fileName: `${BASE} (1).pdf` },
+        { id: "original", fileName: `${BASE}.pdf` },
+        { id: "duplicate-original", fileName: `${BASE}.pdf` },
+      ],
+    });
+
+    const report = auditUploadedSealPdfs({
+      selos: [target],
+      servicos: [],
+      batchResults: res,
+    });
+
+    expect(report.totalDivergentesLote).toBe(0);
+    expect(report.items[0].issueKind).not.toBe("divergencia_com_lote");
+
+    const differentDocuments = matchPdfBatchToSelos({
+      selos: [target],
+      files: [
+        { id: "document-1", fileName: `${BASE}.pdf` },
+        { id: "document-2", fileName: "QB_U04_LE_11122233344_Joao_Pereira_Lima.pdf" },
+      ],
+    });
+    const conflictReport = auditUploadedSealPdfs({
+      selos: [target],
+      servicos: [],
+      batchResults: differentDocuments,
+    });
+
+    expect(conflictReport.totalDivergentesLote).toBe(1);
+    expect(conflictReport.items[0].issueKind).toBe("divergencia_com_lote");
   });
 
   it("identifica o selo por QUADRA + UNIDADE e a localização pela pasta/poligonal, sem CPF nem OCR", () => {
