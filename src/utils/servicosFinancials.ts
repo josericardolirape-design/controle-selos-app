@@ -570,6 +570,62 @@ export function computeRowFinancialBreakdown(
   };
 }
 
+function getExcelImportBatchTimestamp(row: ServicoSeloItem): number | null {
+  if (getServicoOrigemInfo(row).kind !== "excel") return null;
+  const match = String(row.logRegistro || "").match(
+    /\[(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?\]/,
+  );
+  if (!match) return null;
+
+  const [, day, month, year, hour = "0", minute = "0"] = match;
+  return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+}
+
+function findRepeatedExcelImportRows(
+  servicos: ServicoSeloItem[],
+  sealIndex: ReturnType<typeof createCanonicalSealLookupIndex>,
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap,
+): Set<number> {
+  const occurrences = new Map<string, Map<number, number[]>>();
+
+  servicos.forEach((row, index) => {
+    const batchTimestamp = getExcelImportBatchTimestamp(row);
+    if (batchTimestamp === null) return;
+
+    const origin = getServicoOrigemInfo(row);
+    const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
+    const signature = JSON.stringify([
+      resolveCanonicalServicoSeal(row, sealIndex).key,
+      normalizeArea(origin.label),
+      normalizeArea(row.colM?.valorFormatado || ""),
+      normalizeArea(row.colO?.valorFormatado || ""),
+      normalizeArea(fin.unidadeLabel),
+      round3(fin.qtdOriginal),
+      fin.unitPrice === null ? null : round4(fin.unitPrice),
+      fin.valorOriginal,
+      fin.adicao,
+      fin.supressao,
+      fin.valorFinalCalculado,
+    ]);
+    const batches = occurrences.get(signature) || new Map<number, number[]>();
+    const batchRows = batches.get(batchTimestamp) || [];
+    batchRows.push(index);
+    batches.set(batchTimestamp, batchRows);
+    occurrences.set(signature, batches);
+  });
+
+  const repeatedRows = new Set<number>();
+  for (const batches of occurrences.values()) {
+    if (batches.size <= 1) continue;
+    const latestBatch = Math.max(...batches.keys());
+    for (const [timestamp, indexes] of batches) {
+      if (timestamp === latestBatch) continue;
+      indexes.forEach((index) => repeatedRows.add(index));
+    }
+  }
+  return repeatedRows;
+}
+
 export function buildSelosFinancialSummaries(params: {
   servicos: ServicoSeloItem[];
   catalogoUnitPriceMap?: CatalogoUnitPriceMap;
@@ -581,6 +637,11 @@ export function buildSelosFinancialSummaries(params: {
   const sealIndex = createCanonicalSealLookupIndex(
     params.areas ?? [],
     params.selosReferencia ?? [],
+  );
+  const repeatedExcelImportRows = findRepeatedExcelImportRows(
+    params.servicos,
+    sealIndex,
+    params.catalogoUnitPriceMap,
   );
 
   const map = new Map<
@@ -609,7 +670,8 @@ export function buildSelosFinancialSummaries(params: {
     }
   >();
 
-  for (const row of params.servicos) {
+  for (const [index, row] of params.servicos.entries()) {
+    if (repeatedExcelImportRows.has(index)) continue;
     const resolved = resolveCanonicalServicoSeal(row, sealIndex);
     const key = resolved.key;
 

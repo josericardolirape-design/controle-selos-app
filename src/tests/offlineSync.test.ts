@@ -3595,6 +3595,36 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
     expect(sameQuantityAudit.duplicateExtraCount).toBe(1);
     expect(sameQuantityAudit.exactDuplicateExtraCount).toBe(1);
 
+    const firstUploadRow: ServicoSeloItem = {
+      ...sameQuantityExcelRow,
+      id: "excel-h11-first-upload",
+      logRegistro:
+        "[14/12/2026 11:22] Jose Ricardo: Importado via Excel (QE_U01_LE_09885518452_Karla_Soares_da_Silva.xlsx)",
+    };
+    const reimportedRow: ServicoSeloItem = {
+      ...firstUploadRow,
+      id: "excel-h11-reimport",
+      logRegistro:
+        "[17/12/2026 16:14] Jose Ricardo: Importado via Excel (QE_U01_LE_09885518452_Karla_Soares_da_Silva.xlsx)",
+    };
+    const reimportSummary = buildSelosFinancialSummaries({
+      servicos: [firstUploadRow, reimportedRow],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    expect(reimportSummary[0].itens).toHaveLength(1);
+    expect(reimportSummary[0].valorFinalCalculadoTotal).toBe(15.34);
+
+    const sameUploadDuplicate = {
+      ...firstUploadRow,
+      id: "excel-h11-same-upload-duplicate",
+    };
+    const sameUploadSummary = buildSelosFinancialSummaries({
+      servicos: [firstUploadRow, sameUploadDuplicate],
+      areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
+    });
+    expect(sameUploadSummary[0].itens).toHaveLength(2);
+    expect(sameUploadSummary[0].valorFinalCalculadoTotal).toBe(30.68);
+
     const duplicatedExcelRow = { ...excelDupRow, id: "excel-h11-dup-copy" };
     const exactDuplicateSummary = buildSelosFinancialSummaries({
       servicos: [excelDupRow, duplicatedExcelRow],
