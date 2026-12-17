@@ -638,7 +638,8 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             !row.file ||
             row.sizeBytes > MAX_PDF_BYTES ||
             !row.isPrimaryVariant ||
-            row.duplicateTargetInBatch
+            row.duplicateTargetInBatch ||
+            row.catalogMatch?.relation === "mesma_versao_ou_copia"
           ) {
             continue;
           }
@@ -818,6 +819,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         !item.oversize &&
         !item.isSecondaryVariant &&
         !item.duplicateTargetInBatch &&
+        item.row.catalogMatch?.relation !== "mesma_versao_ou_copia" &&
         (!skipExisting || !item.alreadyHasPdf) &&
         item.uploadState?.status !== "enviado"
       ) {
@@ -1428,9 +1430,14 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
     const queue: PdfBatchUploadItem[] = [];
     const conflictingDuplicateSeals = new Set<string>();
+    const alreadyCatalogedFiles = new Set<string>();
     for (const item of resolvedRows) {
       if (!item.effectiveSelo || !item.row.file || item.oversize) continue;
       if (!includeNewSealsInChecklist && item.effectiveSelo.id.startsWith("pending-excel::")) continue;
+      if (item.row.catalogMatch?.relation === "mesma_versao_ou_copia") {
+        alreadyCatalogedFiles.add(item.row.fileName);
+        continue;
+      }
       // Do mesmo laudo, só o arquivo principal (versão mais recente) é enviado
       if (item.isSecondaryVariant) continue;
       if (onlyFailedRows) {
@@ -1469,9 +1476,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
     if (queue.length === 0) {
       setUploadError(
-        onlyFailedRows
-          ? "Não há itens com erro para reenviar."
-          : "Nenhum PDF elegível para envio (verifique os selos vinculados ou desmarque 'Pular selos que já têm PDF').",
+        alreadyCatalogedFiles.size > 0
+          ? `Nenhum PDF enviado: ${Array.from(alreadyCatalogedFiles).join(", ")} já está(ão) catalogado(s) para este CPF/selo. Duplicatas não podem ser reenviadas.`
+          : onlyFailedRows
+            ? "Não há itens com erro para reenviar."
+            : "Nenhum PDF elegível para envio (verifique os selos vinculados ou desmarque 'Pular selos que já têm PDF').",
       );
       return;
     }
@@ -2287,7 +2296,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                               {row.catalogMatch.relation === "nova_versao"
                                 ? `Nova versão de ${row.catalogMatch.catalogedFileName}`
                                 : row.catalogMatch.relation === "mesma_versao_ou_copia"
-                                  ? `Já catalogado (${row.catalogMatch.catalogedFileName})`
+                                  ? `Duplicado já catalogado (${row.catalogMatch.catalogedFileName})`
                                   : row.catalogMatch.relation === "versao_mais_antiga"
                                     ? `Versão anterior à catalogada (${row.catalogMatch.catalogedFileName})`
                                     : `Catálogo atual: ${row.catalogMatch.catalogedFileName}`}
