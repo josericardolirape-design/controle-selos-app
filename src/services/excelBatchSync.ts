@@ -486,7 +486,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
 
       if (/import_hash|on conflict|constraint/i.test(error.message)) {
         chunkError =
-          "Importação cancelada: o Supabase precisa da coluna import_hash e do respectivo índice único para garantir idempotência. Aplique a definição atual de supabase/schema.sql e tente novamente.";
+          "Importação cancelada: import_hash precisa existir e ter um índice único (UNIQUE) sem cláusula WHERE. Índices parciais não são compatíveis com o upsert idempotente. Execute a definição atual de supabase/schema.sql no Supabase e tente novamente.";
       } else if (supportsExtendedCols && /laudo|item_numero/i.test(error.message)) {
         supportsExtendedCols = false;
       } else if (supportsColW && /col_w_|valor_final/i.test(error.message)) {

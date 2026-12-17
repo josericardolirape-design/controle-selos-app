@@ -365,9 +365,9 @@ ALTER TABLE public.servicos_selos
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS import_hash text;
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_servicos_selos_import_hash
-  ON public.servicos_selos (import_hash)
-  WHERE import_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_servicos_selos_import_hash_full
+  ON public.servicos_selos (import_hash);
+DROP INDEX IF EXISTS public.uq_servicos_selos_import_hash;
 
 CREATE INDEX IF NOT EXISTS idx_servicos_selos_busca
   ON public.servicos_selos (localizacao_normalizada, poligonal_normalizada, selo_normalizado);
