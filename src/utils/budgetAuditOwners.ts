@@ -1,4 +1,9 @@
-import { normalizeArea, normalizeSeal, normalizeText } from "../services/checklistClient";
+import {
+  normalizeArea,
+  normalizeSeal,
+  normalizeText,
+  sanitizeExternalUrl,
+} from "../services/checklistClient";
 import type {
   MoradorCpfItem,
   SeloItem,
@@ -51,4 +56,47 @@ export function matchBudgetAuditOwners(
   }
 
   return Array.from(matched.values());
+}
+
+export function findBudgetAuditPdfUrls(
+  audit: SeloOrcamentoAuditado,
+  services: Pick<ServicoSeloItem, "id" | "selo_id" | "seloAbaSelos">[],
+  seals: Pick<
+    SeloItem,
+    "id" | "localizacao" | "poligonal" | "numero_selo" | "laudo_pdf_url"
+  >[],
+  owners: MoradorCpfItem[],
+): string[] {
+  const serviceIds = new Set(audit.servicoIds || []);
+  const auditServices = services.filter((service) => service.id && serviceIds.has(service.id));
+  const linkedSealIds = new Set(
+    auditServices
+      .flatMap((service) => [service.selo_id, service.seloAbaSelos?.id])
+      .filter((id): id is string => Boolean(id)),
+  );
+  const linkedSeals = seals.filter((seal) => linkedSealIds.has(seal.id));
+
+  if (linkedSeals.length === 0) {
+    const matchingSeals = seals.filter(
+      (seal) =>
+        normalizeSeal(seal.numero_selo) === normalizeSeal(audit.numeroSelo) &&
+        normalizeArea(seal.localizacao) === normalizeArea(audit.localizacao) &&
+        (!polyKey(audit.poligonal) || polyKey(seal.poligonal) === polyKey(audit.poligonal)),
+    );
+    if (matchingSeals.length === 1) linkedSeals.push(matchingSeals[0]);
+  }
+
+  const relatedOwners = matchBudgetAuditOwners(audit, services, seals, owners);
+  const urls = [
+    ...auditServices.map((service) => service.seloAbaSelos?.laudo_pdf_url),
+    ...linkedSeals.map((seal) => seal.laudo_pdf_url),
+    ...relatedOwners.map((owner) => owner.pdf_url),
+  ];
+  return Array.from(
+    new Set(
+      urls
+        .map((url) => sanitizeExternalUrl(url))
+        .filter((url): url is string => Boolean(url)),
+    ),
+  );
 }

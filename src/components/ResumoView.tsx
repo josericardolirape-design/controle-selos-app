@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   AlertCircle,
   AlertTriangle,
   BarChart3,
@@ -10,6 +11,8 @@ import {
   ChevronUp,
   Clock,
   Download,
+  ExternalLink,
+  FileText,
   Link2,
   MapPin,
   Printer,
@@ -52,7 +55,11 @@ import {
   SELO_TETO_ORCAMENTO,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
-import { matchBudgetAuditOwners } from "../utils/budgetAuditOwners";
+import {
+  findBudgetAuditPdfUrls,
+  matchBudgetAuditOwners,
+} from "../utils/budgetAuditOwners";
+import { buildOptimizedPdfOpenUrl } from "../utils/pdfLinks";
 import {
   type PrazoPrintOption,
   type ResumoLocalizacaoItem,
@@ -155,7 +162,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [tetoListFilter, setTetoListFilter] = useState<TetoListFilter>("acima");
   const [printTetoOption, setPrintTetoOption] = useState<TetoPrintOption>("todos");
   const [searchTeto, setSearchTeto] = useState("");
-  const [expandedAuditOrderKeys, setExpandedAuditOrderKeys] = useState<Set<string>>(new Set());
+  const [inspectingAuditOrder, setInspectingAuditOrder] =
+    useState<SeloOrcamentoAuditado | null>(null);
 
   // Sincronização direta da Coluna W da planilha (PC apenas)
   const [syncingColW, setSyncingColW] = useState(false);
@@ -275,6 +283,35 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const selosAtivos = useMemo(
     () => (allSelosCache.length > 0 ? allSelosCache : selosTodos || selosEmAndamento),
     [allSelosCache, selosTodos, selosEmAndamento],
+  );
+  const inspectingAuditServices = useMemo(() => {
+    if (!inspectingAuditOrder) return [];
+    const serviceIds = new Set(inspectingAuditOrder.servicoIds || []);
+    return allServicosCache.filter((service) => service.id && serviceIds.has(service.id));
+  }, [allServicosCache, inspectingAuditOrder]);
+  const inspectingAuditPdfUrls = useMemo(
+    () =>
+      inspectingAuditOrder
+        ? findBudgetAuditPdfUrls(
+            inspectingAuditOrder,
+            allServicosCache,
+            selosAtivos,
+            allMoradoresCpfCache,
+          )
+        : [],
+    [allMoradoresCpfCache, allServicosCache, inspectingAuditOrder, selosAtivos],
+  );
+  const inspectingAuditOwners = useMemo(
+    () =>
+      inspectingAuditOrder
+        ? matchBudgetAuditOwners(
+            inspectingAuditOrder,
+            allServicosCache,
+            selosAtivos,
+            allMoradoresCpfCache,
+          )
+        : [],
+    [allMoradoresCpfCache, allServicosCache, inspectingAuditOrder, selosAtivos],
   );
 
   const formatDecimal = (value: number | null | undefined, digits = 2) => {
@@ -2575,7 +2612,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                   matchedOwnerCount !== serviceOwners.length
                                 ? "text-rose-700"
                                 : "text-emerald-700";
-                          const isOrderExpanded = expandedAuditOrderKeys.has(item.key);
                           const canInspect =
                             Boolean(onInspectSeloServicos) &&
                             Boolean(item.localizacao) &&
@@ -2671,23 +2707,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                   <div className="flex flex-col items-end gap-1">
                                     <button
                                       type="button"
-                                      aria-expanded={isOrderExpanded}
-                                      onClick={() =>
-                                        setExpandedAuditOrderKeys((previous) => {
-                                          const next = new Set(previous);
-                                          if (next.has(item.key)) next.delete(item.key);
-                                          else next.add(item.key);
-                                          return next;
-                                        })
-                                      }
+                                      aria-label={`Abrir OS do selo ${item.numeroSelo}`}
+                                      onClick={() => setInspectingAuditOrder(item)}
                                       className="min-h-[34px] px-2.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
                                     >
-                                      {isOrderExpanded ? (
-                                        <ChevronUp className="w-3.5 h-3.5" />
-                                      ) : (
-                                        <ChevronDown className="w-3.5 h-3.5" />
-                                      )}
-                                      <span>{isOrderExpanded ? "Fechar OS" : `Abrir OS (${item.qtdItens})`}</span>
+                                      <FileText className="w-3.5 h-3.5" />
+                                      <span>Abrir OS ({item.qtdItens})</span>
                                     </button>
                                   {item.localizacao ? (
                                     <button
@@ -2720,122 +2745,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 </td>
                               )}
                               </tr>
-                              {isOrderExpanded && (
-                                <tr className="bg-blue-50/40">
-                                <td colSpan={7} className="px-4 pb-4">
-                                  <div className="rounded-xl border border-blue-200 bg-white p-3 sm:p-4 space-y-3">
-                                    <div className="flex flex-wrap items-start justify-between gap-2">
-                                      <div>
-                                        <h4 className="text-sm font-bold text-slate-900">
-                                          OS do Selo {item.numeroSelo} · Serviços e valores
-                                        </h4>
-                                        <p className="mt-0.5 text-xs text-slate-600">
-                                          Cruzamento do titular da planilha com o cadastro de CPF.
-                                        </p>
-                                      </div>
-                                      <span className={`text-xs font-bold ${ownerStatusClass}`}>
-                                        {ownerMatchStatus}
-                                      </span>
-                                    </div>
-                                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
-                                      <div className="font-semibold text-slate-700">
-                                        Titular(es) no cadastro de CPF
-                                      </div>
-                                      {auditOwners.length > 0 ? (
-                                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
-                                          {auditOwners.map((owner) => (
-                                            <span key={owner.id} className="text-slate-600">
-                                              {owner.proprietario || "Titular sem nome"} ·{" "}
-                                              {maskCpf(owner.cpf_digits || owner.cpf)}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      ) : (
-                                        <p className="mt-1 text-amber-700">
-                                          Nenhum registro de CPF foi encontrado para este selo.
-                                        </p>
-                                      )}
-                                      {serviceOwners.length > 0 && (
-                                        <p className="mt-1 text-slate-600">
-                                          Titular(es) na OS: {serviceOwners.join(", ")}
-                                        </p>
-                                      )}
-                                    </div>
-                                    {auditServices.length > 0 ? (
-                                      <div className="overflow-x-auto">
-                                        <table className="w-full min-w-[1200px] text-left text-xs">
-                                          <thead>
-                                            <tr className="border-b border-slate-200 text-slate-500">
-                                              <th className="py-2 pr-3">Tipo</th>
-                                              <th className="py-2 pr-3">Serviço</th>
-                                              <th className="py-2 pr-3">Titular na OS</th>
-                                              <th className="py-2 pr-3 text-right">Quantidade</th>
-                                              <th className="py-2 pr-3 text-right">Total original (Q)</th>
-                                              <th className="py-2 pr-3 text-right">Adição</th>
-                                              <th className="py-2 pr-3 text-right">Supressão</th>
-                                              <th className="py-2 text-right">Valor final (W)</th>
-                                            </tr>
-                                          </thead>
-                                          <tbody className="divide-y divide-slate-100">
-                                            {auditServices.map((service) => {
-                                              const finalValue = getServicoValorFinal(service);
-                                              return (
-                                                <tr key={service.id}>
-                                                  <td className="py-2 pr-3 text-slate-600">
-                                                    {service.colM.valorFormatado || "—"}
-                                                  </td>
-                                                  <td className="py-2 pr-3 font-medium text-slate-800">
-                                                    {service.colO.valorFormatado || "—"}
-                                                  </td>
-                                                  <td className="py-2 pr-3 text-slate-600">
-                                                    {service.proprietario || "—"}
-                                                  </td>
-                                                  <td className="py-2 pr-3 text-right tabular-nums">
-                                                    {service.colP.valorFormatado || "—"}
-                                                  </td>
-                                                  <td className="py-2 pr-3 text-right tabular-nums">
-                                                    {service.colQ.valorFormatado || "—"}
-                                                  </td>
-                                                  <td className="py-2 pr-3 text-right tabular-nums">
-                                                    {service.adicao === null
-                                                      ? "—"
-                                                      : formatCurrencyBRL(service.adicao)}
-                                                  </td>
-                                                  <td className="py-2 pr-3 text-right tabular-nums">
-                                                    {service.supressao === null
-                                                      ? "—"
-                                                      : formatCurrencyBRL(service.supressao)}
-                                                  </td>
-                                                  <td className="py-2 text-right font-semibold tabular-nums">
-                                                    {finalValue === null
-                                                      ? "—"
-                                                      : formatCurrencyBRL(finalValue)}
-                                                  </td>
-                                                </tr>
-                                              );
-                                            })}
-                                          </tbody>
-                                          <tfoot>
-                                            <tr className="border-t border-slate-300 font-bold text-slate-900">
-                                              <td colSpan={7} className="py-2 pr-3 text-right">
-                                                Total auditado do selo
-                                              </td>
-                                              <td className="py-2 text-right">
-                                                {formatCurrencyBRL(item.valorFinalTotal)}
-                                              </td>
-                                            </tr>
-                                          </tfoot>
-                                        </table>
-                                      </div>
-                                    ) : (
-                                      <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                                        Os serviços que compõem este valor não estão disponíveis no cache local.
-                                      </p>
-                                    )}
-                                  </div>
-                                </td>
-                                </tr>
-                              )}
                             </React.Fragment>
                           );
                         })}
@@ -3343,6 +3252,206 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
         )}
       </div>
+
+      {inspectingAuditOrder && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="audit-order-title"
+        >
+          <section className="w-full max-w-[1600px] h-[calc(100dvh-2rem)] max-h-[calc(100dvh-2rem)] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <header className="shrink-0 border-b border-slate-200 bg-white px-4 py-3 sm:px-6 sm:py-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                    Teste orçamentário · dados do Excel
+                  </p>
+                  <h2
+                    id="audit-order-title"
+                    className="mt-0.5 text-lg font-bold text-slate-900 sm:text-xl"
+                  >
+                    OS do Selo {inspectingAuditOrder.numeroSelo}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-600">
+                    {inspectingAuditOrder.localizacao || "Localização não informada"}
+                    {inspectingAuditOrder.poligonal
+                      ? ` · Poligonal ${inspectingAuditOrder.poligonal}`
+                      : ""}
+                    {" · "}
+                    {inspectingAuditOrder.qtdItens} serviços
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {inspectingAuditPdfUrls.length > 0 ? (
+                    inspectingAuditPdfUrls.map((pdfUrl, index) => {
+                      const href = buildOptimizedPdfOpenUrl(pdfUrl);
+                      return href ? (
+                        <a
+                          key={pdfUrl}
+                          href={href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[40px] px-3 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-bold inline-flex items-center gap-1.5"
+                        >
+                          <FileText className="w-4 h-4" />
+                          <span>
+                            {inspectingAuditPdfUrls.length > 1
+                              ? `OS em PDF ${index + 1}`
+                              : "Abrir OS em PDF"}
+                          </span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      ) : null;
+                    })
+                  ) : (
+                    <span className="min-h-[40px] px-3 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs font-medium inline-flex items-center">
+                      PDF da OS não vinculado a este selo
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectingAuditOrder(null);
+                      if (isOnline && !syncingColW) void handleSyncColunaW(false);
+                    }}
+                    aria-label="Voltar para a auditoria e atualizar os valores"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <ArrowLeft className="w-4 h-4" />
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingColW ? "animate-spin" : ""}`} />
+                    <span>
+                      {isOnline && !syncingColW ? "Voltar e atualizar" : "Voltar à auditoria"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectingAuditOrder(null)}
+                    aria-label="Fechar OS"
+                    className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 inline-flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </header>
+
+            <div className="grid shrink-0 grid-cols-1 gap-2 border-b border-slate-200 bg-slate-50 px-4 py-3 sm:grid-cols-3 sm:px-6">
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Total auditado (Coluna W)
+                </p>
+                <p className="mt-0.5 font-mono-tabular text-base font-bold text-slate-900">
+                  {formatCurrencyBRL(inspectingAuditOrder.valorFinalTotal)}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Titular(es) na OS
+                </p>
+                <p className="mt-0.5 text-xs font-medium text-slate-800">
+                  {Array.from(
+                    new Set(
+                      inspectingAuditServices
+                        .map((service) => String(service.proprietario || "").trim())
+                        .filter(Boolean),
+                    ),
+                  ).join(", ") || inspectingAuditOrder.proprietario || "Não informado"}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Cruzamento do titular / CPF
+                </p>
+                {inspectingAuditOwners.length > 0 ? (
+                  <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-1">
+                    {inspectingAuditOwners.map((owner) => (
+                      <span key={owner.id} className="text-xs text-slate-700">
+                        {owner.proprietario || "Titular sem nome"} ·{" "}
+                        {maskCpf(owner.cpf_digits || owner.cpf)}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-0.5 text-xs font-medium text-amber-700">
+                    CPF não localizado no cadastro.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-auto">
+              {inspectingAuditServices.length > 0 ? (
+                <table className="w-full min-w-[980px] text-left text-xs">
+                  <thead className="sticky top-0 z-10 bg-slate-100 text-slate-600 shadow-sm">
+                    <tr>
+                      <th className="px-4 py-3">Tipo</th>
+                      <th className="px-4 py-3">Serviço (Excel)</th>
+                      <th className="px-4 py-3">Titular na OS</th>
+                      <th className="px-4 py-3 text-right">Quantidade</th>
+                      <th className="px-4 py-3 text-right">Total original (Q)</th>
+                      <th className="px-4 py-3 text-right">Adição</th>
+                      <th className="px-4 py-3 text-right">Supressão</th>
+                      <th className="px-4 py-3 text-right">Valor final (W)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {inspectingAuditServices.map((service) => {
+                      const finalValue = getServicoValorFinal(service);
+                      return (
+                        <tr key={service.id} className="hover:bg-blue-50/40">
+                          <td className="px-4 py-3 text-slate-600">
+                            {service.colM.valorFormatado || "—"}
+                          </td>
+                          <td className="px-4 py-3 font-medium text-slate-800">
+                            {service.colO.valorFormatado || "—"}
+                          </td>
+                          <td className="px-4 py-3 text-slate-600">
+                            {service.proprietario || "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right tabular-nums">
+                            {service.colP.valorFormatado || "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right tabular-nums">
+                            {service.colQ.valorFormatado || "—"}
+                          </td>
+                          <td className="px-4 py-3 text-right tabular-nums">
+                            {service.adicao === null ? "—" : formatCurrencyBRL(service.adicao)}
+                          </td>
+                          <td className="px-4 py-3 text-right tabular-nums">
+                            {service.supressao === null
+                              ? "—"
+                              : formatCurrencyBRL(service.supressao)}
+                          </td>
+                          <td className="px-4 py-3 text-right font-semibold tabular-nums text-slate-900">
+                            {finalValue === null ? "—" : formatCurrencyBRL(finalValue)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                  <tfoot className="sticky bottom-0 bg-slate-50 font-bold text-slate-900 shadow-[0_-1px_2px_rgba(15,23,42,0.08)]">
+                    <tr>
+                      <td colSpan={7} className="px-4 py-3 text-right">
+                        Total auditado do selo
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {formatCurrencyBRL(inspectingAuditOrder.valorFinalTotal)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              ) : (
+                <p className="m-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                  Os serviços desta OS não estão disponíveis no cache local. Volte à auditoria e
+                  atualize os valores da planilha para recarregá-los.
+                </p>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
 
       {/* MODAL DE INSPEÇÃO E CORREÇÃO DE SELOS SEM LOCALIZAÇÃO */}
       {inspectingAuditGroup && (
