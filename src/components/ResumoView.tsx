@@ -54,6 +54,7 @@ import {
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
 import {
+  getBudgetAuditOwnerMatchStatus,
   findBudgetAuditPdfUrls,
   matchBudgetAuditOwners,
 } from "../utils/budgetAuditOwners";
@@ -2569,29 +2570,17 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 .map((name) => [normalizeText(name), name]),
                             ).values(),
                           );
-                          const cpfOwnerNames = new Set(
-                            auditOwners
-                              .map((owner) => normalizeArea(owner.proprietario))
-                              .filter(Boolean),
+                          const ownerMatchStatus = getBudgetAuditOwnerMatchStatus(
+                            auditOwners,
+                            serviceOwners,
                           );
-                          const matchedOwnerCount = serviceOwners.filter((name) =>
-                            cpfOwnerNames.has(normalizeArea(name)),
-                          ).length;
-                          const ownerMatchStatus =
-                            auditOwners.length === 0
-                              ? "CPF não localizado"
-                              : serviceOwners.length === 0
-                                ? "Titular não informado na OS"
-                                : matchedOwnerCount === serviceOwners.length
-                                  ? "Titular confere"
-                                  : "Divergência titular/CPF";
                           const ownerStatusClass =
-                            auditOwners.length === 0
+                            ownerMatchStatus === "CPF não localizado" ||
+                            ownerMatchStatus === "Titular não informado na OS"
                               ? "text-amber-700"
-                              : serviceOwners.length > 0 &&
-                                  matchedOwnerCount !== serviceOwners.length
-                                ? "text-rose-700"
-                                : "text-emerald-700";
+                              : ownerMatchStatus === "Titular confere"
+                                ? "text-emerald-700"
+                                : "text-rose-700";
                           const canInspect =
                             Boolean(onInspectSeloServicos) &&
                             Boolean(item.localizacao) &&
@@ -2662,6 +2651,14 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
+                                {(item.duplicatasIgnoradas ?? 0) > 0 && (
+                                  <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
+                                    {item.duplicatasIgnoradas} linha(s) duplicada(s) ignorada(s)
+                                    <br />
+                                    Evitado:{" "}
+                                    {formatCurrencyBRL(item.valorDuplicadoIgnorado ?? 0)}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-3 text-right font-mono-tabular">
                                 {item.isAcima ? (

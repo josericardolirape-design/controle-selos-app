@@ -51,11 +51,48 @@ export function matchBudgetAuditOwners(
       polyKey(owner.poligonal) === polygonKey;
     if (!linkedById && !linkedByDetails) continue;
 
-    const key = owner.id || owner.chave_unica || `${owner.cpf_digits}:${normalizeText(owner.proprietario)}`;
+    const cpfDigits = String(owner.cpf_digits || owner.cpf || "").replace(/\D/g, "");
+    const ownerNameKey = normalizeArea(owner.proprietario);
+    const key = cpfDigits || ownerNameKey
+      ? `${cpfDigits}::${ownerNameKey}`
+      : owner.id || owner.chave_unica;
     matched.set(key, owner);
   }
 
   return Array.from(matched.values());
+}
+
+export function getBudgetAuditOwnerMatchStatus(
+  owners: MoradorCpfItem[],
+  serviceOwnerNames: string[],
+): string {
+  if (owners.length === 0) return "CPF não localizado";
+
+  const ownerNames = new Set(
+    owners.map((owner) => normalizeArea(owner.proprietario)).filter(Boolean),
+  );
+  const cpfNumbers = new Set(
+    owners
+      .map((owner) => String(owner.cpf_digits || owner.cpf || "").replace(/\D/g, ""))
+      .filter((cpf) => cpf.length === 11),
+  );
+  const uniqueServiceOwners = Array.from(
+    new Set(serviceOwnerNames.map((name) => normalizeArea(name)).filter(Boolean)),
+  );
+
+  if (
+    owners.length > 1 ||
+    ownerNames.size > 1 ||
+    cpfNumbers.size > 1 ||
+    uniqueServiceOwners.length > 1
+  ) {
+    return "Divergência: múltiplos titulares/CPFs";
+  }
+  if (uniqueServiceOwners.length === 0) return "Titular não informado na OS";
+
+  return ownerNames.has(uniqueServiceOwners[0])
+    ? "Titular confere"
+    : "Divergência titular/CPF";
 }
 
 export function findBudgetAuditPdfUrls(

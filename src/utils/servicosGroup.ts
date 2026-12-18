@@ -1,8 +1,8 @@
 import { normalizeArea, normalizeSeal, normalizeText, parseMoneyValue } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
+import { resolveAreaByLocationName } from "./areaResolution";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
 import { parseFlexibleExcelNumber } from "./excelServicosBatch";
-import { resolveAreaByLocationName } from "./executiveAnalytics";
 
 export function getItemValorFinal(item: ServicoSeloItem): number | null {
   if (typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)) {

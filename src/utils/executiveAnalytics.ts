@@ -11,6 +11,10 @@ import type {
   SeloItem,
   ServicoSeloItem,
 } from "../types/checklist";
+import { resolveAreaByLocationName } from "./areaResolution";
+import { consolidateSeloServiceRows } from "./servicosFinancials";
+
+export { resolveAreaByLocationName } from "./areaResolution";
 
 export const SELO_TETO_ORCAMENTO = 16200;
 
@@ -52,6 +56,8 @@ export interface SeloOrcamentoAuditado {
   percentualTeto: number;
   isAcima: boolean;
   qtdItens: number;
+  duplicatasIgnoradas?: number;
+  valorDuplicadoIgnorado?: number;
   servicoIds?: string[];
 }
 
@@ -74,60 +80,6 @@ function extractPolyCore(value: string): string {
     .trim();
   if (!norm) return "";
   return norm.replace(/\b0+(?=\d)/g, "");
-}
-
-export function resolveAreaByLocationName(
-  locRaw: string,
-  areas: AreaItem[],
-  areaByKey: Map<string, AreaItem>,
-): AreaItem | undefined {
-  const locKey = normalizeArea(locRaw);
-  if (!locKey) return undefined;
-
-  const exact = areaByKey.get(locKey);
-  if (exact) return exact;
-
-  const segments = String(locRaw || "")
-    .split(/[/|\-\u2012\u2013\u2014\u2015\u2212]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  // Avalia do último segmento após hífens/barras para o primeiro
-  for (let i = segments.length - 1; i >= 0; i -= 1) {
-    const segKey = normalizeArea(segments[i]);
-    if (!segKey) continue;
-    const matched = areaByKey.get(segKey);
-    if (matched) return matched;
-  }
-
-  // Fallback por inclusão controlada entre área oficial e segmentos com >= 4 caracteres
-  let bestArea: AreaItem | undefined;
-  let bestScore = 0;
-  const candidateKeys = [
-    ...segments
-      .slice()
-      .reverse()
-      .map((s) => normalizeArea(s))
-      .filter((k) => k.length >= 4),
-    ...(locKey.length >= 4 ? [locKey] : []),
-  ];
-
-  for (const cand of candidateKeys) {
-    for (const area of areas) {
-      const aNorm = normalizeArea(area.nome);
-      if (!aNorm || aNorm.length < 4) continue;
-      if (aNorm === cand) return area;
-      if (aNorm.includes(cand) || cand.includes(aNorm)) {
-        const ratio = Math.min(aNorm.length, cand.length) / Math.max(aNorm.length, cand.length);
-        if (ratio >= 0.45 && ratio > bestScore) {
-          bestScore = ratio;
-          bestArea = area;
-        }
-      }
-    }
-  }
-
-  return bestArea;
 }
 
 export function computeSelosOrcamentoResumo(params: {
@@ -206,11 +158,20 @@ export function computeSelosOrcamentoResumo(params: {
       valorFinalTotal: number;
       hasValorFinal: boolean;
       qtdItens: number;
+      duplicatasIgnoradas: number;
+      valorDuplicadoIgnorado: number;
       servicoIds: string[];
     }
   >();
 
-  for (const item of params.servicos) {
+  const consolidatedServices = consolidateSeloServiceRows({
+    servicos: params.servicos,
+    areas: params.areas,
+    selosReferencia: params.selos,
+  });
+
+  for (const consolidated of consolidatedServices) {
+    const { item } = consolidated;
     let locRaw = String(item.localizacaoTratada || "").trim();
     let polyRaw = String(item.poligonalTratada || "").trim();
 
@@ -309,6 +270,8 @@ export function computeSelosOrcamentoResumo(params: {
         valorFinalTotal: 0,
         hasValorFinal: false,
         qtdItens: 0,
+        duplicatasIgnoradas: 0,
+        valorDuplicadoIgnorado: 0,
         servicoIds: [],
       };
       groups.set(key, entry);
@@ -332,6 +295,9 @@ export function computeSelosOrcamentoResumo(params: {
     }
 
     entry.qtdItens += 1;
+    entry.duplicatasIgnoradas += consolidated.duplicatesIgnored;
+    entry.valorDuplicadoIgnorado =
+      Math.round((entry.valorDuplicadoIgnorado + consolidated.valueIgnored) * 100) / 100;
     const val = getServicoValorFinal(item);
     if (val !== null) {
       entry.valorFinalTotal = Math.round((entry.valorFinalTotal + val) * 100) / 100;
@@ -378,6 +344,8 @@ export function computeSelosOrcamentoResumo(params: {
       percentualTeto,
       isAcima,
       qtdItens: g.qtdItens,
+      duplicatasIgnoradas: g.duplicatasIgnoradas,
+      valorDuplicadoIgnorado: g.valorDuplicadoIgnorado,
       servicoIds: g.servicoIds,
     };
 

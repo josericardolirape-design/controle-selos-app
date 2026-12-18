@@ -592,6 +592,13 @@ interface DuplicateServiceRows {
   consolidatedRows: Map<number, ServicoSeloItem>;
 }
 
+export interface ConsolidatedSeloServiceRow {
+  item: ServicoSeloItem;
+  originalIndex: number;
+  duplicatesIgnored: number;
+  valueIgnored: number;
+}
+
 function findDuplicateServiceRows(
   servicos: ServicoSeloItem[],
   sealIndex: ReturnType<typeof createCanonicalSealLookupIndex>,
@@ -685,6 +692,36 @@ function findDuplicateServiceRows(
   return { duplicateIndexes, duplicateInfoByIndex, consolidatedRows };
 }
 
+export function consolidateSeloServiceRows(params: {
+  servicos: ServicoSeloItem[];
+  areas?: AreaItem[];
+  selosReferencia?: SeloItem[];
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap;
+}): ConsolidatedSeloServiceRow[] {
+  const sealIndex = createCanonicalSealLookupIndex(
+    params.areas ?? [],
+    params.selosReferencia ?? [],
+  );
+  const duplicates = findDuplicateServiceRows(
+    params.servicos,
+    sealIndex,
+    params.catalogoUnitPriceMap,
+  );
+
+  return params.servicos.flatMap((row, originalIndex) => {
+    if (duplicates.duplicateIndexes.has(originalIndex)) return [];
+    const duplicateInfo = duplicates.duplicateInfoByIndex.get(originalIndex);
+    return [
+      {
+        item: duplicates.consolidatedRows.get(originalIndex) || row,
+        originalIndex,
+        duplicatesIgnored: duplicateInfo?.count ?? 0,
+        valueIgnored: duplicateInfo?.valueIgnored ?? 0,
+      },
+    ];
+  });
+}
+
 export function buildSelosFinancialSummaries(params: {
   servicos: ServicoSeloItem[];
   catalogoUnitPriceMap?: CatalogoUnitPriceMap;
@@ -697,11 +734,7 @@ export function buildSelosFinancialSummaries(params: {
     params.areas ?? [],
     params.selosReferencia ?? [],
   );
-  const duplicateRows = findDuplicateServiceRows(
-    params.servicos,
-    sealIndex,
-    params.catalogoUnitPriceMap,
-  );
+  const consolidatedRows = consolidateSeloServiceRows(params);
 
   const map = new Map<
     string,
@@ -731,9 +764,8 @@ export function buildSelosFinancialSummaries(params: {
     }
   >();
 
-  for (const [index, row] of params.servicos.entries()) {
-    if (duplicateRows.duplicateIndexes.has(index)) continue;
-    const item = duplicateRows.consolidatedRows.get(index) || row;
+  for (const consolidatedRow of consolidatedRows) {
+    const { item, originalIndex: index } = consolidatedRow;
     const resolved = resolveCanonicalServicoSeal(item, sealIndex);
     const key = resolved.key;
 
@@ -745,7 +777,7 @@ export function buildSelosFinancialSummaries(params: {
         localizacao: resolved.localizacao,
         poligonal: resolved.poligonal,
         construtora: resolved.construtora,
-        proprietario: String(row.proprietario || "").trim(),
+        proprietario: String(item.proprietario || "").trim(),
         status: resolved.matchedSelo?.status ?? null,
         qtdItensOriginais: 0,
         qtdItensAdicionadosApp: 0,
@@ -771,17 +803,18 @@ export function buildSelosFinancialSummaries(params: {
     }
 
     const fin = computeRowFinancialBreakdown(item, params.catalogoUnitPriceMap);
-    const duplicateInfo = duplicateRows.duplicateInfoByIndex.get(index);
     const wrapped: SeloItemWithFinance = {
       item,
       fin,
-      ...(duplicateInfo ? { duplicatasIgnoradas: duplicateInfo.count } : {}),
+      ...(consolidatedRow.duplicatesIgnored > 0
+        ? { duplicatasIgnoradas: consolidatedRow.duplicatesIgnored }
+        : {}),
     };
     entry.itens.push(wrapped);
-    if (duplicateInfo) {
-      entry.duplicatasIgnoradas += duplicateInfo.count;
+    if (consolidatedRow.duplicatesIgnored > 0) {
+      entry.duplicatasIgnoradas += consolidatedRow.duplicatesIgnored;
       entry.valorDuplicadoIgnorado = round2(
-        entry.valorDuplicadoIgnorado + duplicateInfo.valueIgnored,
+        entry.valorDuplicadoIgnorado + consolidatedRow.valueIgnored,
       );
     }
 
