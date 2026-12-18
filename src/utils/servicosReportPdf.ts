@@ -273,7 +273,11 @@ export function buildServicosReportPdf(params: BuildServicosReportPdfParams): {
       doc.text(
         truncateToWidth(
           doc,
-          `${s.construtora} | Proprietario: ${s.proprietario || "Nao informado"}`,
+          `${s.construtora} | Proprietario: ${s.proprietario || "Nao informado"}${
+            s.duplicatasIgnoradas > 0
+              ? ` | ${s.duplicatasIgnoradas} linha(s) identica(s) ignorada(s)`
+              : ""
+          }`,
           contentWidth - 58,
         ),
         margin + 2.5,

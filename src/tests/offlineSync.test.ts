@@ -3591,9 +3591,11 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       servicos: [sheetRow, sameQuantityExcelRow],
       areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
     });
+    expect(sameQuantitySummary[0].itens).toHaveLength(1);
+    expect(sameQuantitySummary[0].duplicatasIgnoradas).toBe(1);
     const sameQuantityAudit = auditSeloOrigemAndDuplicates(sameQuantitySummary[0]);
-    expect(sameQuantityAudit.duplicateExtraCount).toBe(1);
-    expect(sameQuantityAudit.exactDuplicateExtraCount).toBe(1);
+    expect(sameQuantityAudit.duplicateExtraCount).toBe(0);
+    expect(sameQuantityAudit.exactDuplicateExtraCount).toBe(0);
 
     const firstUploadRow: ServicoSeloItem = {
       ...sameQuantityExcelRow,
@@ -3622,14 +3624,17 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       servicos: [firstUploadRow, sameUploadDuplicate],
       areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
     });
-    expect(sameUploadSummary[0].itens).toHaveLength(2);
-    expect(sameUploadSummary[0].valorFinalCalculadoTotal).toBe(30.68);
+    expect(sameUploadSummary[0].itens).toHaveLength(1);
+    expect(sameUploadSummary[0].valorFinalCalculadoTotal).toBe(15.34);
+    expect(sameUploadSummary[0].duplicatasIgnoradas).toBe(1);
 
     const duplicatedExcelRow = { ...excelDupRow, id: "excel-h11-dup-copy" };
     const exactDuplicateSummary = buildSelosFinancialSummaries({
       servicos: [excelDupRow, duplicatedExcelRow],
       areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
     });
+    expect(exactDuplicateSummary[0].itens).toHaveLength(1);
+    expect(exactDuplicateSummary[0].duplicatasIgnoradas).toBe(1);
     const exactDuplicateAudit = auditSeloOrigemAndDuplicates(exactDuplicateSummary[0]);
     expect(exactDuplicateAudit.exactDuplicateExtraCount).toBe(0);
 
@@ -3643,9 +3648,10 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       areas: [{ id: "a1", nome: "Alto da bica - Passarinho", construtora: "Elite", version: 1 }],
     });
     const repeatedUploadAudit = auditSeloOrigemAndDuplicates(repeatedUploadSummary[0]);
-    expect(repeatedUploadAudit.exactDuplicateExtraCount).toBe(1);
-    expect(repeatedUploadAudit.exactDuplicateGroups[0].count).toBe(2);
-    expect(repeatedUploadAudit.exactDuplicateFinalValue).toBe(74.86);
+    expect(repeatedUploadAudit.exactDuplicateExtraCount).toBe(0);
+    expect(repeatedUploadSummary[0].itens).toHaveLength(1);
+    expect(repeatedUploadSummary[0].duplicatasIgnoradas).toBe(1);
+    expect(repeatedUploadSummary[0].valorFinalCalculadoTotal).toBe(74.86);
 
     const differentQuantityRow = {
       ...excelDupRow,

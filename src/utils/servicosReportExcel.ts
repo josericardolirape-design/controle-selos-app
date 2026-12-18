@@ -215,7 +215,11 @@ export function buildServicosReportWorkbook({
   } else {
     for (const selo of alteredSelos) {
       // Faixa de identificação do Selo
-      const bannerText = `SELO ${selo.numeroSelo}   |   ${selo.localizacao}   |   Poligonal ${selo.poligonal}   |   ${selo.construtora}   |   Proprietário: ${selo.proprietario || "Não informado"}`;
+      const duplicateNote =
+        selo.duplicatasIgnoradas > 0
+          ? `   |   ${selo.duplicatasIgnoradas} linha(s) idêntica(s) ignorada(s)`
+          : "";
+      const bannerText = `SELO ${selo.numeroSelo}   |   ${selo.localizacao}   |   Poligonal ${selo.poligonal}   |   ${selo.construtora}   |   Proprietário: ${selo.proprietario || "Não informado"}${duplicateNote}`;
       compAoa.push([bannerText]);
       compMerges.push({ s: { r: cursor - 1, c: 0 }, e: { r: cursor - 1, c: 12 } });
       compRowsMeta.push({ hpt: 24 });
@@ -244,7 +248,7 @@ export function buildServicosReportWorkbook({
       const itemsMeta: CompItemMeta[] = [];
       const origemAudit = auditSeloOrigemAndDuplicates(selo);
 
-      for (const { item, fin } of selo.itens) {
+      for (const { item, fin, duplicatasIgnoradas = 0 } of selo.itens) {
         const unitForSheet = fin.unitPrice ?? 0;
         const origem = getServicoOrigemInfo(item);
         const duplicateLineKey = buildServicoDuplicateLineKey(
@@ -265,6 +269,10 @@ export function buildServicosReportWorkbook({
                 : "Original";
         const statusTag = `${baseStatus} · ${origem.detail}${
           isDuplicateLine ? " · Serviço e quantidade repetidos em outra origem" : ""
+        }${
+          duplicatasIgnoradas > 0
+            ? ` · ${duplicatasIgnoradas} linha(s) idêntica(s) ignorada(s)`
+            : ""
         }`;
 
         compAoa.push([

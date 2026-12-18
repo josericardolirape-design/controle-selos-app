@@ -38,6 +38,7 @@ export interface RowFinancialBreakdown {
 export interface SeloItemWithFinance {
   item: ServicoSeloItem;
   fin: RowFinancialBreakdown;
+  duplicatasIgnoradas?: number;
 }
 
 export interface SeloOrcamentoDetalhado {
@@ -61,6 +62,8 @@ export interface SeloOrcamentoDetalhado {
   valorFinalCalculadoTotal: number;
   valorColWTotal: number;
   hasValorFinal: boolean;
+  duplicatasIgnoradas: number;
+  valorDuplicadoIgnorado: number;
   teto: number;
   diferencaOriginal: number;
   percentualOriginal: number;
@@ -570,60 +573,116 @@ export function computeRowFinancialBreakdown(
   };
 }
 
-function getExcelImportBatchTimestamp(row: ServicoSeloItem): number | null {
-  if (getServicoOrigemInfo(row).kind !== "excel") return null;
+function getRowRevisionTimestamp(row: ServicoSeloItem): number {
+  const updatedAt = Date.parse(String(row.updated_at || ""));
+  if (Number.isFinite(updatedAt)) return updatedAt;
+
   const match = String(row.logRegistro || "").match(
     /\[(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?\]/,
   );
-  if (!match) return null;
+  if (!match) return 0;
 
   const [, day, month, year, hour = "0", minute = "0"] = match;
   return Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
 }
 
-function findRepeatedExcelImportRows(
+interface DuplicateServiceRows {
+  duplicateIndexes: Set<number>;
+  duplicateInfoByIndex: Map<number, { count: number; valueIgnored: number }>;
+  consolidatedRows: Map<number, ServicoSeloItem>;
+}
+
+function findDuplicateServiceRows(
   servicos: ServicoSeloItem[],
   sealIndex: ReturnType<typeof createCanonicalSealLookupIndex>,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
-): Set<number> {
-  const occurrences = new Map<string, Map<number, number[]>>();
+): DuplicateServiceRows {
+  const groups = new Map<
+    string,
+    Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>
+  >();
 
   servicos.forEach((row, index) => {
-    const batchTimestamp = getExcelImportBatchTimestamp(row);
-    if (batchTimestamp === null) return;
+    if (row._conflict || isRowAppAdded(row)) return;
+    const description = normalizeArea(row.colO?.valorFormatado || "");
+    if (!description) return;
 
-    const origin = getServicoOrigemInfo(row);
     const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
-    const signature = JSON.stringify([
+    const key = JSON.stringify([
       resolveCanonicalServicoSeal(row, sealIndex).key,
-      normalizeArea(origin.label),
+      normalizeArea(row.proprietario || ""),
       normalizeArea(row.colM?.valorFormatado || ""),
-      normalizeArea(row.colO?.valorFormatado || ""),
+      description,
       normalizeArea(fin.unidadeLabel),
       round3(fin.qtdOriginal),
       fin.unitPrice === null ? null : round4(fin.unitPrice),
-      fin.valorOriginal,
-      fin.adicao,
-      fin.supressao,
-      fin.valorFinalCalculado,
+      round2(fin.valorOriginal),
     ]);
-    const batches = occurrences.get(signature) || new Map<number, number[]>();
-    const batchRows = batches.get(batchTimestamp) || [];
-    batchRows.push(index);
-    batches.set(batchTimestamp, batchRows);
-    occurrences.set(signature, batches);
+    const group = groups.get(key) || [];
+    group.push({ index, row, fin });
+    groups.set(key, group);
   });
 
-  const repeatedRows = new Set<number>();
-  for (const batches of occurrences.values()) {
-    if (batches.size <= 1) continue;
-    const latestBatch = Math.max(...batches.keys());
-    for (const [timestamp, indexes] of batches) {
-      if (timestamp === latestBatch) continue;
-      indexes.forEach((index) => repeatedRows.add(index));
-    }
+  const duplicateIndexes = new Set<number>();
+  const duplicateInfoByIndex = new Map<number, { count: number; valueIgnored: number }>();
+  const consolidatedRows = new Map<number, ServicoSeloItem>();
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+
+    const latestExcelTimestamp = (row: ServicoSeloItem) =>
+      getServicoOrigemInfo(row).kind === "excel" ? getRowRevisionTimestamp(row) : 0;
+    group.sort((a, b) => {
+      const aEdited = a.fin.adicao > 0 || a.fin.supressao > 0;
+      const bEdited = b.fin.adicao > 0 || b.fin.supressao > 0;
+      if (aEdited !== bEdited) return aEdited ? -1 : 1;
+      if (Boolean(a.row._pending) !== Boolean(b.row._pending)) {
+        return a.row._pending ? -1 : 1;
+      }
+      const aOrigin = getServicoOrigemInfo(a.row).kind;
+      const bOrigin = getServicoOrigemInfo(b.row).kind;
+      if (aOrigin !== bOrigin) {
+        const rank = { planilha: 0, excel: 1, app: 2 };
+        return rank[aOrigin] - rank[bOrigin];
+      }
+      const timestampDiff = latestExcelTimestamp(b.row) - latestExcelTimestamp(a.row);
+      return timestampDiff || a.index - b.index;
+    });
+
+    const winner = group[0];
+    const adicao = Math.max(...group.map(({ fin }) => fin.adicao));
+    const supressao = Math.max(...group.map(({ fin }) => fin.supressao));
+    const needsEditMarker =
+      (adicao > 0 || supressao > 0) && !hasAppEditLog(winner.row);
+    const consolidatedRow =
+      adicao !== winner.fin.adicao ||
+      supressao !== winner.fin.supressao ||
+      needsEditMarker
+        ? {
+            ...winner.row,
+            adicao,
+            supressao,
+            logRegistro: `${winner.row.logRegistro || ""} | Adição: ${adicao}; Supressão: ${supressao} (consolidado de linhas idênticas)`,
+          }
+        : winner.row;
+    const consolidatedFin = computeRowFinancialBreakdown(
+      consolidatedRow,
+      catalogoUnitPriceMap,
+    );
+    const valueIgnored = round2(
+      group.reduce((sum, item) => sum + item.fin.valorFinalCalculado, 0) -
+        consolidatedFin.valorFinalCalculado,
+    );
+
+    consolidatedRows.set(winner.index, consolidatedRow);
+    duplicateInfoByIndex.set(winner.index, {
+      count: group.length - 1,
+      valueIgnored,
+    });
+    group.slice(1).forEach(({ index }) => duplicateIndexes.add(index));
   }
-  return repeatedRows;
+
+  return { duplicateIndexes, duplicateInfoByIndex, consolidatedRows };
 }
 
 export function buildSelosFinancialSummaries(params: {
@@ -638,7 +697,7 @@ export function buildSelosFinancialSummaries(params: {
     params.areas ?? [],
     params.selosReferencia ?? [],
   );
-  const repeatedExcelImportRows = findRepeatedExcelImportRows(
+  const duplicateRows = findDuplicateServiceRows(
     params.servicos,
     sealIndex,
     params.catalogoUnitPriceMap,
@@ -665,14 +724,17 @@ export function buildSelosFinancialSummaries(params: {
       valorFinalCalculadoTotal: number;
       valorColWTotal: number;
       hasValorFinal: boolean;
+      duplicatasIgnoradas: number;
+      valorDuplicadoIgnorado: number;
       itens: SeloItemWithFinance[];
       itensAlterados: SeloItemWithFinance[];
     }
   >();
 
   for (const [index, row] of params.servicos.entries()) {
-    if (repeatedExcelImportRows.has(index)) continue;
-    const resolved = resolveCanonicalServicoSeal(row, sealIndex);
+    if (duplicateRows.duplicateIndexes.has(index)) continue;
+    const item = duplicateRows.consolidatedRows.get(index) || row;
+    const resolved = resolveCanonicalServicoSeal(item, sealIndex);
     const key = resolved.key;
 
     let entry = map.get(key);
@@ -696,19 +758,32 @@ export function buildSelosFinancialSummaries(params: {
         valorFinalCalculadoTotal: 0,
         valorColWTotal: 0,
         hasValorFinal: false,
+        duplicatasIgnoradas: 0,
+        valorDuplicadoIgnorado: 0,
         itens: [],
         itensAlterados: [],
       };
       map.set(key, entry);
     }
 
-    if (!entry.proprietario && row.proprietario) {
-      entry.proprietario = String(row.proprietario).trim();
+    if (!entry.proprietario && item.proprietario) {
+      entry.proprietario = String(item.proprietario).trim();
     }
 
-    const fin = computeRowFinancialBreakdown(row, params.catalogoUnitPriceMap);
-    const wrapped: SeloItemWithFinance = { item: row, fin };
+    const fin = computeRowFinancialBreakdown(item, params.catalogoUnitPriceMap);
+    const duplicateInfo = duplicateRows.duplicateInfoByIndex.get(index);
+    const wrapped: SeloItemWithFinance = {
+      item,
+      fin,
+      ...(duplicateInfo ? { duplicatasIgnoradas: duplicateInfo.count } : {}),
+    };
     entry.itens.push(wrapped);
+    if (duplicateInfo) {
+      entry.duplicatasIgnoradas += duplicateInfo.count;
+      entry.valorDuplicadoIgnorado = round2(
+        entry.valorDuplicadoIgnorado + duplicateInfo.valueIgnored,
+      );
+    }
 
     if (fin.isAppAdded) {
       entry.qtdItensAdicionadosApp += 1;

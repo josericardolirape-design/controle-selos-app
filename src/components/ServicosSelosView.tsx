@@ -557,6 +557,21 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     [results, catalogoUnitPriceMap, areas, selosCruzadosAba, selosBase],
   );
 
+  const compositionItems = useMemo(
+    () => orcamentoPorSelo.flatMap((selo) => selo.itens.map(({ item }) => item)),
+    [orcamentoPorSelo],
+  );
+
+  const duplicateCountByItem = useMemo(() => {
+    const duplicateCounts = new Map<ServicoSeloItem, number>();
+    for (const selo of orcamentoPorSelo) {
+      for (const { item, duplicatasIgnoradas } of selo.itens) {
+        if (duplicatasIgnoradas) duplicateCounts.set(item, duplicatasIgnoradas);
+      }
+    }
+    return duplicateCounts;
+  }, [orcamentoPorSelo]);
+
   const alteredSearchSelos = useMemo(
     () => orcamentoPorSelo.filter((s) => s.qtdItensAlterados > 0),
     [orcamentoPorSelo],
@@ -717,7 +732,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       }
     >();
 
-    for (const item of results) {
+    for (const item of compositionItems) {
       const rawTipo = String(item.colM?.valorFormatado || "").replace(/\s+/g, " ").trim();
       const tipoLabel = rawTipo && rawTipo !== "—" && rawTipo !== "-" ? rawTipo : "OUTROS SERVIÇOS";
       const tipoKey = normalizeArea(tipoLabel) || "__outros__";
@@ -759,7 +774,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     }
 
     return Array.from(groups.values());
-  }, [results, catalogoUnitPriceMap]);
+  }, [compositionItems, catalogoUnitPriceMap]);
 
   const allGroupsExpanded =
     groupedResults.length > 0 && groupedResults.every((g) => Boolean(expandedTipos[g.tipoKey]));
@@ -2127,7 +2142,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             const hasMixedOrigins =
               origemAudit.planilhaCount > 0 && origemAudit.excelCount > 0;
             const hasDuplicatesOrMixed =
-              hasMixedOrigins || origemAudit.duplicateExtraCount > 0;
+              hasMixedOrigins ||
+              origemAudit.duplicateExtraCount > 0 ||
+              orc.duplicatasIgnoradas > 0;
             return (
               <div
                 className={`rounded-2xl border-2 p-4 shadow-sm space-y-3.5 ${
@@ -2296,9 +2313,20 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                   >
                     <div className="space-y-0.5 min-w-0">
                       <p className="font-bold">
-                        Verificação informativa — não indica erro ({orc.itens.length} linhas de serviço neste selo):
+                        {orc.duplicatasIgnoradas > 0
+                          ? `Composição consolidada — ${orc.duplicatasIgnoradas} linha(s) duplicada(s) ignorada(s) no cálculo (${orc.itens.length} linhas consideradas):`
+                          : `Verificação de origem (${orc.itens.length} linhas de serviço consideradas neste selo):`}
                       </p>
                       <p className="text-[11px] font-mono-tabular">
+                        {orc.duplicatasIgnoradas > 0 && (
+                          <span>
+                            Valor que seria somado em duplicidade:{" "}
+                            {formatCurrencyBRL(orc.valorDuplicadoIgnorado)}
+                          </span>
+                        )}
+                        {orc.duplicatasIgnoradas > 0 &&
+                          (origemAudit.planilhaCount > 0 || origemAudit.excelCount > 0) &&
+                          " · "}
                         {origemAudit.planilhaCount > 0 && (
                           <span>
                             Planilha Google: {origemAudit.planilhaCount} linhas · soma original{" "}
@@ -2323,7 +2351,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         )}
                       </p>
                       <p className="text-[11px]">
-                        {origemAudit.exactDuplicateExtraCount > 0
+                        {orc.duplicatasIgnoradas > 0
+                          ? "Cada linha-base idêntica no mesmo selo é contada uma vez. Adições e supressões das cópias são consolidadas; alterações diferentes não são descartadas."
+                          : origemAudit.exactDuplicateExtraCount > 0
                           ? `${origemAudit.exactDuplicateExtraCount} linha(s) de origens diferentes são iguais em tipo, descrição, quantidade e valores. É apenas um candidato a duplicidade: confira a OS antes de corrigir. Valor dessas linhas: ${formatCurrencyBRL(origemAudit.exactDuplicateFinalValue)}.`
                           : origemAudit.duplicateExtraCount > 0
                             ? "Descrição repetida sozinha não indica duplicidade. O alerta considera também tipo, quantidade e origem; não exclua serviços sem conferir a OS."
@@ -2524,7 +2554,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           )}
 
           {/* Totais de ajuste (visualização Celular — apenas Adição e Supressão) */}
-          {!isDesktop && results.length > 0 && (
+          {!isDesktop && compositionItems.length > 0 && (
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-xl bg-white border border-emerald-200 px-3 py-2.5 shadow-xs">
                 <span className="text-[11px] font-semibold text-emerald-700 block">
@@ -2551,7 +2581,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             </div>
           )}
 
-          {results.length > 0 && (
+          {compositionItems.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-2xl p-3.5 shadow-sm flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <span className="w-9 h-9 rounded-xl bg-violet-50 text-[#5b21b6] flex items-center justify-center shrink-0">
@@ -2582,12 +2612,12 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
           >
             <div>
               <h2 className="text-sm font-bold text-slate-800">
-                {results.length === 0
+                {compositionItems.length === 0
                   ? `Nenhum item encontrado em "${sheetNameFound}"`
-                  : totalEncontrados > results.length
-                    ? `Exibindo ${results.length} de ${totalEncontrados} itens · ${groupedResults.length} grupos`
-                    : `${results.length} ${
-                        results.length === 1 ? "item encontrado" : "itens encontrados"
+                  : totalEncontrados > compositionItems.length
+                    ? `Exibindo ${compositionItems.length} de ${totalEncontrados} itens · ${groupedResults.length} grupos`
+                    : `${compositionItems.length} ${
+                        compositionItems.length === 1 ? "item encontrado" : "itens encontrados"
                       } · ${groupedResults.length} ${
                         groupedResults.length === 1 ? "grupo de serviço" : "grupos de serviço"
                       }`}
@@ -2635,7 +2665,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             )}
           </div>
 
-          {results.length === 0 ? (
+          {compositionItems.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
               <div className="space-y-1.5">
                 <p className="text-sm font-semibold text-slate-800">
@@ -2777,6 +2807,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                             fin.qtdOriginal,
                           );
                           const isDuplicateLine = duplicateLineKeysInResults.has(duplicateLineKey);
+                          const ignoredDuplicateCount = duplicateCountByItem.get(item) || 0;
                           const isConfirmingDelete = Boolean(item.id && confirmDeleteItemId === item.id);
                           const isDeletingThis = Boolean(item.id && deletingItemId === item.id);
 
@@ -2815,6 +2846,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800">
                                       <AlertTriangle className="w-3 h-3" />
                                       <span>Mesmo serviço e quantidade em outra origem</span>
+                                    </span>
+                                  )}
+                                  {ignoredDuplicateCount > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900">
+                                      <Check className="w-3 h-3" />
+                                      <span>
+                                        {ignoredDuplicateCount} linha(s) idêntica(s) ignorada(s)
+                                      </span>
                                     </span>
                                   )}
                                 </div>
@@ -2938,6 +2977,22 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
 
                               {/* Adição, Supressão, Data e Log */}
                               <div className="rounded-xl bg-[#f4f6f5] border border-slate-200/80 p-3 space-y-2">
+                                {(fin.adicao > 0 || fin.supressao > 0) && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {fin.adicao > 0 && (
+                                      <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-bold text-emerald-800">
+                                        ADIÇÃO +{formatNumInputDisplay(fin.adicao)} ·{" "}
+                                        {formatCurrencyBRL(fin.valorAdicao)}
+                                      </span>
+                                    )}
+                                    {fin.supressao > 0 && (
+                                      <span className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-bold text-amber-800">
+                                        SUPRESSÃO -{formatNumInputDisplay(fin.supressao)} ·{" "}
+                                        {formatCurrencyBRL(fin.valorSupressao)}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 <div className="grid grid-cols-2 gap-3 text-xs">
                                   <div>
                                     <span className="text-slate-500 block">{item.adicaoTitulo}</span>
