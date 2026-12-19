@@ -265,6 +265,19 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   const candidateSources =
     params.existingSourcesSnapshot ||
     (await loadExistingActiveFingerprints(supabase)).sources;
+  const existingExcelIdByHash = new Map<string, string>();
+  if (replacePrevExcel) {
+    for (const source of candidateSources) {
+      if (
+        source.id &&
+        source.import_hash &&
+        !isLegacySheetSource(source) &&
+        !isAppAddedSource(source)
+      ) {
+        existingExcelIdByHash.set(String(source.import_hash), String(source.id));
+      }
+    }
+  }
 
   if (replaceLegacy || replacePrevExcel) {
     const existingForUploadedSeals = candidateSources.filter((src) => {
@@ -406,7 +419,11 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     const chunk = workingRows.slice(start, start + chunkSize);
 
     const prepared = chunk.map((row, idx) => {
-      const id = generateUuid();
+      // Reutiliza o ID remoto quando a linha corrigida conserva a identidade/hash.
+      // Isso mantém o cache local alinhado ao registro atualizado no Supabase.
+      const id =
+        (replacePrevExcel ? existingExcelIdByHash.get(row.importHash) : undefined) ||
+        generateUuid();
       const matchedSeloId =
         rowMatchedSeloIds.get(rows[start + idx]) ?? findMatchingSeloId(row, localSelos);
       const dataReg = row.dataVisita || todayStr;
