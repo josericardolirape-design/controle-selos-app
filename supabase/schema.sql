@@ -115,25 +115,23 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_has_admin boolean;
   v_display_name text;
 BEGIN
-  SELECT EXISTS (
-    SELECT 1 FROM public.perfis_usuarios WHERE role = 'administrador'
-  ) INTO v_has_admin;
-
   v_display_name := coalesce(
     nullif(trim(NEW.raw_user_meta_data ->> 'nome'), ''),
     nullif(trim(NEW.raw_user_meta_data ->> 'full_name'), ''),
     split_part(coalesce(NEW.email, 'usuario'), '@', 1)
   );
 
+  -- Segurança: novos cadastros sempre entram como 'operador'.
+  -- Para promover o administrador inicial com segurança, execute manualmente no SQL Editor:
+  -- UPDATE public.perfis_usuarios SET role = 'administrador' WHERE lower(email) = 'seu-email@dominio.com';
   INSERT INTO public.perfis_usuarios (id, email, nome, role, ativo)
   VALUES (
     NEW.id,
     coalesce(NEW.email, ''),
     v_display_name,
-    CASE WHEN NOT v_has_admin THEN 'administrador' ELSE 'operador' END,
+    'operador',
     true
   )
   ON CONFLICT (id) DO UPDATE
@@ -150,7 +148,7 @@ CREATE TRIGGER trg_auth_user_created_profile
   FOR EACH ROW
   EXECUTE FUNCTION public.handle_new_user_profile();
 
--- Garante perfil para usuários já existentes antes da criação do trigger
+-- Garante perfil para usuários já existentes antes da criação do trigger (sem auto-promoção)
 INSERT INTO public.perfis_usuarios (id, email, nome, role, ativo)
 SELECT
   u.id,
@@ -159,12 +157,7 @@ SELECT
     nullif(trim(u.raw_user_meta_data ->> 'nome'), ''),
     split_part(coalesce(u.email, 'usuario'), '@', 1)
   ),
-  CASE
-    WHEN row_number() OVER (ORDER BY u.created_at ASC) = 1
-      AND NOT EXISTS (SELECT 1 FROM public.perfis_usuarios WHERE role = 'administrador')
-    THEN 'administrador'
-    ELSE 'operador'
-  END,
+  'operador',
   true
 FROM auth.users u
 WHERE NOT EXISTS (SELECT 1 FROM public.perfis_usuarios p WHERE p.id = u.id);
@@ -362,6 +355,8 @@ ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS laudo text NOT NULL DEFAULT '';
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS item_numero text NOT NULL DEFAULT '';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS codigo_sinapi text NOT NULL DEFAULT '';
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS import_hash text;
 

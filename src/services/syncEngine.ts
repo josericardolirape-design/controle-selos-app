@@ -184,6 +184,16 @@ export function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSe
     supressaoTitulo: String(raw.supressao_titulo || "Supressão"),
     dataRegistro: String(raw.data_registro || ""),
     logRegistro: String(raw.log_registro || ""),
+    ...(raw.laudo !== undefined ? { laudo: raw.laudo ? String(raw.laudo) : null } : {}),
+    ...(raw.item_numero !== undefined
+      ? { itemNumero: raw.item_numero ? String(raw.item_numero) : null }
+      : {}),
+    ...(raw.codigo_sinapi !== undefined
+      ? { codigoSinapi: raw.codigo_sinapi ? String(raw.codigo_sinapi) : null }
+      : {}),
+    ...(raw.import_hash !== undefined
+      ? { importHash: raw.import_hash ? String(raw.import_hash) : null }
+      : {}),
     version: typeof raw.version === "number" ? raw.version : 1,
     updated_at: raw.updated_at ? String(raw.updated_at) : undefined,
   };
@@ -364,12 +374,24 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           (async () => {
             try {
               return await fetchServicosIncremental(
-                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at",
               );
             } catch {
-              return await fetchServicosIncremental(
-                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
-              );
+              try {
+                return await fetchServicosIncremental(
+                  "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, import_hash, version, updated_at",
+                );
+              } catch {
+                try {
+                  return await fetchServicosIncremental(
+                    "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                  );
+                } catch {
+                  return await fetchServicosIncremental(
+                    "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                  );
+                }
+              }
             }
           })(),
           (async (): Promise<{ gasUrl: string | null; regionMapsJson: string | null }> => {

@@ -99,17 +99,24 @@ export async function loadAndAuditDuplicates(params: {
       const pageSize = 1000;
       let from = 0;
       let includeImportHash = true;
+      let includeCodigoSinapi = true;
       const rawServicos: Record<string, unknown>[] = [];
       while (true) {
         const cols = includeImportHash
-          ? "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, import_hash, version, updated_at"
+          ? includeCodigoSinapi
+            ? "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at"
+            : "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, import_hash, version, updated_at"
           : "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at";
         const { data, error } = await params.supabase
           .from("servicos_selos")
           .select(cols)
           .range(from, from + pageSize - 1);
         if (error) {
-          if (includeImportHash && /import_hash/i.test(error.message)) {
+          if (includeCodigoSinapi && /codigo_sinapi/i.test(error.message)) {
+            includeCodigoSinapi = false;
+            continue;
+          }
+          if (includeImportHash && /import_hash|laudo|item_numero/i.test(error.message)) {
             includeImportHash = false;
             continue;
           }
@@ -128,6 +135,9 @@ export async function loadAndAuditDuplicates(params: {
       servicos = rawServicos.map((raw) => ({
         ...mapServerServicoSeloRow(raw),
         importHash: raw.import_hash ? String(raw.import_hash) : null,
+        laudo: raw.laudo ? String(raw.laudo) : null,
+        itemNumero: raw.item_numero ? String(raw.item_numero) : null,
+        codigoSinapi: raw.codigo_sinapi ? String(raw.codigo_sinapi) : null,
       }));
       source = "supabase";
     } catch (err) {

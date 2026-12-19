@@ -69,6 +69,8 @@ interface ExcelBatchImportTabProps {
   onBusyChange?: (busy: boolean, label?: string) => void;
   onGoToPdfUpload?: () => void;
   onGoToConflictRecovery?: () => void;
+  /** Alinha controles de substituição/exclusão com a política RLS servicos_selos_delete_admin. */
+  isAdmin?: boolean;
 }
 
 export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
@@ -81,6 +83,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   onBusyChange,
   onGoToPdfUpload,
   onGoToConflictRecovery,
+  isAdmin = false,
 }) => {
   const supabase = useMemo(() => getSupabaseClient(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -109,7 +112,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
   const [rawParsedRows, setRawParsedRows] = useState<ExcelParsedServicoRow[]>([]);
   const [existingSources, setExistingSources] = useState<ExistingServicoFingerprintSource[]>([]);
-  const [priorizarExcel, setPriorizarExcel] = useState(true);
+  const [priorizarExcel, setPriorizarExcel] = useState(isAdmin);
   const [substituirExcelAnterior, setSubstituirExcelAnterior] = useState(false);
 
   const [allRows, setAllRows] = useState<ExcelParsedServicoRow[]>([]);
@@ -132,6 +135,13 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   useEffect(() => {
+    if (!isAdmin) {
+      setPriorizarExcel(false);
+      setSubstituirExcelAnterior(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
     if (rawParsedRows.length === 0) {
       setAllRows([]);
       setNovosRows([]);
@@ -140,8 +150,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       return;
     }
     const classified = classifyBatchDuplicates(rawParsedRows, existingSources, {
-      ignoreLegacySheetRows: priorizarExcel,
-      replaceExistingExcelOnUploadedSeals: substituirExcelAnterior,
+      ignoreLegacySheetRows: isAdmin && priorizarExcel,
+      replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
       knownAreaNames: areas.map((a) => a.nome),
     });
     setAllRows(classified.rows);
@@ -150,7 +160,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setDupLoteRows(classified.duplicadosLote);
     setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
     setPreviewPage(1);
-  }, [areas, existingSources, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
+  }, [areas, existingSources, isAdmin, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
 
   const [rnl2BusyState, setRnl2BusyState] = useState<{ busy: boolean; label?: string }>({
     busy: false,
@@ -321,8 +331,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
 
       if (autoSyncOnDrop) {
         const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
-          ignoreLegacySheetRows: priorizarExcel,
-          replaceExistingExcelOnUploadedSeals: substituirExcelAnterior,
+          ignoreLegacySheetRows: isAdmin && priorizarExcel,
+          replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
           knownAreaNames: areas.map((a) => a.nome),
         });
 
@@ -338,8 +348,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               rows: classified.novos,
               responsavel,
               selosReferencia: effectiveSelosRef,
-              replaceLegacySheetRowsForUploadedSeals: priorizarExcel,
-              replaceExistingExcelRowsForUploadedSeals: substituirExcelAnterior,
+              replaceLegacySheetRowsForUploadedSeals: isAdmin && priorizarExcel,
+              replaceExistingExcelRowsForUploadedSeals: isAdmin && substituirExcelAnterior,
               existingSourcesSnapshot: existing.sources,
               onProgress: ({ sent, total }) => {
                 const pct = 81 + Math.round((sent / Math.max(1, total)) * 15);
@@ -391,6 +401,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     [
       areas,
       autoSyncOnDrop,
+      isAdmin,
       isOnline,
       onBatchSyncComplete,
       priorizarExcel,
@@ -520,8 +531,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         rows: novosRows,
         responsavel,
         selosReferencia,
-        replaceLegacySheetRowsForUploadedSeals: priorizarExcel,
-        replaceExistingExcelRowsForUploadedSeals: substituirExcelAnterior,
+        replaceLegacySheetRowsForUploadedSeals: isAdmin && priorizarExcel,
+        replaceExistingExcelRowsForUploadedSeals: isAdmin && substituirExcelAnterior,
         existingSourcesSnapshot: existingSources,
         onProgress: ({ sent, total }) => {
           const pct = Math.min(95, Math.round((sent / Math.max(1, total)) * 95));
@@ -1100,9 +1111,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={priorizarExcel}
-                onChange={(e) => setPriorizarExcel(e.target.checked)}
-                disabled={phase === "syncing" || phase === "done"}
+                checked={isAdmin && priorizarExcel}
+                onChange={(e) => setPriorizarExcel(isAdmin && e.target.checked)}
+                disabled={!isAdmin || phase === "syncing" || phase === "done"}
                 className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
@@ -1115,16 +1126,21 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={substituirExcelAnterior}
-                onChange={(e) => setSubstituirExcelAnterior(e.target.checked)}
-                disabled={phase === "syncing" || phase === "done"}
+                checked={isAdmin && substituirExcelAnterior}
+                onChange={(e) => setSubstituirExcelAnterior(isAdmin && e.target.checked)}
+                disabled={!isAdmin || phase === "syncing" || phase === "done"}
                 className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
                 Substituir também itens de <strong>Excel enviados anteriormente</strong> para estes
-                mesmos selos (use quando estiver reenviando uma planilha corrigida).
+                mesmos selos (grava e valida os novos antes de remover os antigos).
               </span>
             </label>
+            {!isAdmin && (
+              <p className="text-[11px] text-amber-800 font-medium">
+                Substituição/exclusão de registros anteriores exige perfil de administrador no Supabase.
+              </p>
+            )}
           </div>
 
           {totalDuplicados > 0 && (

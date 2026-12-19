@@ -101,18 +101,32 @@ export async function loadExistingActiveFingerprints(
       const pageSize = 1000;
       let from = 0;
       let includeImportHash = true;
+      let includeExtendedMeta = true;
+      let includeCodigoSinapi = true;
 
       while (true) {
-        const selectCols = includeImportHash
-          ? "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, import_hash, version"
-          : "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro, version";
+        const selectParts = [
+          "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro",
+        ];
+        if (includeExtendedMeta) selectParts.push("laudo, item_numero");
+        if (includeCodigoSinapi) selectParts.push("codigo_sinapi");
+        if (includeImportHash) selectParts.push("import_hash");
+        selectParts.push("version");
 
         const { data, error } = await supabase
           .from("servicos_selos")
-          .select(selectCols)
+          .select(selectParts.join(", "))
           .range(from, from + pageSize - 1);
 
         if (error) {
+          if (includeCodigoSinapi && /codigo_sinapi/i.test(error.message)) {
+            includeCodigoSinapi = false;
+            continue;
+          }
+          if (includeExtendedMeta && /laudo|item_numero/i.test(error.message)) {
+            includeExtendedMeta = false;
+            continue;
+          }
           if (includeImportHash && /import_hash/i.test(error.message)) {
             includeImportHash = false;
             continue;
@@ -349,20 +363,44 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         const bySealList =
           availableNewRowsBySealAndDesc.get(`${normalizeSeal(oldSeloNum)}::${descNorm}`) || [];
 
+        const oldLaudoNorm = normalizeText(String(oldRow.laudo || ""));
+        const oldItemNorm = normalizeText(String(oldRow.item_numero || ""));
+        const oldSinapiNorm = normalizeText(String(oldRow.codigo_sinapi || ""));
+        const hasOldIdentity = Boolean(oldLaudoNorm || oldItemNorm || oldSinapiNorm);
+
+        const matchesOldLocation = (c: ExcelParsedServicoRow) => {
+          const cPolyCore =
+            extractPolyCore(c.poligonalTratada) || normalizeText(c.poligonalTratada);
+          if (oldPolyCore && cPolyCore && oldPolyCore !== cPolyCore) return false;
+          return (
+            matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.localizacaoTratada) ||
+            (c.nucleo
+              ? matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.nucleo)
+              : false)
+          );
+        };
+
+        const matchesOldIdentity = (c: ExcelParsedServicoRow) => {
+          if (!hasOldIdentity) return false;
+          if (oldLaudoNorm && normalizeText(c.laudo || "") !== oldLaudoNorm) return false;
+          if (oldItemNorm && normalizeText(c.itemNumero || "") !== oldItemNorm) return false;
+          if (oldSinapiNorm && normalizeText(c.codigoSinapi || "") !== oldSinapiNorm) return false;
+          return true;
+        };
+
         const targetNew =
+          bySeloIdList.find(
+            (c) => c.adicao === 0 && c.supressao === 0 && matchesOldIdentity(c),
+          ) ||
+          bySealList.find(
+            (c) =>
+              c.adicao === 0 &&
+              c.supressao === 0 &&
+              matchesOldLocation(c) &&
+              matchesOldIdentity(c),
+          ) ||
           bySeloIdList.find((c) => c.adicao === 0 && c.supressao === 0) ||
-          bySealList.find((c) => {
-            if (c.adicao !== 0 || c.supressao !== 0) return false;
-            const cPolyCore =
-              extractPolyCore(c.poligonalTratada) || normalizeText(c.poligonalTratada);
-            if (oldPolyCore && cPolyCore && oldPolyCore !== cPolyCore) return false;
-            return (
-              matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.localizacaoTratada) ||
-              (c.nucleo
-                ? matchLocFlexible(String(oldRow.localizacao_tratada || ""), c.nucleo)
-                : false)
-            );
-          });
+          bySealList.find((c) => c.adicao === 0 && c.supressao === 0 && matchesOldLocation(c));
 
         if (!targetNew) {
           // Serviço antigo teve medição em campo e não aparece no novo Excel: mantemos para não perder histórico de campo
@@ -413,6 +451,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let lastErrorMessage: string | undefined;
 
   let supportsExtendedCols = true;
+  let supportsSinapiCol = true;
   let supportsColW = true;
 
   for (let start = 0; start < workingRows.length; start += chunkSize) {
@@ -486,17 +525,18 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     let insertedIds: Set<string> | null = null;
     let chunkError: string | null = null;
 
-    for (let attempt = 0; attempt < 3 && !insertedIds && !chunkError; attempt += 1) {
+    for (let attempt = 0; attempt < 4 && !insertedIds && !chunkError; attempt += 1) {
       const payloadList = prepared.map((p) => {
         const base = supportsColW ? p.withColW : p.basePayload;
-        const withHash = { ...base, import_hash: p.row.importHash };
-        return supportsExtendedCols
-          ? {
-              ...withHash,
-              laudo: p.row.laudo,
-              item_numero: p.row.itemNumero,
-            }
-          : withHash;
+        const withHash: Record<string, unknown> = { ...base, import_hash: p.row.importHash };
+        if (supportsExtendedCols) {
+          withHash.laudo = p.row.laudo;
+          withHash.item_numero = p.row.itemNumero;
+        }
+        if (supportsSinapiCol) {
+          withHash.codigo_sinapi = p.row.codigoSinapi;
+        }
+        return withHash;
       });
       const { data, error } = await supabase
         .from("servicos_selos")
@@ -516,6 +556,8 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       if (/import_hash|on conflict|constraint/i.test(error.message)) {
         chunkError =
           "Importação cancelada: import_hash precisa existir e ter um índice único (UNIQUE) sem cláusula WHERE. Índices parciais não são compatíveis com o upsert idempotente. Execute a definição atual de supabase/schema.sql no Supabase e tente novamente.";
+      } else if (supportsSinapiCol && /codigo_sinapi/i.test(error.message)) {
+        supportsSinapiCol = false;
       } else if (supportsExtendedCols && /laudo|item_numero/i.test(error.message)) {
         supportsExtendedCols = false;
       } else if (supportsColW && /col_w_|valor_final/i.test(error.message)) {

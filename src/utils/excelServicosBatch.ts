@@ -77,6 +77,9 @@ export interface ExistingServicoFingerprintSource {
   supressao?: number | null;
   data_registro?: string | null;
   log_registro?: string | null;
+  laudo?: string | null;
+  item_numero?: string | null;
+  codigo_sinapi?: string | null;
   import_hash?: string | null;
   version?: number | null;
 }
@@ -477,7 +480,7 @@ export function buildServicoBaseKey(
     selo: string;
     tipoServico: string;
     servico: string;
-    quantidade: number | null;
+    quantidade?: number | null;
   },
   knownAreaNames?: string[],
 ): string {
@@ -490,6 +493,41 @@ export function buildServicoBaseKey(
   // Quantidade é um atributo revisável do serviço, não sua identidade.
   // Assim, uma planilha corrigida (ex.: 10 -> 12 unidades) encontra o mesmo item.
   return [locNorm, polyNorm, seloNorm, tipoNorm, servNorm].join("|");
+}
+
+export function buildServicoIdentitySuffix(params: {
+  laudo?: string | null;
+  itemNumero?: string | null;
+  codigoSinapi?: string | null;
+}): string {
+  const laudoNorm = normalizeText(String(params.laudo || ""));
+  const itemNorm = normalizeText(String(params.itemNumero || ""));
+  const sinapiNorm = normalizeText(String(params.codigoSinapi || ""));
+  if (!laudoNorm && !itemNorm && !sinapiNorm) return "";
+  return `|l:${laudoNorm}|i:${itemNorm}|s:${sinapiNorm}`;
+}
+
+export function buildServicoExtendedIdentityKey(
+  params: {
+    localizacao: string;
+    poligonal: string;
+    selo: string;
+    tipoServico: string;
+    servico: string;
+    laudo?: string | null;
+    itemNumero?: string | null;
+    codigoSinapi?: string | null;
+  },
+  knownAreaNames?: string[],
+): string {
+  return (
+    buildServicoBaseKey(params, knownAreaNames) +
+    buildServicoIdentitySuffix({
+      laudo: params.laudo,
+      itemNumero: params.itemNumero,
+      codigoSinapi: params.codigoSinapi,
+    })
+  );
 }
 
 function extractQuantityFromExistingSource(row: ExistingServicoFingerprintSource): number | null {
@@ -525,6 +563,28 @@ export function extractBaseKeyFromExistingRow(
       tipoServico: String(row.col_m_valor || ""),
       servico: String(row.col_o_valor || ""),
       quantidade: extractQuantityFromExistingSource(row),
+    },
+    knownAreaNames,
+  );
+}
+
+export function extractExtendedIdentityKeyFromExistingRow(
+  row: ExistingServicoFingerprintSource,
+  knownAreaNames?: string[],
+): string {
+  const seloMerged =
+    String(row.selo_concatenado || "").trim() ||
+    `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
+  return buildServicoExtendedIdentityKey(
+    {
+      localizacao: String(row.localizacao_tratada || ""),
+      poligonal: String(row.poligonal_tratada || ""),
+      selo: seloMerged,
+      tipoServico: String(row.col_m_valor || ""),
+      servico: String(row.col_o_valor || ""),
+      laudo: row.laudo,
+      itemNumero: row.item_numero,
+      codigoSinapi: row.codigo_sinapi,
     },
     knownAreaNames,
   );
@@ -748,9 +808,14 @@ export function parseServicosRowsFromMatrix(
       },
       knownAreaNames,
     );
+    const identityKey = `${baseKey}${buildServicoIdentitySuffix({
+      laudo,
+      itemNumero,
+      codigoSinapi,
+    })}`;
 
-    const nextOcc = (fileOccurrenceCounters.get(baseKey) ?? 0) + 1;
-    fileOccurrenceCounters.set(baseKey, nextOcc);
+    const nextOcc = (fileOccurrenceCounters.get(identityKey) ?? 0) + 1;
+    fileOccurrenceCounters.set(identityKey, nextOcc);
 
     rows.push({
       sourceFile,
@@ -784,7 +849,7 @@ export function parseServicosRowsFromMatrix(
       logAlteracao,
       baseKey,
       fileOccurrenceIndex: nextOcc,
-      importHash: `${baseKey}#${nextOcc}`,
+      importHash: `${identityKey}#${nextOcc}`,
       duplicateStatus: "novo",
     });
   }
@@ -828,8 +893,18 @@ export function classifyBatchDuplicates(
     }
   }
 
-  const existingCounts = new Map<string, number>();
+  const existingIdentityCounts = new Map<string, number>();
+  const existingNoSinapiCounts = new Map<string, number>();
+  const existingLegacyBaseCounts = new Map<string, number>();
+  const existingQtyByKey = new Map<string, number[]>();
   const existingHashes = new Set<string>();
+
+  const pushQty = (key: string, qty: number | null) => {
+    if (qty === null || !Number.isFinite(qty)) return;
+    const list = existingQtyByKey.get(key) || [];
+    list.push(round3(qty));
+    existingQtyByKey.set(key, list);
+  };
 
   for (const row of existingRows) {
     if (ignoreLegacy && isLegacySheetSource(row)) {
@@ -872,12 +947,35 @@ export function classifyBatchDuplicates(
       existingHashes.add(String(row.import_hash));
     }
     const baseKey = extractBaseKeyFromExistingRow(row, knownAreaNames);
-    existingCounts.set(baseKey, (existingCounts.get(baseKey) ?? 0) + 1);
+    const hasLaudo = normalizeText(String(row.laudo || "")) !== "";
+    const hasItem = normalizeText(String(row.item_numero || "")) !== "";
+    const hasSinapi = normalizeText(String(row.codigo_sinapi || "")) !== "";
+    const existingQty = extractQuantityFromExistingSource(row);
+
+    if (hasLaudo || hasItem || hasSinapi) {
+      const identityKey = extractExtendedIdentityKeyFromExistingRow(row, knownAreaNames);
+      existingIdentityCounts.set(identityKey, (existingIdentityCounts.get(identityKey) ?? 0) + 1);
+      pushQty(identityKey, existingQty);
+      if ((hasLaudo || hasItem) && !hasSinapi) {
+        const noSinapiKey = `${baseKey}${buildServicoIdentitySuffix({
+          laudo: row.laudo,
+          itemNumero: row.item_numero,
+          codigoSinapi: "",
+        })}`;
+        existingNoSinapiCounts.set(noSinapiKey, (existingNoSinapiCounts.get(noSinapiKey) ?? 0) + 1);
+        pushQty(noSinapiKey, existingQty);
+      }
+    } else {
+      existingLegacyBaseCounts.set(baseKey, (existingLegacyBaseCounts.get(baseKey) ?? 0) + 1);
+      pushQty(baseKey, existingQty);
+    }
   }
 
   // Rastreia chaves já processadas em arquivos anteriores dentro do mesmo lote
   const seenFileLocalByFile = new Set<string>();
   const fileCounterMap = new Map<string, Map<string, number>>();
+  const fileNoSinapiCounterMap = new Map<string, Map<string, number>>();
+  const fileBaseCounterMap = new Map<string, Map<string, number>>();
 
   const classified: ExcelParsedServicoRow[] = [];
   const novos: ExcelParsedServicoRow[] = [];
@@ -896,28 +994,85 @@ export function classifyBatchDuplicates(
       },
       knownAreaNames,
     );
+    const identitySuffix = buildServicoIdentitySuffix({
+      laudo: row.laudo,
+      itemNumero: row.itemNumero,
+      codigoSinapi: row.codigoSinapi,
+    });
+    const effectiveIdentityKey = `${effectiveBaseKey}${identitySuffix}`;
+    const effectiveNoSinapiKey =
+      row.laudo || row.itemNumero
+        ? `${effectiveBaseKey}${buildServicoIdentitySuffix({
+            laudo: row.laudo,
+            itemNumero: row.itemNumero,
+            codigoSinapi: "",
+          })}`
+        : "";
+
     let perFileCounters = fileCounterMap.get(row.sourceFile);
     if (!perFileCounters) {
       perFileCounters = new Map<string, number>();
       fileCounterMap.set(row.sourceFile, perFileCounters);
     }
-    const occInFile = (perFileCounters.get(effectiveBaseKey) ?? 0) + 1;
-    perFileCounters.set(effectiveBaseKey, occInFile);
+    const occInFile = (perFileCounters.get(effectiveIdentityKey) ?? 0) + 1;
+    perFileCounters.set(effectiveIdentityKey, occInFile);
 
-    const existingCount = existingCounts.get(effectiveBaseKey) ?? 0;
-    const candidateHash = `${effectiveBaseKey}#${occInFile}`;
+    let perFileBaseCounters = fileBaseCounterMap.get(row.sourceFile);
+    if (!perFileBaseCounters) {
+      perFileBaseCounters = new Map<string, number>();
+      fileBaseCounterMap.set(row.sourceFile, perFileBaseCounters);
+    }
+    const occInBase = (perFileBaseCounters.get(effectiveBaseKey) ?? 0) + 1;
+    perFileBaseCounters.set(effectiveBaseKey, occInBase);
 
-    if (
+    let occInNoSinapi = 0;
+    if (effectiveNoSinapiKey) {
+      let perFileNoSinapi = fileNoSinapiCounterMap.get(row.sourceFile);
+      if (!perFileNoSinapi) {
+        perFileNoSinapi = new Map<string, number>();
+        fileNoSinapiCounterMap.set(row.sourceFile, perFileNoSinapi);
+      }
+      occInNoSinapi = (perFileNoSinapi.get(effectiveNoSinapiKey) ?? 0) + 1;
+      perFileNoSinapi.set(effectiveNoSinapiKey, occInNoSinapi);
+    }
+
+    const existingIdentityCount = existingIdentityCounts.get(effectiveIdentityKey) ?? 0;
+    const existingNoSinapiCount = effectiveNoSinapiKey
+      ? existingNoSinapiCounts.get(effectiveNoSinapiKey) ?? 0
+      : 0;
+    const existingLegacyBaseCount = existingLegacyBaseCounts.get(effectiveBaseKey) ?? 0;
+
+    const candidateHash = `${effectiveIdentityKey}#${occInFile}`;
+    const matchedByIdentity = occInFile <= existingIdentityCount;
+    const matchedByNoSinapi = effectiveNoSinapiKey !== "" && occInNoSinapi <= existingNoSinapiCount;
+    const matchedByLegacyBase = occInBase <= existingLegacyBaseCount;
+    const matchedByHash =
       existingHashes.has(candidateHash) ||
-      (row.importHash && existingHashes.has(row.importHash)) ||
-      occInFile <= existingCount
-    ) {
+      Boolean(row.importHash && existingHashes.has(row.importHash));
+
+    if (matchedByHash || matchedByIdentity || matchedByNoSinapi || matchedByLegacyBase) {
+      const incomingQty = round3(row.quantidade);
+      const qtyPool = matchedByIdentity
+        ? existingQtyByKey.get(effectiveIdentityKey)
+        : matchedByNoSinapi
+          ? existingQtyByKey.get(effectiveNoSinapiKey)
+          : matchedByLegacyBase
+            ? existingQtyByKey.get(effectiveBaseKey)
+            : existingQtyByKey.get(effectiveIdentityKey) ||
+              existingQtyByKey.get(effectiveBaseKey);
+      const differingQty = qtyPool?.find((q) => Math.abs(q - incomingQty) > 0.0005);
+      const duplicateReason =
+        differingQty !== undefined
+          ? `Serviço já ativo com quantidade diferente (${formatNumberBR(differingQty, 3)} vs ${formatNumberBR(incomingQty, 3)}). Ative a substituição de Excel anterior para atualizar sem acumular.`
+          : "Já ativo no aplicativo/Supabase";
+
       const updated: ExcelParsedServicoRow = {
         ...row,
+        baseKey: effectiveBaseKey,
         fileOccurrenceIndex: occInFile,
         importHash: candidateHash,
         duplicateStatus: "duplicado_banco",
-        duplicateReason: "Já ativo no aplicativo/Supabase",
+        duplicateReason,
       };
       classified.push(updated);
       duplicadosBanco.push(updated);
@@ -927,6 +1082,7 @@ export function classifyBatchDuplicates(
     if (seenFileLocalByFile.has(candidateHash)) {
       const updated: ExcelParsedServicoRow = {
         ...row,
+        baseKey: effectiveBaseKey,
         fileOccurrenceIndex: occInFile,
         importHash: candidateHash,
         duplicateStatus: "duplicado_lote",
@@ -940,6 +1096,7 @@ export function classifyBatchDuplicates(
     seenFileLocalByFile.add(candidateHash);
     const updated: ExcelParsedServicoRow = {
       ...row,
+      baseKey: effectiveBaseKey,
       fileOccurrenceIndex: occInFile,
       importHash: candidateHash,
       duplicateStatus: "novo",

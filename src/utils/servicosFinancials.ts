@@ -3,7 +3,10 @@ import {
   parseMoneyValue,
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
-import { parseFlexibleExcelNumber } from "./excelServicosBatch";
+import {
+  buildServicoIdentitySuffix,
+  parseFlexibleExcelNumber,
+} from "./excelServicosBatch";
 import {
   createCanonicalSealLookupIndex,
   deriveUnitPriceFromRow,
@@ -212,11 +215,18 @@ export function buildServicoDuplicateLineKey(
   tipo: string,
   descricao: string,
   quantidade: number,
+  identity?: {
+    laudo?: string | null;
+    itemNumero?: string | null;
+    codigoSinapi?: string | null;
+  },
 ): string {
+  const suffix = identity ? buildServicoIdentitySuffix(identity) : "";
   return JSON.stringify([
     normalizeArea(tipo),
     normalizeArea(descricao),
     round3(quantidade).toFixed(3),
+    suffix,
   ]);
 }
 
@@ -258,13 +268,23 @@ export function auditSeloOrigemAndDuplicates(
     const descricao = String(item.colO?.valorFormatado || "").trim();
     if (descNorm) {
       const sourceKey = getServicoAuditSourceKey(item);
-      const lineKey = buildServicoDuplicateLineKey(tipo, descricao, fin.qtdOriginal);
+      const identitySuffix = buildServicoIdentitySuffix({
+        laudo: item.laudo,
+        itemNumero: item.itemNumero,
+        codigoSinapi: item.codigoSinapi,
+      });
+      const lineKey = buildServicoDuplicateLineKey(tipo, descricao, fin.qtdOriginal, {
+        laudo: item.laudo,
+        itemNumero: item.itemNumero,
+        codigoSinapi: item.codigoSinapi,
+      });
       const lineCounts = lineGroups.get(lineKey) || new Map<string, number>();
       lineCounts.set(sourceKey, (lineCounts.get(sourceKey) ?? 0) + 1);
       lineGroups.set(lineKey, lineCounts);
       const fingerprint = JSON.stringify([
         normalizeArea(tipo),
         descNorm,
+        identitySuffix,
         round3(fin.qtdOriginal),
         fin.unitPrice === null ? null : round4(fin.unitPrice),
         round2(fin.valorOriginal),
@@ -615,11 +635,17 @@ function findDuplicateServiceRows(
     if (!description) return;
 
     const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
+    const identitySuffix = buildServicoIdentitySuffix({
+      laudo: row.laudo,
+      itemNumero: row.itemNumero,
+      codigoSinapi: row.codigoSinapi,
+    });
     const key = JSON.stringify([
       resolveCanonicalServicoSeal(row, sealIndex).key,
       normalizeArea(row.proprietario || ""),
       normalizeArea(row.colM?.valorFormatado || ""),
       description,
+      identitySuffix,
       normalizeArea(fin.unidadeLabel),
       round3(fin.qtdOriginal),
       fin.unitPrice === null ? null : round4(fin.unitPrice),
@@ -657,19 +683,46 @@ function findDuplicateServiceRows(
     });
 
     const winner = group[0];
-    const adicao = Math.max(...group.map(({ fin }) => fin.adicao));
-    const supressao = Math.max(...group.map(({ fin }) => fin.supressao));
+    let mergedAdicao = winner.fin.adicao;
+    let mergedSupressao = winner.fin.supressao;
+    const absorbed: Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }> = [];
+
+    for (const candidate of group.slice(1)) {
+      const adicaoConflict =
+        candidate.fin.adicao > 0 &&
+        mergedAdicao > 0 &&
+        Math.abs(candidate.fin.adicao - mergedAdicao) > 0.0005;
+      const supressaoConflict =
+        candidate.fin.supressao > 0 &&
+        mergedSupressao > 0 &&
+        Math.abs(candidate.fin.supressao - mergedSupressao) > 0.0005;
+      // Não descarta edições independentes conflitantes com Math.max:
+      // linhas com adições ou supressões não-zero divergentes permanecem separadas para revisão.
+      if (adicaoConflict || supressaoConflict) {
+        continue;
+      }
+      if (candidate.fin.adicao > 0 && mergedAdicao === 0) {
+        mergedAdicao = candidate.fin.adicao;
+      }
+      if (candidate.fin.supressao > 0 && mergedSupressao === 0) {
+        mergedSupressao = candidate.fin.supressao;
+      }
+      absorbed.push(candidate);
+    }
+
+    if (absorbed.length === 0) continue;
+
     const needsEditMarker =
-      (adicao > 0 || supressao > 0) && !hasAppEditLog(winner.row);
+      (mergedAdicao > 0 || mergedSupressao > 0) && !hasAppEditLog(winner.row);
     const consolidatedRow =
-      adicao !== winner.fin.adicao ||
-      supressao !== winner.fin.supressao ||
+      mergedAdicao !== winner.fin.adicao ||
+      mergedSupressao !== winner.fin.supressao ||
       needsEditMarker
         ? {
             ...winner.row,
-            adicao,
-            supressao,
-            logRegistro: `${winner.row.logRegistro || ""} | Adição: ${adicao}; Supressão: ${supressao} (consolidado de linhas idênticas)`,
+            adicao: mergedAdicao,
+            supressao: mergedSupressao,
+            logRegistro: `${winner.row.logRegistro || ""} | Adição: ${mergedAdicao}; Supressão: ${mergedSupressao} (consolidado de linhas idênticas)`,
           }
         : winner.row;
     const consolidatedFin = computeRowFinancialBreakdown(
@@ -677,16 +730,17 @@ function findDuplicateServiceRows(
       catalogoUnitPriceMap,
     );
     const valueIgnored = round2(
-      group.reduce((sum, item) => sum + item.fin.valorFinalCalculado, 0) -
+      winner.fin.valorFinalCalculado +
+        absorbed.reduce((sum, item) => sum + item.fin.valorFinalCalculado, 0) -
         consolidatedFin.valorFinalCalculado,
     );
 
     consolidatedRows.set(winner.index, consolidatedRow);
     duplicateInfoByIndex.set(winner.index, {
-      count: group.length - 1,
+      count: absorbed.length,
       valueIgnored,
     });
-    group.slice(1).forEach(({ index }) => duplicateIndexes.add(index));
+    absorbed.forEach(({ index }) => duplicateIndexes.add(index));
   }
 
   return { duplicateIndexes, duplicateInfoByIndex, consolidatedRows };

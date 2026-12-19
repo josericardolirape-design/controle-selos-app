@@ -1,4 +1,5 @@
 // @vitest-environment node
+import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import {
@@ -614,5 +615,226 @@ describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
 
     expect(audit.duplicateGroups).toHaveLength(1);
     expect(audit.duplicateGroups[0].duplicates).toHaveLength(1);
+  });
+
+  it("evita acumulação quando apenas a quantidade muda no Excel revisado e diferencia itens por item/laudo/SINAPI", () => {
+    const knownAreas = ["Alto da bica - Passarinho"];
+    const existingRow: ExistingServicoFingerprintSource = {
+      id: "old-qty-10",
+      legacy_row_number: 0,
+      localizacao_tratada: "Alto da bica - Passarinho",
+      poligonal_tratada: "2",
+      selo_concatenado: "H6",
+      coluna_i: "H",
+      coluna_j: "6",
+      col_m_valor: "FACHADA",
+      col_o_valor: "Pintura acrílica",
+      col_p_titulo: "Unidade medida",
+      col_p_valor: "m2",
+      col_q_titulo: "Quantidade",
+      col_q_valor: "10",
+      proprietario_coluna: "C",
+      import_hash: null,
+    };
+
+    const revisedQty12: ExcelParsedServicoRow = {
+      sourceFile: "revisado.xlsx",
+      sourceRow: 2,
+      laudo: "100",
+      dataVisita: "10/12/2026",
+      titular: "Ana Clara",
+      cpf: "11122233344",
+      municipio: "RECIFE",
+      nucleo: "Alto da bica - Passarinho",
+      colunaG: "2 - Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      setor: "1",
+      quadra: "H",
+      unidade: "6",
+      seloConcatenado: "H6",
+      lote: "2",
+      itemNumero: "1.1",
+      tipoServico: "FACHADA",
+      codigoSinapi: "88489",
+      servico: "Pintura acrílica",
+      unidadeMedida: "m2",
+      quantidade: 12,
+      precoUnitario: 100,
+      valorTotal: 1200,
+      adicao: 0,
+      supressao: 0,
+      saldo: 12,
+      valorFinal: 1200,
+      logAlteracao: "",
+      baseKey: "",
+      fileOccurrenceIndex: 1,
+      importHash: "",
+      duplicateStatus: "novo",
+    };
+
+    // Sem substituição ativada, não acumula (10 + 12) como novo serviço
+    const blocked = classifyBatchDuplicates([revisedQty12], [existingRow], {
+      knownAreaNames: knownAreas,
+      replaceExistingExcelOnUploadedSeals: false,
+    });
+    expect(blocked.novos).toHaveLength(0);
+    expect(blocked.duplicadosBanco).toHaveLength(1);
+    expect(blocked.duplicadosBanco[0].duplicateReason).toMatch(/quantidade diferente/i);
+
+    // Dois itens legítimos com a mesma descrição mas itemNumero/SINAPI diferentes permanecem separados
+    const secondDistinctItem: ExcelParsedServicoRow = {
+      ...revisedQty12,
+      sourceRow: 3,
+      itemNumero: "1.2",
+      codigoSinapi: "99999",
+    };
+    const distinctInBatch = classifyBatchDuplicates([revisedQty12, secondDistinctItem], [], {
+      knownAreaNames: knownAreas,
+    });
+    expect(distinctInBatch.novos).toHaveLength(2);
+    expect(distinctInBatch.duplicadosLote).toHaveLength(0);
+
+    // buildServicosDedupPlan também preserva itens com laudo/item diferentes
+    const dedupPlan = buildServicosDedupPlan({
+      servicos: [
+        makeServicoRow({
+          id: "d-1",
+          desc: "Pintura acrílica",
+          qtd: 10,
+          laudo: "100",
+          itemNumero: "1.1",
+          codigoSinapi: "88489",
+        }),
+        makeServicoRow({
+          id: "d-2",
+          desc: "Pintura acrílica",
+          qtd: 10,
+          laudo: "100",
+          itemNumero: "1.2",
+          codigoSinapi: "99999",
+        }),
+      ],
+      areas,
+      selosReferencia: selos,
+    });
+    expect(dedupPlan.duplicateRowsToDelete).toBe(0);
+  });
+
+  it("não exclui registros antigos quando o upsert falha durante a substituição Excel e reutiliza o ID no mesmo hash", async () => {
+    const { syncVerifiedExcelRowsToSupabase } = await import("../services/excelBatchSync");
+    const baseRow: ExcelParsedServicoRow = {
+      sourceFile: "revisado.xlsx",
+      sourceRow: 2,
+      laudo: "100",
+      dataVisita: "10/12/2026",
+      titular: "Ana Clara",
+      cpf: "11122233344",
+      municipio: "RECIFE",
+      nucleo: "Alto da bica - Passarinho",
+      colunaG: "2 - Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      setor: "1",
+      quadra: "H",
+      unidade: "6",
+      seloConcatenado: "H6",
+      lote: "2",
+      itemNumero: "1.1",
+      tipoServico: "FACHADA",
+      codigoSinapi: "88489",
+      servico: "Pintura acrílica",
+      unidadeMedida: "m2",
+      quantidade: 12,
+      precoUnitario: 100,
+      valorTotal: 1200,
+      adicao: 0,
+      supressao: 0,
+      saldo: 12,
+      valorFinal: 1200,
+      logAlteracao: "",
+      baseKey: "alto da bica passarinho|2|h6|fachada|pintura acrilica",
+      fileOccurrenceIndex: 1,
+      importHash: "alto da bica passarinho|2|h6|fachada|pintura acrilica|l:100|i:1.1|s:88489#1",
+      duplicateStatus: "novo",
+    };
+    const oldExcel: ExistingServicoFingerprintSource = {
+      id: "old-excel-1",
+      legacy_row_number: null,
+      localizacao_tratada: "Alto da bica - Passarinho",
+      poligonal_tratada: "2",
+      selo_concatenado: "H6",
+      coluna_i: "H",
+      coluna_j: "6",
+      proprietario_coluna: "C",
+      col_m_valor: "FACHADA",
+      col_o_valor: "Pintura acrílica",
+      col_p_titulo: "Unidade medida",
+      col_p_valor: "m2",
+      col_q_titulo: "Quantidade",
+      col_q_valor: "10",
+      laudo: "100",
+      item_numero: "1.1",
+      import_hash: baseRow.importHash,
+    };
+
+    const deletedIdsOnFail: string[] = [];
+    const failingSupabase = {
+      from: () => ({
+        upsert: () => ({
+          select: async () => ({ data: null, error: { message: "falha simulada de rede" } }),
+        }),
+        delete: () => ({
+          in: async (_col: string, ids: string[]) => {
+            deletedIdsOnFail.push(...ids);
+            return { error: null };
+          },
+        }),
+      }),
+    };
+
+    const failRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: failingSupabase as never,
+      rows: [baseRow],
+      responsavel: "Admin",
+      replaceExistingExcelRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [oldExcel],
+    });
+    expect(failRes.failedChunks).toBe(1);
+    expect(deletedIdsOnFail).toEqual([]);
+
+    const deletedIdsOnSameHash: string[] = [];
+    let upsertOptionsSeen: { onConflict?: string; ignoreDuplicates?: boolean } | undefined;
+    let upsertIdSeen: unknown;
+    const okSameHashSupabase = {
+      from: () => ({
+        upsert: (rows: Array<Record<string, unknown>>, opts: { onConflict?: string; ignoreDuplicates?: boolean }) => {
+          upsertOptionsSeen = opts;
+          upsertIdSeen = rows[0]?.id;
+          return {
+            select: async () => ({ data: rows.map((r) => ({ id: r.id })), error: null }),
+          };
+        },
+        delete: () => ({
+          in: async (_col: string, ids: string[]) => {
+            deletedIdsOnSameHash.push(...ids);
+            return { error: null };
+          },
+        }),
+      }),
+    };
+
+    const okRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: okSameHashSupabase as never,
+      rows: [baseRow],
+      responsavel: "Admin",
+      replaceExistingExcelRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [oldExcel],
+    });
+    expect(upsertOptionsSeen?.ignoreDuplicates).toBe(false);
+    expect(upsertIdSeen).toBe("old-excel-1");
+    expect(deletedIdsOnSameHash).toEqual([]);
+    expect(okRes.insertedCount).toBe(1);
+    expect(okRes.failedChunks).toBe(0);
   });
 });

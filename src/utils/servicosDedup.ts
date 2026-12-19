@@ -12,6 +12,9 @@ import {
 
 export interface DedupCandidateRow extends ServicoSeloItem {
   importHash?: string | null;
+  laudo?: string | null;
+  itemNumero?: string | null;
+  codigoSinapi?: string | null;
 }
 
 export interface DedupSurvivorPatch {
@@ -169,18 +172,32 @@ function mergeLogsSafely(baseLog: string, incomingLog: string): string {
 function buildRowServiceMatchTuple(row: DedupCandidateRow): {
   tipoNorm: string;
   descNorm: string;
+  laudoNorm: string;
+  itemNorm: string;
+  sinapiNorm: string;
   qtdFixed: string;
   serviceKey: string;
 } {
   const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
   const descNorm = normalizeArea(row.colO?.valorFormatado || "");
+  const laudoNorm = normalizeText(row.laudo || "");
+  const itemNorm = normalizeText(row.itemNumero || "");
+  const sinapiNorm = normalizeText(row.codigoSinapi || "");
   const qtd = isRowAppAdded(row) ? 0 : Math.max(0, round3(getItemQtdPrevista(row)));
   const qtdFixed = qtd.toFixed(3);
+  const extSuffix =
+    laudoNorm || itemNorm || sinapiNorm
+      ? `::l:${laudoNorm}::i:${itemNorm}::s:${sinapiNorm}`
+      : "";
+  // Identidade unificada com excelServicosBatch: quantidade não separa revisões do mesmo serviço.
   return {
     tipoNorm,
     descNorm,
+    laudoNorm,
+    itemNorm,
+    sinapiNorm,
     qtdFixed,
-    serviceKey: `${tipoNorm}::${descNorm}::${qtdFixed}`,
+    serviceKey: `${tipoNorm}::${descNorm}${extSuffix}`,
   };
 }
 
@@ -351,17 +368,56 @@ export function buildServicosDedupPlan(params: {
         const pTuple = buildRowServiceMatchTuple(pRow);
         if (!pTuple.descNorm) continue;
 
+        const hasCompatibleIdentity = (eTuple: ReturnType<typeof buildRowServiceMatchTuple>) => {
+          if (pTuple.laudoNorm && eTuple.laudoNorm && pTuple.laudoNorm !== eTuple.laudoNorm) {
+            return false;
+          }
+          if (pTuple.itemNorm && eTuple.itemNorm && pTuple.itemNorm !== eTuple.itemNorm) {
+            return false;
+          }
+          if (pTuple.sinapiNorm && eTuple.sinapiNorm && pTuple.sinapiNorm !== eTuple.sinapiNorm) {
+            return false;
+          }
+          return true;
+        };
+
+        const hasExactIdentity = (eTuple: ReturnType<typeof buildRowServiceMatchTuple>) => {
+          if (!pTuple.laudoNorm && !pTuple.itemNorm && !pTuple.sinapiNorm) return false;
+          return (
+            pTuple.laudoNorm === eTuple.laudoNorm &&
+            pTuple.itemNorm === eTuple.itemNorm &&
+            pTuple.sinapiNorm === eTuple.sinapiNorm
+          );
+        };
+
         const matchingExcel =
           excelRows.find((eRow) => {
             if (absorbedExcelIds.has(eRow.id!)) return false;
             const eTuple = buildRowServiceMatchTuple(eRow);
-            return eTuple.tipoNorm === pTuple.tipoNorm && eTuple.descNorm === pTuple.descNorm;
+            return (
+              eTuple.tipoNorm === pTuple.tipoNorm &&
+              eTuple.descNorm === pTuple.descNorm &&
+              hasExactIdentity(eTuple)
+            );
           }) ||
           excelRows.find((eRow) => {
             if (absorbedExcelIds.has(eRow.id!)) return false;
-            return buildRowServiceMatchTuple(eRow).descNorm === pTuple.descNorm;
+            const eTuple = buildRowServiceMatchTuple(eRow);
+            return (
+              eTuple.tipoNorm === pTuple.tipoNorm &&
+              eTuple.descNorm === pTuple.descNorm &&
+              hasCompatibleIdentity(eTuple)
+            );
           }) ||
-          excelRows.find((eRow) => buildRowServiceMatchTuple(eRow).descNorm === pTuple.descNorm);
+          excelRows.find((eRow) => {
+            if (absorbedExcelIds.has(eRow.id!)) return false;
+            const eTuple = buildRowServiceMatchTuple(eRow);
+            return eTuple.descNorm === pTuple.descNorm && hasCompatibleIdentity(eTuple);
+          }) ||
+          excelRows.find((eRow) => {
+            const eTuple = buildRowServiceMatchTuple(eRow);
+            return eTuple.descNorm === pTuple.descNorm && hasCompatibleIdentity(eTuple);
+          });
 
         if (matchingExcel && matchingExcel.id && pRow.id) {
           absorbedExcelIds.add(matchingExcel.id);

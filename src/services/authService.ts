@@ -11,13 +11,12 @@ function fallbackProfileFromSession(session: Session): UserProfile {
     (typeof user.user_metadata?.nome === "string" && user.user_metadata.nome) ||
     (typeof user.user_metadata?.full_name === "string" && user.user_metadata.full_name) ||
     (user.email ? user.email.split("@")[0] : "Operador");
-  const metaRole =
-    user.user_metadata?.role === "administrador" ? "administrador" : "operador";
+  // Nunca promove com base em user_metadata gravável pelo cliente; o papel real vem exclusivamente de public.perfis_usuarios.
   return {
     id: user.id,
     email: user.email || "",
     nome: metaName,
-    role: metaRole as UserRole,
+    role: "operador" as UserRole,
     ativo: true,
   };
 }

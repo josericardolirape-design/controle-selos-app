@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ServicoSeloItem } from "../types/checklist";
 import { buildServicosReportWorkbook } from "../utils/servicosReportExcel";
-import { buildSelosFinancialSummaries } from "../utils/servicosFinancials";
+import {
+  auditSeloOrigemAndDuplicates,
+  buildSelosFinancialSummaries,
+} from "../utils/servicosFinancials";
 
 function service(overrides: Partial<ServicoSeloItem> = {}): ServicoSeloItem {
   return {
@@ -111,5 +114,51 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
     expect(composition["I6"]?.v).toBe(2);
     expect(String(composition["M6"]?.v)).toContain("Adição + Supressão");
     expect(String(composition["M6"]?.v)).toContain("linha(s) idêntica(s) ignorada(s)");
+  });
+
+  it("keeps distinct items when laudo, itemNumero, or codigoSinapi differ even with identical amounts", () => {
+    const summary = summarize([
+      service({
+        id: "sinapi-a",
+        laudo: "100",
+        itemNumero: "1.1",
+        codigoSinapi: "88489",
+      }),
+      service({
+        id: "sinapi-b",
+        laudo: "100",
+        itemNumero: "1.2",
+        codigoSinapi: "99999",
+      }),
+    ]);
+
+    expect(summary.itens).toHaveLength(2);
+    expect(summary.duplicatasIgnoradas).toBe(0);
+    expect(summary.valorOriginalTotal).toBe(200);
+
+    const audit = auditSeloOrigemAndDuplicates(summary);
+    expect(audit.duplicateExtraCount).toBe(0);
+    expect(audit.exactDuplicateExtraCount).toBe(0);
+  });
+
+  it("does not silently discard conflicting non-zero additions or suppressions via Math.max", () => {
+    const summary = summarize([
+      service({
+        id: "edit-a",
+        adicao: 5,
+        supressao: 0,
+        logRegistro: "[18/12/2026] Campo A: Adição: 5",
+      }),
+      service({
+        id: "edit-b",
+        adicao: 3,
+        supressao: 0,
+        logRegistro: "[18/12/2026] Campo B: Adição: 3",
+      }),
+    ]);
+
+    expect(summary.itens).toHaveLength(2);
+    expect(summary.duplicatasIgnoradas).toBe(0);
+    expect(summary.totalAdicaoQtd).toBe(8);
   });
 });

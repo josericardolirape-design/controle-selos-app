@@ -787,6 +787,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           <ExcelBatchImportTab
             responsavel={userProfile?.nome || getStoredResponsavelLog() || "Administrador"}
             isOnline={syncStatus.online}
+            isAdmin={isAdmin}
             selosReferencia={selosReferencia}
             areas={areas}
             poligonaisPorArea={poligonaisPorArea}

@@ -158,6 +158,10 @@ export interface ServicoSeloItem {
   supressaoTitulo: string;
   dataRegistro: string;
   logRegistro: string;
+  laudo?: string | null;
+  itemNumero?: string | null;
+  codigoSinapi?: string | null;
+  importHash?: string | null;
   version?: number;
   updated_at?: string;
   _pending?: boolean;
