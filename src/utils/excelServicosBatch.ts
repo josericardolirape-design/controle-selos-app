@@ -5,6 +5,7 @@ import {
   parseMoneyValue,
 } from "../services/checklistClient";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
+import { parseDocumentFilenameMetadata } from "./documentFilenameParser";
 
 export type DuplicateStatus = "novo" | "duplicado_banco" | "duplicado_lote";
 
@@ -741,6 +742,7 @@ export function parseServicosRowsFromMatrix(
   const { dataStartIdx, cols } = detectHeaderAndColumns(matrix);
   const rows: ExcelParsedServicoRow[] = [];
   const fileOccurrenceCounters = new Map<string, number>();
+  const fileMeta = parseDocumentFilenameMetadata(sourceFile);
 
   for (let r = dataStartIdx; r < matrix.length; r += 1) {
     const rawRow = Array.isArray(matrix[r]) ? matrix[r] : [];
@@ -758,22 +760,31 @@ export function parseServicosRowsFromMatrix(
 
     const laudo = cleanCellString(getCell(cols.laudo));
     const dataVisita = formatExcelCellDate(getCell(cols.dataVisita));
-    const titular = cleanCellString(getCell(cols.titular));
-    const cpf = cleanCellString(getCell(cols.cpf));
+    const cellTitular = cleanCellString(getCell(cols.titular));
+    const titular = cellTitular || fileMeta?.proprietario || "";
+    const cellCpf = cleanCellString(getCell(cols.cpf));
+    const cellCpfDigits = cellCpf.replace(/\D/g, "");
+    const cpf =
+      cellCpfDigits.length === 11
+        ? cellCpf
+        : fileMeta?.cpfFormatted || cellCpf;
     const municipio = cleanCellString(getCell(cols.municipio));
     const nucleo = cleanCellString(getCell(cols.nucleo));
     const rawColG = cleanCellString(getCell(cols.poligonal));
     const setor = cleanCellString(getCell(cols.setor));
-    const quadra = cleanCellString(getCell(cols.quadra));
-    const unidade = cleanCellString(getCell(cols.unidade));
+    const cellQuadra = cleanCellString(getCell(cols.quadra));
+    const cellUnidade = cleanCellString(getCell(cols.unidade));
     const directSelo = cols.selo >= 0 ? cleanCellString(getCell(cols.selo)) : "";
+    const quadra = cellQuadra || fileMeta?.quadra || "";
+    const unidade = cellUnidade || fileMeta?.unidade || "";
     const lote = cleanCellString(getCell(cols.lote));
     const itemNumero = cleanCellString(getCell(cols.item));
     const codigoSinapi = cleanCellString(getCell(cols.codigoSinapi));
     const unidadeMedida = cleanCellString(getCell(cols.unidadeMedida)) || "UN";
 
     const parsedG = parseColunaGWithNucleo(rawColG, nucleo, knownAreaNames);
-    const seloConcatenado = `${quadra}${unidade}`.trim() || directSelo;
+    const seloConcatenado =
+      `${cellQuadra}${cellUnidade}`.trim() || directSelo || fileMeta?.selo || "";
 
     if (!seloConcatenado && !parsedG.localizacaoTratada) continue;
 

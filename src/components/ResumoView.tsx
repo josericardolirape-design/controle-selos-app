@@ -53,7 +53,9 @@ import {
   SELO_TETO_ORCAMENTO,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
+import { loadMoradoresCpfRegistry } from "../services/moradoresCpfSync";
 import {
+  extractBudgetAuditLogOwners,
   getBudgetAuditOwnerMatchStatus,
   findBudgetAuditPdfUrls,
   matchBudgetAuditOwners,
@@ -264,10 +266,22 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       setAllServicosCache(servicosDexie);
       setAllMoradoresCpfCache(moradoresDexie);
       setServicosTetoLoaded(true);
+      const supabase = getSupabaseClient();
+      if (isOnline && supabase) {
+        loadMoradoresCpfRegistry({ supabase, preferRemote: true })
+          .then((res) => {
+            if (Array.isArray(res.items) && res.items.length > 0) {
+              setAllMoradoresCpfCache(res.items);
+            }
+          })
+          .catch(() => {
+            // Mantém cache local de Dexie em caso de falha de rede
+          });
+      }
     } finally {
       setLoadingServicosTeto(false);
     }
-  }, [isDesktop, activeSubTab]);
+  }, [isDesktop, activeSubTab, isOnline]);
 
   useEffect(() => {
     void loadResumo();
@@ -2558,6 +2572,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                             selosAtivos,
                             allMoradoresCpfCache,
                           );
+                          const logOwners =
+                            auditOwners.length === 0
+                              ? extractBudgetAuditLogOwners(auditServices)
+                              : [];
                           const serviceOwners = Array.from(
                             new Map(
                               [
@@ -2570,8 +2588,21 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 .map((name) => [normalizeText(name), name]),
                             ).values(),
                           );
+                          const effectiveOwners: MoradorCpfItem[] =
+                            auditOwners.length > 0
+                              ? auditOwners
+                              : logOwners.map((lo, idx) => ({
+                                  id: `log-owner-${idx}-${lo.cpfDigits || lo.proprietario}`,
+                                  localizacao: item.localizacao,
+                                  poligonal: item.poligonal,
+                                  numero_selo: item.numeroSelo,
+                                  proprietario: lo.proprietario || item.proprietario,
+                                  cpf: lo.cpfFormatted,
+                                  cpf_digits: lo.cpfDigits,
+                                  chave_unica: `log-${lo.cpfDigits || lo.proprietario}`,
+                                }));
                           const ownerMatchStatus = getBudgetAuditOwnerMatchStatus(
-                            auditOwners,
+                            effectiveOwners,
                             serviceOwners,
                           );
                           const ownerStatusClass =
@@ -2640,11 +2671,19 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                       </div>
                                     ))}
                                   </div>
-                                ) : (
-                                  <div className="mt-1 text-[10px] text-amber-700">
-                                    CPF não localizado
+                                ) : logOwners.length > 0 ? (
+                                  <div className="mt-1 space-y-0.5 text-[10px] text-slate-500">
+                                    {logOwners.map((lo) => (
+                                      <div key={lo.cpfDigits || lo.proprietario}>
+                                        {lo.proprietario || "Titular sem nome"} ·{" "}
+                                        {maskCpf(lo.cpfDigits || lo.cpfFormatted)}
+                                      </div>
+                                    ))}
+                                    <div className="text-[10px] text-sky-700">
+                                      Recuperado do nome do arquivo Excel
+                                    </div>
                                   </div>
-                                )}
+                                ) : null}
                                 <div className={`mt-1 text-[10px] font-semibold ${ownerStatusClass}`}>
                                   {ownerMatchStatus}
                                 </div>

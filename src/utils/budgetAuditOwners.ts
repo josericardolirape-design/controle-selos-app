@@ -11,9 +11,37 @@ import type {
 } from "../types/checklist";
 import type { SeloOrcamentoAuditado } from "./executiveAnalytics";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
+import { extractDocumentFilenameMetadataFromLog } from "./documentFilenameParser";
+import { locationsAliasMatch } from "./excelServicosBatch";
 
 function polyKey(value: string): string {
   return extractPolyCore(value) || normalizeText(value);
+}
+
+export interface BudgetAuditLogOwner {
+  cpfDigits: string;
+  cpfFormatted: string;
+  proprietario: string;
+  fileName: string;
+}
+
+export function extractBudgetAuditLogOwners(
+  auditServices: Pick<ServicoSeloItem, "logRegistro">[],
+): BudgetAuditLogOwner[] {
+  const found = new Map<string, BudgetAuditLogOwner>();
+  for (const service of auditServices) {
+    const parsed = extractDocumentFilenameMetadataFromLog(service.logRegistro);
+    if (!parsed || (!parsed.cpfDigits && !parsed.proprietario)) continue;
+    const key = parsed.cpfDigits || normalizeArea(parsed.proprietario);
+    if (!key || found.has(key)) continue;
+    found.set(key, {
+      cpfDigits: parsed.cpfDigits,
+      cpfFormatted: parsed.cpfFormatted,
+      proprietario: parsed.proprietario,
+      fileName: parsed.fileName,
+    });
+  }
+  return Array.from(found.values());
 }
 
 export function matchBudgetAuditOwners(
@@ -27,6 +55,7 @@ export function matchBudgetAuditOwners(
   const matchedSealIds = new Set(
     auditServices.map((service) => service.selo_id).filter((id): id is string => Boolean(id)),
   );
+  const knownSealIds = new Set(seals.map((seal) => seal.id).filter(Boolean));
   const sealKey = normalizeSeal(audit.numeroSelo);
   const locationKey = normalizeArea(audit.localizacao);
   const polygonKey = polyKey(audit.poligonal);
@@ -34,7 +63,7 @@ export function matchBudgetAuditOwners(
   if (sealKey && locationKey) {
     for (const seal of seals) {
       if (normalizeSeal(seal.numero_selo) !== sealKey) continue;
-      if (normalizeArea(seal.localizacao) !== locationKey) continue;
+      if (!locationsAliasMatch(seal.localizacao, audit.localizacao)) continue;
       if (polygonKey && polyKey(seal.poligonal) !== polygonKey) continue;
       matchedSealIds.add(seal.id);
     }
@@ -43,11 +72,12 @@ export function matchBudgetAuditOwners(
   const matched = new Map<string, MoradorCpfItem>();
   for (const owner of owners) {
     const linkedById = Boolean(owner.selo_id && matchedSealIds.has(owner.selo_id));
+    const hasStaleOrMissingSealLink = !owner.selo_id || !knownSealIds.has(owner.selo_id);
     const linkedByDetails =
-      !owner.selo_id &&
+      hasStaleOrMissingSealLink &&
       Boolean(sealKey && locationKey && polygonKey) &&
       normalizeSeal(owner.numero_selo) === sealKey &&
-      normalizeArea(owner.localizacao) === locationKey &&
+      locationsAliasMatch(owner.localizacao, audit.localizacao) &&
       polyKey(owner.poligonal) === polygonKey;
     if (!linkedById && !linkedByDetails) continue;
 
@@ -117,7 +147,7 @@ export function findBudgetAuditPdfUrls(
     const matchingSeals = seals.filter(
       (seal) =>
         normalizeSeal(seal.numero_selo) === normalizeSeal(audit.numeroSelo) &&
-        normalizeArea(seal.localizacao) === normalizeArea(audit.localizacao) &&
+        locationsAliasMatch(seal.localizacao, audit.localizacao) &&
         (!polyKey(audit.poligonal) || polyKey(seal.poligonal) === polyKey(audit.poligonal)),
     );
     if (matchingSeals.length === 1) linkedSeals.push(matchingSeals[0]);
