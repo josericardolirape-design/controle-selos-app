@@ -487,12 +487,9 @@ export function buildServicoBaseKey(
   const seloNorm = normalizeSeal(params.selo);
   const tipoNorm = normalizeArea(params.tipoServico);
   const servNorm = normalizeArea(params.servico);
-  const qtdFixed =
-    params.quantidade !== null && Number.isFinite(params.quantidade)
-      ? round3(params.quantidade).toFixed(3)
-      : "0.000";
-
-  return [locNorm, polyNorm, seloNorm, tipoNorm, servNorm, qtdFixed].join("|");
+  // Quantidade é um atributo revisável do serviço, não sua identidade.
+  // Assim, uma planilha corrigida (ex.: 10 -> 12 unidades) encontra o mesmo item.
+  return [locNorm, polyNorm, seloNorm, tipoNorm, servNorm].join("|");
 }
 
 function extractQuantityFromExistingSource(row: ExistingServicoFingerprintSource): number | null {
