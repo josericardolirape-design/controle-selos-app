@@ -258,6 +258,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let replacedLegacyCount = 0;
   let preservedMeasurementsCount = 0;
   const rowsToDelete: Array<{ id: string; expectedVersion: number }> = [];
+  // Se a chave já existe, o upsert de substituição atualizará essa linha.
+  // Não a inclua na lista de exclusão, pois isso apagaria o registro recém-atualizado.
+  const incomingImportHashes = new Set(workingRows.map((row) => row.importHash));
 
   const candidateSources =
     params.existingSourcesSnapshot ||
@@ -369,7 +372,14 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         preservedMeasurementsCount += 1;
       }
 
-      if (oldRow.id) {
+      if (
+        oldRow.id &&
+        !(
+          replacePrevExcel &&
+          oldRow.import_hash &&
+          incomingImportHashes.has(String(oldRow.import_hash))
+        )
+      ) {
         rowsToDelete.push({
           id: String(oldRow.id),
           expectedVersion: Number(oldRow.version ?? 1),
@@ -475,7 +485,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         .from("servicos_selos")
         .upsert(payloadList, {
           onConflict: "import_hash",
-          ignoreDuplicates: true,
+          // Em substituição, atualiza o registro que já possui a mesma identidade.
+          // No fluxo normal, mantém a importação idempotente sem sobrescrever dados existentes.
+          ignoreDuplicates: !replacePrevExcel,
         })
         .select("id");
 
