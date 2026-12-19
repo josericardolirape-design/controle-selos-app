@@ -258,10 +258,26 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let replacedLegacyCount = 0;
   let preservedMeasurementsCount = 0;
   const rowsToDelete: Array<{ id: string; expectedVersion: number }> = [];
+  // Se a chave já existe, o upsert de substituição atualizará essa linha.
+  // Não a inclua na lista de exclusão, pois isso apagaria o registro recém-atualizado.
+  const incomingImportHashes = new Set(workingRows.map((row) => row.importHash));
 
   const candidateSources =
     params.existingSourcesSnapshot ||
     (await loadExistingActiveFingerprints(supabase)).sources;
+  const existingExcelIdByHash = new Map<string, string>();
+  if (replacePrevExcel) {
+    for (const source of candidateSources) {
+      if (
+        source.id &&
+        source.import_hash &&
+        !isLegacySheetSource(source) &&
+        !isAppAddedSource(source)
+      ) {
+        existingExcelIdByHash.set(String(source.import_hash), String(source.id));
+      }
+    }
+  }
 
   if (replaceLegacy || replacePrevExcel) {
     const existingForUploadedSeals = candidateSources.filter((src) => {
@@ -369,7 +385,14 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         preservedMeasurementsCount += 1;
       }
 
-      if (oldRow.id) {
+      if (
+        oldRow.id &&
+        !(
+          replacePrevExcel &&
+          oldRow.import_hash &&
+          incomingImportHashes.has(String(oldRow.import_hash))
+        )
+      ) {
         rowsToDelete.push({
           id: String(oldRow.id),
           expectedVersion: Number(oldRow.version ?? 1),
@@ -396,7 +419,11 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
     const chunk = workingRows.slice(start, start + chunkSize);
 
     const prepared = chunk.map((row, idx) => {
-      const id = generateUuid();
+      // Reutiliza o ID remoto quando a linha corrigida conserva a identidade/hash.
+      // Isso mantém o cache local alinhado ao registro atualizado no Supabase.
+      const id =
+        (replacePrevExcel ? existingExcelIdByHash.get(row.importHash) : undefined) ||
+        generateUuid();
       const matchedSeloId =
         rowMatchedSeloIds.get(rows[start + idx]) ?? findMatchingSeloId(row, localSelos);
       const dataReg = row.dataVisita || todayStr;
@@ -475,7 +502,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         .from("servicos_selos")
         .upsert(payloadList, {
           onConflict: "import_hash",
-          ignoreDuplicates: true,
+          // Em substituição, atualiza o registro que já possui a mesma identidade.
+          // No fluxo normal, mantém a importação idempotente sem sobrescrever dados existentes.
+          ignoreDuplicates: !replacePrevExcel,
         })
         .select("id");
 
