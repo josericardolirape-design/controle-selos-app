@@ -837,4 +837,172 @@ describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
     expect(okRes.insertedCount).toBe(1);
     expect(okRes.failedChunks).toBe(0);
   });
+
+  it("usa a RPC transacional atômica excel_aplicar_lote_servicos, envia histórico de medições e faz rollback em conflito", async () => {
+    const { syncVerifiedExcelRowsToSupabase } = await import("../services/excelBatchSync");
+    const newRow: ExcelParsedServicoRow = {
+      sourceFile: "revisado.xlsx",
+      sourceRow: 2,
+      laudo: "200",
+      dataVisita: "12/12/2026",
+      titular: "Ana Clara",
+      cpf: "11122233344",
+      municipio: "RECIFE",
+      nucleo: "Alto da bica - Passarinho",
+      colunaG: "2 - Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      setor: "1",
+      quadra: "H",
+      unidade: "6",
+      seloConcatenado: "H6",
+      lote: "2",
+      itemNumero: "1.1",
+      tipoServico: "FACHADA",
+      codigoSinapi: "88489",
+      servico: "Pintura acrílica",
+      unidadeMedida: "m2",
+      quantidade: 12,
+      precoUnitario: 100,
+      valorTotal: 1200,
+      adicao: 0,
+      supressao: 0,
+      saldo: 12,
+      valorFinal: 1200,
+      logAlteracao: "",
+      baseKey: "alto da bica passarinho|2|h6|fachada|pintura acrilica",
+      fileOccurrenceIndex: 1,
+      importHash: "alto da bica passarinho|2|h6|fachada|pintura acrilica|l:200|i:1.1|s:88489#1",
+      duplicateStatus: "novo",
+    };
+
+    const oldRowWithMeasurement: ExistingServicoFingerprintSource = {
+      id: "old-meas-1",
+      legacy_row_number: null,
+      localizacao_tratada: "Alto da bica - Passarinho",
+      poligonal_tratada: "2",
+      selo_concatenado: "H6",
+      coluna_i: "H",
+      coluna_j: "6",
+      proprietario_coluna: "C",
+      col_m_valor: "FACHADA",
+      col_o_valor: "Pintura acrílica",
+      col_p_titulo: "Unidade medida",
+      col_p_valor: "m2",
+      col_q_titulo: "Quantidade",
+      col_q_valor: "10",
+      adicao: 3,
+      supressao: 1,
+      laudo: "200",
+      item_numero: "1.1",
+      codigo_sinapi: "88489",
+      import_hash: "old-hash-different",
+      version: 2,
+    };
+
+    let capturedRpcName = "";
+    let capturedArgs: Record<string, unknown> | undefined;
+    let fallbackFromCalled = false;
+
+    const atomicSupabase = {
+      rpc: async (fnName: string, args: Record<string, unknown>) => {
+        capturedRpcName = fnName;
+        capturedArgs = args;
+        return {
+          data: {
+            ok: true,
+            inserted_ids: ["server-kept-id"],
+            upserted_rows: [{ id: "server-kept-id", import_hash: newRow.importHash }],
+            deleted_ids: ["old-meas-1"],
+            history_count: 1,
+          },
+          error: null,
+        };
+      },
+      from: () => {
+        fallbackFromCalled = true;
+        throw new Error("Não deveria usar fallback quando a RPC funciona");
+      },
+    };
+
+    const atomicRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: atomicSupabase as never,
+      rows: [newRow],
+      responsavel: "Jose Ricardo",
+      replaceExistingExcelRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [oldRowWithMeasurement],
+    });
+
+    expect(capturedRpcName).toBe("excel_aplicar_lote_servicos");
+    expect(fallbackFromCalled).toBe(false);
+    expect(atomicRes.atomicTransactionUsed).toBe(true);
+    expect(atomicRes.insertedCount).toBe(1);
+    expect(atomicRes.replacedLegacyCount).toBe(1);
+    expect(atomicRes.preservedMeasurementsCount).toBe(1);
+    expect(atomicRes.historyRecordedCount).toBe(1);
+    expect(Array.isArray(capturedArgs?.p_history_items)).toBe(true);
+    const historyItems = capturedArgs?.p_history_items as Array<Record<string, unknown>>;
+    expect(historyItems).toHaveLength(1);
+    expect(historyItems[0].adicao_nova).toBe(3);
+    expect(historyItems[0].supressao_nova).toBe(1);
+
+    // Conflito de versão na RPC aborta sem cair no fallback parcial
+    let conflictFallbackCalled = false;
+    const conflictSupabase = {
+      rpc: async () => ({
+        data: null,
+        error: { code: "40001", message: "Conflito de versão" },
+      }),
+      from: () => {
+        conflictFallbackCalled = true;
+        throw new Error("Não deve usar fallback em erro de conflito");
+      },
+    };
+
+    const conflictRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: conflictSupabase as never,
+      rows: [newRow],
+      responsavel: "Jose Ricardo",
+      replaceExistingExcelRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [oldRowWithMeasurement],
+    });
+    expect(conflictFallbackCalled).toBe(false);
+    expect(conflictRes.atomicTransactionUsed).toBe(true);
+    expect(conflictRes.failedChunks).toBe(1);
+    expect(conflictRes.insertedCount).toBe(0);
+    expect(conflictRes.errorMessage).toMatch(/revertida integralmente/i);
+
+    // Quando a RPC ainda não foi instalada (PGRST202), cai no fallback seguro
+    let fallbackUpsertUsed = false;
+    const missingRpcSupabase = {
+      rpc: async () => ({
+        data: null,
+        error: { code: "PGRST202", message: "Could not find the function excel_aplicar_lote_servicos" },
+      }),
+      from: () => ({
+        upsert: (rows: Array<Record<string, unknown>>) => {
+          fallbackUpsertUsed = true;
+          return {
+            select: async () => ({ data: rows.map((r) => ({ id: r.id })), error: null }),
+          };
+        },
+        delete: () => ({
+          or: () => ({
+            select: async () => ({ data: [{ id: "old-meas-1" }], error: null }),
+          }),
+        }),
+      }),
+    };
+
+    const fallbackRes = await syncVerifiedExcelRowsToSupabase({
+      supabase: missingRpcSupabase as never,
+      rows: [newRow],
+      responsavel: "Jose Ricardo",
+      replaceExistingExcelRowsForUploadedSeals: true,
+      existingSourcesSnapshot: [oldRowWithMeasurement],
+    });
+    expect(fallbackUpsertUsed).toBe(true);
+    expect(fallbackRes.insertedCount).toBe(1);
+    expect(fallbackRes.failedChunks).toBe(0);
+  });
 });

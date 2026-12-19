@@ -432,6 +432,34 @@ CREATE INDEX IF NOT EXISTS idx_sync_operacoes_user_created
   ON public.sync_operacoes_log (user_id, created_at DESC);
 
 -- ----------------------------------------------------------------------------
+-- 5a. Histórico auditável de adições e supressões de campo
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.servicos_medicoes_historico (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  servico_id uuid REFERENCES public.servicos_selos(id) ON DELETE SET NULL,
+  selo_id uuid REFERENCES public.selos(id) ON DELETE SET NULL,
+  client_op_id uuid UNIQUE,
+  origem text NOT NULL DEFAULT 'campo_app'
+    CHECK (origem IN ('campo_app', 'criacao_app', 'preservacao_excel', 'revisao_excel', 'ajuste_manual')),
+  responsavel text NOT NULL DEFAULT '',
+  adicao_anterior numeric(12, 2) NOT NULL DEFAULT 0,
+  adicao_nova numeric(12, 2) NOT NULL DEFAULT 0,
+  adicao_delta numeric(12, 2) NOT NULL DEFAULT 0,
+  supressao_anterior numeric(12, 2) NOT NULL DEFAULT 0,
+  supressao_nova numeric(12, 2) NOT NULL DEFAULT 0,
+  supressao_delta numeric(12, 2) NOT NULL DEFAULT 0,
+  observacao text NOT NULL DEFAULT '',
+  user_id uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_medicoes_hist_servico
+  ON public.servicos_medicoes_historico (servico_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_medicoes_hist_selo
+  ON public.servicos_medicoes_historico (selo_id, created_at DESC);
+
+-- ----------------------------------------------------------------------------
 -- 5b. Configurações compartilhadas do app (ex.: URL /exec do Google Sheets)
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.configuracoes_app (
@@ -470,6 +498,7 @@ ALTER TABLE public.visitorias ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.servicos_selos ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.moradores_cpf ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.sync_operacoes_log ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.servicos_medicoes_historico ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.configuracoes_app ENABLE ROW LEVEL SECURITY;
 
 -- perfis_usuarios
@@ -608,6 +637,22 @@ DROP POLICY IF EXISTS sync_log_insert_own ON public.sync_operacoes_log;
 CREATE POLICY sync_log_insert_own ON public.sync_operacoes_log
   FOR INSERT WITH CHECK (user_id = auth.uid() AND public.is_active_operator());
 
+-- servicos_medicoes_historico (somente inclusão para operadores; exclusão restrita a admin)
+DROP POLICY IF EXISTS medicoes_hist_select_operator ON public.servicos_medicoes_historico;
+CREATE POLICY medicoes_hist_select_operator ON public.servicos_medicoes_historico
+  FOR SELECT USING (public.is_active_operator());
+
+DROP POLICY IF EXISTS medicoes_hist_insert_operator ON public.servicos_medicoes_historico;
+CREATE POLICY medicoes_hist_insert_operator ON public.servicos_medicoes_historico
+  FOR INSERT WITH CHECK (
+    public.is_active_operator()
+    AND (user_id IS NULL OR user_id = auth.uid())
+  );
+
+DROP POLICY IF EXISTS medicoes_hist_delete_admin ON public.servicos_medicoes_historico;
+CREATE POLICY medicoes_hist_delete_admin ON public.servicos_medicoes_historico
+  FOR DELETE USING (public.is_admin());
+
 -- configuracoes_app
 DROP POLICY IF EXISTS config_select_operator ON public.configuracoes_app;
 CREATE POLICY config_select_operator ON public.configuracoes_app
@@ -658,6 +703,8 @@ DECLARE
   v_data_fim date;
   v_pendencia text;
   v_modo text;
+  v_prev_adicao numeric(12, 2);
+  v_prev_supressao numeric(12, 2);
   v_new_adicao numeric(12, 2);
   v_new_supressao numeric(12, 2);
   v_responsavel text;
@@ -1085,12 +1132,15 @@ BEGIN
       );
     END IF;
 
+    v_prev_adicao := coalesce(v_servico.adicao, 0);
+    v_prev_supressao := coalesce(v_servico.supressao, 0);
+
     IF v_modo = 'somar' THEN
-      v_new_adicao := round(coalesce(v_servico.adicao, 0) + coalesce((p_payload ->> 'adicaoDelta')::numeric, 0), 2);
-      v_new_supressao := round(coalesce(v_servico.supressao, 0) + coalesce((p_payload ->> 'supressaoDelta')::numeric, 0), 2);
+      v_new_adicao := round(v_prev_adicao + coalesce((p_payload ->> 'adicaoDelta')::numeric, 0), 2);
+      v_new_supressao := round(v_prev_supressao + coalesce((p_payload ->> 'supressaoDelta')::numeric, 0), 2);
     ELSE
-      v_new_adicao := coalesce((p_payload ->> 'adicaoValor')::numeric, v_servico.adicao, 0);
-      v_new_supressao := coalesce((p_payload ->> 'supressaoValor')::numeric, v_servico.supressao, 0);
+      v_new_adicao := coalesce((p_payload ->> 'adicaoValor')::numeric, v_prev_adicao, 0);
+      v_new_supressao := coalesce((p_payload ->> 'supressaoValor')::numeric, v_prev_supressao, 0);
     END IF;
 
     v_data_br := to_char(timezone('America/Sao_Paulo', now()), 'DD/MM/YYYY');
@@ -1112,6 +1162,38 @@ BEGIN
         END
     WHERE id = v_servico.id
     RETURNING * INTO v_servico;
+
+    INSERT INTO public.servicos_medicoes_historico (
+      servico_id,
+      selo_id,
+      client_op_id,
+      origem,
+      responsavel,
+      adicao_anterior,
+      adicao_nova,
+      adicao_delta,
+      supressao_anterior,
+      supressao_nova,
+      supressao_delta,
+      observacao,
+      user_id
+    )
+    VALUES (
+      v_servico.id,
+      v_servico.selo_id,
+      p_client_op_id,
+      'campo_app',
+      v_responsavel,
+      v_prev_adicao,
+      v_new_adicao,
+      round(v_new_adicao - v_prev_adicao, 2),
+      v_prev_supressao,
+      v_new_supressao,
+      round(v_new_supressao - v_prev_supressao, 2),
+      format('Modo: %s', v_modo),
+      v_user_id
+    )
+    ON CONFLICT (client_op_id) DO NOTHING;
 
     v_response := jsonb_build_object(
       'ok', true,
@@ -1218,6 +1300,40 @@ BEGIN
     )
     RETURNING * INTO v_servico;
 
+    IF v_new_adicao <> 0 OR v_new_supressao <> 0 THEN
+      INSERT INTO public.servicos_medicoes_historico (
+        servico_id,
+        selo_id,
+        client_op_id,
+        origem,
+        responsavel,
+        adicao_anterior,
+        adicao_nova,
+        adicao_delta,
+        supressao_anterior,
+        supressao_nova,
+        supressao_delta,
+        observacao,
+        user_id
+      )
+      VALUES (
+        v_servico.id,
+        v_servico.selo_id,
+        p_client_op_id,
+        'criacao_app',
+        v_responsavel,
+        0,
+        v_new_adicao,
+        v_new_adicao,
+        0,
+        v_new_supressao,
+        v_new_supressao,
+        'Serviço incluído no app',
+        v_user_id
+      )
+      ON CONFLICT (client_op_id) DO NOTHING;
+    END IF;
+
     v_response := jsonb_build_object(
       'ok', true,
       'status', 'applied',
@@ -1251,6 +1367,345 @@ BEGIN
   );
 
   RETURN v_response;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 7a. RPC transacional atômica para importação/substituição Excel em lote
+--     SECURITY INVOKER preserva integralmente todas as políticas RLS.
+--     Em qualquer conflito de versão ou erro, toda a operação sofre rollback.
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.excel_aplicar_lote_servicos(
+  p_rows jsonb DEFAULT '[]'::jsonb,
+  p_delete_items jsonb DEFAULT '[]'::jsonb,
+  p_replace_existing boolean DEFAULT false,
+  p_responsavel text DEFAULT '',
+  p_history_items jsonb DEFAULT '[]'::jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_user_id uuid := auth.uid();
+  v_item jsonb;
+  v_del jsonb;
+  v_hist jsonb;
+  v_row_id uuid;
+  v_saved_id uuid;
+  v_hash text;
+  v_del_id uuid;
+  v_expected_version integer;
+  v_deleted_id uuid;
+  v_inserted_ids uuid[] := ARRAY[]::uuid[];
+  v_deleted_ids uuid[] := ARRAY[]::uuid[];
+  v_upserted_rows jsonb := '[]'::jsonb;
+  v_history_count integer := 0;
+  v_hist_servico_id uuid;
+  v_hist_selo_id uuid;
+  v_hist_op_id uuid;
+  v_hist_adicao_ant numeric(12, 2);
+  v_hist_adicao_nova numeric(12, 2);
+  v_hist_sup_ant numeric(12, 2);
+  v_hist_sup_nova numeric(12, 2);
+BEGIN
+  IF v_user_id IS NULL OR NOT public.is_active_operator() THEN
+    RAISE EXCEPTION 'Usuário não autenticado ou sem permissão ativa.' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RAISE EXCEPTION 'p_rows deve ser um array JSON válido.' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_delete_items IS NULL OR jsonb_typeof(p_delete_items) <> 'array' THEN
+    RAISE EXCEPTION 'p_delete_items deve ser um array JSON válido.' USING ERRCODE = '22023';
+  END IF;
+
+  IF (coalesce(p_replace_existing, false) OR jsonb_array_length(p_delete_items) > 0)
+     AND NOT public.is_admin() THEN
+    RAISE EXCEPTION 'Apenas administradores podem substituir ou excluir registros anteriores.' USING ERRCODE = '42501';
+  END IF;
+
+  -- 1. Inserção/atualização idempotente dentro da mesma transação
+  FOR v_item IN SELECT value FROM jsonb_array_elements(p_rows)
+  LOOP
+    v_hash := nullif(trim(coalesce(v_item ->> 'import_hash', '')), '');
+    IF v_hash IS NULL THEN
+      RAISE EXCEPTION 'import_hash obrigatório para cada linha do lote Excel.' USING ERRCODE = '22023';
+    END IF;
+
+    v_row_id := coalesce(nullif(trim(coalesce(v_item ->> 'id', '')), '')::uuid, gen_random_uuid());
+    v_saved_id := NULL;
+
+    IF coalesce(p_replace_existing, false) THEN
+      INSERT INTO public.servicos_selos (
+        id,
+        legacy_row_number,
+        selo_id,
+        chave_concatenada,
+        coluna_g,
+        poligonal_tratada,
+        localizacao_tratada,
+        proprietario,
+        proprietario_coluna,
+        coluna_i,
+        coluna_j,
+        selo_concatenado,
+        col_m_titulo,
+        col_m_valor,
+        col_o_titulo,
+        col_o_valor,
+        col_p_titulo,
+        col_p_valor,
+        col_q_titulo,
+        col_q_valor,
+        col_w_titulo,
+        col_w_valor,
+        valor_final,
+        adicao,
+        adicao_titulo,
+        supressao,
+        supressao_titulo,
+        data_registro,
+        log_registro,
+        laudo,
+        item_numero,
+        codigo_sinapi,
+        import_hash
+      )
+      VALUES (
+        v_row_id,
+        NULL,
+        nullif(trim(coalesce(v_item ->> 'selo_id', '')), '')::uuid,
+        coalesce(v_item ->> 'chave_concatenada', ''),
+        coalesce(v_item ->> 'coluna_g', ''),
+        coalesce(v_item ->> 'poligonal_tratada', ''),
+        coalesce(v_item ->> 'localizacao_tratada', ''),
+        coalesce(v_item ->> 'proprietario', ''),
+        coalesce(nullif(v_item ->> 'proprietario_coluna', ''), 'C'),
+        coalesce(v_item ->> 'coluna_i', ''),
+        coalesce(v_item ->> 'coluna_j', ''),
+        coalesce(v_item ->> 'selo_concatenado', ''),
+        coalesce(nullif(v_item ->> 'col_m_titulo', ''), 'Tipo de serviço'),
+        coalesce(v_item ->> 'col_m_valor', ''),
+        coalesce(nullif(v_item ->> 'col_o_titulo', ''), 'Serviço'),
+        coalesce(v_item ->> 'col_o_valor', ''),
+        coalesce(nullif(v_item ->> 'col_p_titulo', ''), 'Unidade medida'),
+        coalesce(v_item ->> 'col_p_valor', ''),
+        coalesce(nullif(v_item ->> 'col_q_titulo', ''), 'Quantidade'),
+        coalesce(v_item ->> 'col_q_valor', ''),
+        coalesce(nullif(v_item ->> 'col_w_titulo', ''), 'Valor final'),
+        coalesce(v_item ->> 'col_w_valor', ''),
+        nullif(trim(coalesce(v_item ->> 'valor_final', '')), '')::numeric(14, 2),
+        coalesce(nullif(trim(coalesce(v_item ->> 'adicao', '')), '')::numeric(12, 2), 0),
+        coalesce(nullif(v_item ->> 'adicao_titulo', ''), 'Adição'),
+        coalesce(nullif(trim(coalesce(v_item ->> 'supressao', '')), '')::numeric(12, 2), 0),
+        coalesce(nullif(v_item ->> 'supressao_titulo', ''), 'Supressão'),
+        coalesce(v_item ->> 'data_registro', ''),
+        coalesce(v_item ->> 'log_registro', ''),
+        coalesce(v_item ->> 'laudo', ''),
+        coalesce(v_item ->> 'item_numero', ''),
+        coalesce(v_item ->> 'codigo_sinapi', ''),
+        v_hash
+      )
+      ON CONFLICT (import_hash) DO UPDATE SET
+        selo_id = EXCLUDED.selo_id,
+        chave_concatenada = EXCLUDED.chave_concatenada,
+        coluna_g = EXCLUDED.coluna_g,
+        poligonal_tratada = EXCLUDED.poligonal_tratada,
+        localizacao_tratada = EXCLUDED.localizacao_tratada,
+        proprietario = EXCLUDED.proprietario,
+        proprietario_coluna = EXCLUDED.proprietario_coluna,
+        coluna_i = EXCLUDED.coluna_i,
+        coluna_j = EXCLUDED.coluna_j,
+        selo_concatenado = EXCLUDED.selo_concatenado,
+        col_m_titulo = EXCLUDED.col_m_titulo,
+        col_m_valor = EXCLUDED.col_m_valor,
+        col_o_titulo = EXCLUDED.col_o_titulo,
+        col_o_valor = EXCLUDED.col_o_valor,
+        col_p_titulo = EXCLUDED.col_p_titulo,
+        col_p_valor = EXCLUDED.col_p_valor,
+        col_q_titulo = EXCLUDED.col_q_titulo,
+        col_q_valor = EXCLUDED.col_q_valor,
+        col_w_titulo = EXCLUDED.col_w_titulo,
+        col_w_valor = EXCLUDED.col_w_valor,
+        valor_final = EXCLUDED.valor_final,
+        adicao = EXCLUDED.adicao,
+        adicao_titulo = EXCLUDED.adicao_titulo,
+        supressao = EXCLUDED.supressao,
+        supressao_titulo = EXCLUDED.supressao_titulo,
+        data_registro = EXCLUDED.data_registro,
+        log_registro = EXCLUDED.log_registro,
+        laudo = EXCLUDED.laudo,
+        item_numero = EXCLUDED.item_numero,
+        codigo_sinapi = EXCLUDED.codigo_sinapi
+      RETURNING id INTO v_saved_id;
+    ELSE
+      INSERT INTO public.servicos_selos (
+        id,
+        legacy_row_number,
+        selo_id,
+        chave_concatenada,
+        coluna_g,
+        poligonal_tratada,
+        localizacao_tratada,
+        proprietario,
+        proprietario_coluna,
+        coluna_i,
+        coluna_j,
+        selo_concatenado,
+        col_m_titulo,
+        col_m_valor,
+        col_o_titulo,
+        col_o_valor,
+        col_p_titulo,
+        col_p_valor,
+        col_q_titulo,
+        col_q_valor,
+        col_w_titulo,
+        col_w_valor,
+        valor_final,
+        adicao,
+        adicao_titulo,
+        supressao,
+        supressao_titulo,
+        data_registro,
+        log_registro,
+        laudo,
+        item_numero,
+        codigo_sinapi,
+        import_hash
+      )
+      VALUES (
+        v_row_id,
+        NULL,
+        nullif(trim(coalesce(v_item ->> 'selo_id', '')), '')::uuid,
+        coalesce(v_item ->> 'chave_concatenada', ''),
+        coalesce(v_item ->> 'coluna_g', ''),
+        coalesce(v_item ->> 'poligonal_tratada', ''),
+        coalesce(v_item ->> 'localizacao_tratada', ''),
+        coalesce(v_item ->> 'proprietario', ''),
+        coalesce(nullif(v_item ->> 'proprietario_coluna', ''), 'C'),
+        coalesce(v_item ->> 'coluna_i', ''),
+        coalesce(v_item ->> 'coluna_j', ''),
+        coalesce(v_item ->> 'selo_concatenado', ''),
+        coalesce(nullif(v_item ->> 'col_m_titulo', ''), 'Tipo de serviço'),
+        coalesce(v_item ->> 'col_m_valor', ''),
+        coalesce(nullif(v_item ->> 'col_o_titulo', ''), 'Serviço'),
+        coalesce(v_item ->> 'col_o_valor', ''),
+        coalesce(nullif(v_item ->> 'col_p_titulo', ''), 'Unidade medida'),
+        coalesce(v_item ->> 'col_p_valor', ''),
+        coalesce(nullif(v_item ->> 'col_q_titulo', ''), 'Quantidade'),
+        coalesce(v_item ->> 'col_q_valor', ''),
+        coalesce(nullif(v_item ->> 'col_w_titulo', ''), 'Valor final'),
+        coalesce(v_item ->> 'col_w_valor', ''),
+        nullif(trim(coalesce(v_item ->> 'valor_final', '')), '')::numeric(14, 2),
+        coalesce(nullif(trim(coalesce(v_item ->> 'adicao', '')), '')::numeric(12, 2), 0),
+        coalesce(nullif(v_item ->> 'adicao_titulo', ''), 'Adição'),
+        coalesce(nullif(trim(coalesce(v_item ->> 'supressao', '')), '')::numeric(12, 2), 0),
+        coalesce(nullif(v_item ->> 'supressao_titulo', ''), 'Supressão'),
+        coalesce(v_item ->> 'data_registro', ''),
+        coalesce(v_item ->> 'log_registro', ''),
+        coalesce(v_item ->> 'laudo', ''),
+        coalesce(v_item ->> 'item_numero', ''),
+        coalesce(v_item ->> 'codigo_sinapi', ''),
+        v_hash
+      )
+      ON CONFLICT (import_hash) DO NOTHING
+      RETURNING id INTO v_saved_id;
+    END IF;
+
+    IF v_saved_id IS NOT NULL THEN
+      v_inserted_ids := array_append(v_inserted_ids, v_saved_id);
+      v_upserted_rows := v_upserted_rows || jsonb_build_array(
+        jsonb_build_object('id', v_saved_id, 'import_hash', v_hash)
+      );
+    END IF;
+  END LOOP;
+
+  -- 2. Exclusão atômica de registros antigos com verificação otimista de versão
+  FOR v_del IN SELECT value FROM jsonb_array_elements(p_delete_items)
+  LOOP
+    v_del_id := nullif(trim(coalesce(v_del ->> 'id', '')), '')::uuid;
+    v_expected_version := coalesce(nullif(trim(coalesce(v_del ->> 'expected_version', '')), '')::integer, 1);
+    IF v_del_id IS NULL THEN
+      CONTINUE;
+    END IF;
+
+    -- Proteção dupla: nunca excluir um registro recém-inserido ou atualizado nesta mesma transação
+    IF v_del_id = ANY(v_inserted_ids) THEN
+      CONTINUE;
+    END IF;
+
+    DELETE FROM public.servicos_selos
+    WHERE id = v_del_id
+      AND version = v_expected_version
+    RETURNING id INTO v_deleted_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Conflito de versão ao substituir registro antigo (%). Toda a importação foi revertida.', v_del_id
+        USING ERRCODE = '40001';
+    END IF;
+
+    v_deleted_ids := array_append(v_deleted_ids, v_deleted_id);
+  END LOOP;
+
+  -- 3. Registro auditável das medições preservadas na substituição
+  IF p_history_items IS NOT NULL AND jsonb_typeof(p_history_items) = 'array' THEN
+    FOR v_hist IN SELECT value FROM jsonb_array_elements(p_history_items)
+    LOOP
+      v_hist_servico_id := nullif(trim(coalesce(v_hist ->> 'servico_id', '')), '')::uuid;
+      v_hist_selo_id := nullif(trim(coalesce(v_hist ->> 'selo_id', '')), '')::uuid;
+      v_hist_op_id := nullif(trim(coalesce(v_hist ->> 'client_op_id', '')), '')::uuid;
+      v_hist_adicao_ant := coalesce(nullif(trim(coalesce(v_hist ->> 'adicao_anterior', '')), '')::numeric(12, 2), 0);
+      v_hist_adicao_nova := coalesce(nullif(trim(coalesce(v_hist ->> 'adicao_nova', '')), '')::numeric(12, 2), 0);
+      v_hist_sup_ant := coalesce(nullif(trim(coalesce(v_hist ->> 'supressao_anterior', '')), '')::numeric(12, 2), 0);
+      v_hist_sup_nova := coalesce(nullif(trim(coalesce(v_hist ->> 'supressao_nova', '')), '')::numeric(12, 2), 0);
+
+      INSERT INTO public.servicos_medicoes_historico (
+        servico_id,
+        selo_id,
+        client_op_id,
+        origem,
+        responsavel,
+        adicao_anterior,
+        adicao_nova,
+        adicao_delta,
+        supressao_anterior,
+        supressao_nova,
+        supressao_delta,
+        observacao,
+        user_id
+      )
+      VALUES (
+        v_hist_servico_id,
+        v_hist_selo_id,
+        v_hist_op_id,
+        'preservacao_excel',
+        coalesce(nullif(trim(p_responsavel), ''), 'Upload PC'),
+        v_hist_adicao_ant,
+        v_hist_adicao_nova,
+        round(v_hist_adicao_nova - v_hist_adicao_ant, 2),
+        v_hist_sup_ant,
+        v_hist_sup_nova,
+        round(v_hist_sup_nova - v_hist_sup_ant, 2),
+        coalesce(v_hist ->> 'observacao', 'Medição de campo preservada na substituição Excel'),
+        v_user_id
+      )
+      ON CONFLICT (client_op_id) DO NOTHING;
+
+      v_history_count := v_history_count + 1;
+    END LOOP;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'inserted_ids', to_jsonb(v_inserted_ids),
+    'upserted_rows', v_upserted_rows,
+    'deleted_ids', to_jsonb(v_deleted_ids),
+    'history_count', v_history_count
+  );
 END;
 $$;
 
@@ -1329,6 +1784,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.servicos_selos,
   public.moradores_cpf,
   public.sync_operacoes_log,
+  public.servicos_medicoes_historico,
   public.configuracoes_app
 TO authenticated;
 
@@ -1342,6 +1798,7 @@ GRANT EXECUTE ON FUNCTION
   public.is_active_operator(),
   public.is_admin(),
   public.sync_aplicar_operacao(uuid, text, integer, boolean, jsonb),
+  public.excel_aplicar_lote_servicos(jsonb, jsonb, boolean, text, jsonb),
   public.get_supabase_storage_status()
 TO authenticated;
 

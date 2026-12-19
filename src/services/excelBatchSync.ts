@@ -34,6 +34,8 @@ export interface BatchSyncExecutionResult {
   skippedByConstraintCount: number;
   failedChunks: number;
   errorMessage?: string;
+  atomicTransactionUsed?: boolean;
+  historyRecordedCount?: number;
 }
 
 function nowTimestampBR(): string {
@@ -272,6 +274,16 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
   let replacedLegacyCount = 0;
   let preservedMeasurementsCount = 0;
   const rowsToDelete: Array<{ id: string; expectedVersion: number }> = [];
+  const preservedHistoryDrafts: Array<{
+    targetRow: ExcelParsedServicoRow;
+    oldRowId: string | null;
+    seloId: string | null;
+    adicaoAnterior: number;
+    adicaoNova: number;
+    supressaoAnterior: number;
+    supressaoNova: number;
+    observacao: string;
+  }> = [];
   // Se a chave já existe, o upsert de substituição atualizará essa linha.
   // Não a inclua na lista de exclusão, pois isso apagaria o registro recém-atualizado.
   const incomingImportHashes = new Set(workingRows.map((row) => row.importHash));
@@ -420,6 +432,18 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
             ? `${oldLog}\n${targetNew.logAlteracao}`
             : oldLog;
         }
+        preservedHistoryDrafts.push({
+          targetRow: targetNew,
+          oldRowId: oldRow.id ? String(oldRow.id) : null,
+          seloId: oldRow.selo_id ? String(oldRow.selo_id) : null,
+          adicaoAnterior: 0,
+          adicaoNova: oldAdicao,
+          supressaoAnterior: 0,
+          supressaoNova: oldSupressao,
+          observacao: oldRow.id
+            ? `Medição preservada do registro ${oldRow.id} (${targetNew.sourceFile})`
+            : `Medição preservada na substituição (${targetNew.sourceFile})`,
+        });
         preservedMeasurementsCount += 1;
       }
 
@@ -440,10 +464,239 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
 
   }
 
-  const chunkSize = 200;
   const nowStr = nowTimestampBR();
   const todayStr = todayDateBR();
   const respClean = responsavel.trim() || "Upload PC";
+
+  // Tentativa prioritária: transação SQL atômica única (tudo-ou-nada + histórico de medições)
+  const MAX_ATOMIC_RPC_ROWS = 2000;
+  if (typeof supabase.rpc === "function" && workingRows.length <= MAX_ATOMIC_RPC_ROWS) {
+    const atomicPrepared = workingRows.map((row, idx) => {
+      const id =
+        (replacePrevExcel ? existingExcelIdByHash.get(row.importHash) : undefined) ||
+        generateUuid();
+      const matchedSeloId =
+        rowMatchedSeloIds.get(rows[idx]) ?? findMatchingSeloId(row, localSelos);
+      const dataReg = row.dataVisita || todayStr;
+      const logReg =
+        row.logAlteracao || `[${nowStr}] ${respClean}: Importado via Excel (${row.sourceFile})`;
+      const qtdDisplay = formatNumberBR(row.quantidade, 3);
+      const valorFinalDisplay = formatNumberBR(row.valorFinal, 2);
+      const payload = {
+        id,
+        selo_id: matchedSeloId,
+        chave_concatenada: row.seloConcatenado || `${row.quadra}${row.unidade}`.trim(),
+        coluna_g: row.colunaG,
+        poligonal_tratada: row.poligonalTratada,
+        localizacao_tratada: row.localizacaoTratada,
+        proprietario: row.titular,
+        proprietario_coluna: "C",
+        coluna_i: row.quadra,
+        coluna_j: row.unidade,
+        selo_concatenado: row.seloConcatenado,
+        col_m_titulo: "Tipo de serviço",
+        col_m_valor: row.tipoServico,
+        col_o_titulo: "Serviço",
+        col_o_valor: row.servico,
+        col_p_titulo: "Unidade medida",
+        col_p_valor: row.unidadeMedida,
+        col_q_titulo: "Quantidade",
+        col_q_valor: qtdDisplay,
+        col_w_titulo: "Valor final",
+        col_w_valor: valorFinalDisplay,
+        valor_final: row.valorFinal,
+        adicao: row.adicao,
+        adicao_titulo: "Adição",
+        supressao: row.supressao,
+        supressao_titulo: "Supressão",
+        data_registro: dataReg,
+        log_registro: logReg,
+        laudo: row.laudo,
+        item_numero: row.itemNumero,
+        codigo_sinapi: row.codigoSinapi,
+        import_hash: row.importHash,
+      };
+      return {
+        row,
+        id,
+        matchedSeloId,
+        dataReg,
+        logReg,
+        qtdDisplay,
+        valorFinalDisplay,
+        payload,
+      };
+    });
+
+    const idByTargetRow = new Map<ExcelParsedServicoRow, { id: string; seloId: string | null }>();
+    for (const p of atomicPrepared) {
+      idByTargetRow.set(p.row, { id: p.id, seloId: p.matchedSeloId });
+    }
+
+    const rpcHistory = preservedHistoryDrafts.map((h) => {
+      const target = idByTargetRow.get(h.targetRow);
+      return {
+        servico_id: target?.id || null,
+        selo_id: target?.seloId || h.seloId || null,
+        client_op_id: generateUuid(),
+        adicao_anterior: h.adicaoAnterior,
+        adicao_nova: h.adicaoNova,
+        supressao_anterior: h.supressaoAnterior,
+        supressao_nova: h.supressaoNova,
+        observacao: h.observacao,
+      };
+    });
+
+    const { data: rpcData, error: rpcError } = await supabase.rpc(
+      "excel_aplicar_lote_servicos",
+      {
+        p_rows: atomicPrepared.map((p) => p.payload),
+        p_delete_items: rowsToDelete.map((r) => ({
+          id: r.id,
+          expected_version: r.expectedVersion,
+        })),
+        p_replace_existing: replacePrevExcel,
+        p_responsavel: respClean,
+        p_history_items: rpcHistory,
+      },
+    );
+
+    if (!rpcError && rpcData && typeof rpcData === "object") {
+      const resObj = rpcData as {
+        ok?: boolean;
+        inserted_ids?: unknown[];
+        upserted_rows?: Array<{ id?: string; import_hash?: string }>;
+        deleted_ids?: unknown[];
+        history_count?: number;
+      };
+      const returnedIdByHash = new Map<string, string>();
+      if (Array.isArray(resObj.upserted_rows)) {
+        for (const item of resObj.upserted_rows) {
+          if (item?.import_hash && item?.id) {
+            returnedIdByHash.set(String(item.import_hash), String(item.id));
+          }
+        }
+      }
+      const insertedIdSet = new Set(
+        (Array.isArray(resObj.inserted_ids) ? resObj.inserted_ids : []).map((id) => String(id)),
+      );
+      const deletedIds = (Array.isArray(resObj.deleted_ids) ? resObj.deleted_ids : []).map((id) =>
+        String(id),
+      );
+
+      const persistedItems: ServicoSeloItem[] = [];
+      let atomicSkipped = 0;
+      for (const p of atomicPrepared) {
+        const persistedId = returnedIdByHash.get(p.row.importHash) || p.id;
+        if (
+          !returnedIdByHash.has(p.row.importHash) &&
+          !insertedIdSet.has(p.id)
+        ) {
+          atomicSkipped += 1;
+          continue;
+        }
+        persistedItems.push({
+          id: persistedId,
+          selo_id: p.matchedSeloId,
+          rowNumber: 0,
+          colunaG: p.row.colunaG,
+          poligonalTratada: p.row.poligonalTratada,
+          localizacaoTratada: p.row.localizacaoTratada,
+          proprietario: p.row.titular,
+          proprietarioColuna: "C",
+          colunaI: p.row.quadra,
+          colunaJ: p.row.unidade,
+          seloConcatenado: p.row.seloConcatenado,
+          chaveConcatenada: p.row.seloConcatenado,
+          colM: {
+            coluna: "M",
+            titulo: "Tipo de serviço",
+            valor: p.row.tipoServico,
+            valorFormatado: p.row.tipoServico,
+          },
+          colO: {
+            coluna: "O",
+            titulo: "Serviço",
+            valor: p.row.servico,
+            valorFormatado: p.row.servico,
+          },
+          colP: {
+            coluna: "P",
+            titulo: "Unidade medida",
+            valor: p.row.unidadeMedida,
+            valorFormatado: p.row.unidadeMedida,
+          },
+          colQ: {
+            coluna: "Q",
+            titulo: "Quantidade",
+            valor: p.row.quantidade,
+            valorFormatado: p.qtdDisplay,
+          },
+          colW: {
+            coluna: "W",
+            titulo: "Valor final",
+            valor: p.row.valorFinal,
+            valorFormatado: p.valorFinalDisplay,
+          },
+          valorFinal: parseMoneyValue(p.row.valorFinal),
+          adicao: p.row.adicao,
+          adicaoTitulo: "Adição",
+          supressao: p.row.supressao,
+          supressaoTitulo: "Supressão",
+          dataRegistro: p.dataReg,
+          logRegistro: p.logReg,
+          laudo: p.row.laudo || null,
+          itemNumero: p.row.itemNumero || null,
+          codigoSinapi: p.row.codigoSinapi || null,
+          importHash: p.row.importHash || null,
+          version: 1,
+          updated_at: new Date().toISOString(),
+        });
+      }
+
+      if (persistedItems.length > 0) {
+        await db.servicos_selos.bulkPut(persistedItems.map(toServicoSeloRecord));
+      }
+      if (deletedIds.length > 0) {
+        await db.servicos_selos.bulkDelete(deletedIds);
+      }
+
+      onProgress?.({ sent: workingRows.length, total: workingRows.length });
+
+      return {
+        insertedCount: persistedItems.length,
+        replacedLegacyCount: deletedIds.length,
+        preservedMeasurementsCount,
+        skippedByConstraintCount: atomicSkipped,
+        failedChunks: 0,
+        atomicTransactionUsed: true,
+        historyRecordedCount: Number(resObj.history_count ?? 0),
+      };
+    }
+
+    if (rpcError) {
+      const rpcMsg = String(rpcError.message || "");
+      const rpcCode = String((rpcError as { code?: string }).code || "");
+      const rpcMissing =
+        rpcCode === "PGRST202" ||
+        rpcCode === "42883" ||
+        /excel_aplicar_lote_servicos|could not find the function/i.test(rpcMsg);
+      if (!rpcMissing) {
+        // Falha real dentro da transação SQL: rollback automático garantido pelo PostgreSQL
+        return {
+          insertedCount: 0,
+          replacedLegacyCount: 0,
+          preservedMeasurementsCount: 0,
+          skippedByConstraintCount: 0,
+          failedChunks: 1,
+          errorMessage: `Importação revertida integralmente (nenhum registro foi alterado): ${rpcMsg}`,
+          atomicTransactionUsed: true,
+        };
+      }
+    }
+  }
+
+  const chunkSize = 200;
 
   let insertedCount = 0;
   let skippedByConstraintCount = 0;
