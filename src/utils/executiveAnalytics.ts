@@ -12,7 +12,11 @@ import type {
   ServicoSeloItem,
 } from "../types/checklist";
 import { resolveAreaByLocationName } from "./areaResolution";
-import { consolidateSeloServiceRows } from "./servicosFinancials";
+import {
+  computeRowFinancialBreakdown,
+  consolidateSeloServiceRows,
+  getServicoOrigemInfo,
+} from "./servicosFinancials";
 
 export { resolveAreaByLocationName } from "./areaResolution";
 
@@ -58,6 +62,12 @@ export interface SeloOrcamentoAuditado {
   qtdItens: number;
   duplicatasIgnoradas?: number;
   valorDuplicadoIgnorado?: number;
+  valorCalculadoTotal?: number;
+  planilhaCount?: number;
+  excelCount?: number;
+  qtdArquivosExcel?: number;
+  origensMixtas?: boolean;
+  origensResumo?: string;
   servicoIds?: string[];
 }
 
@@ -156,10 +166,14 @@ export function computeSelosOrcamentoResumo(params: {
       proprietario: string;
       status: "em_andamento" | "finalizado" | null;
       valorFinalTotal: number;
+      valorCalculadoTotal: number;
       hasValorFinal: boolean;
       qtdItens: number;
       duplicatasIgnoradas: number;
       valorDuplicadoIgnorado: number;
+      planilhaCount: number;
+      excelCount: number;
+      excelFileLabels: Set<string>;
       servicoIds: string[];
     }
   >();
@@ -268,10 +282,14 @@ export function computeSelosOrcamentoResumo(params: {
         proprietario: String(item.proprietario || "").trim(),
         status: matchedSelo?.status ?? null,
         valorFinalTotal: 0,
+        valorCalculadoTotal: 0,
         hasValorFinal: false,
         qtdItens: 0,
         duplicatasIgnoradas: 0,
         valorDuplicadoIgnorado: 0,
+        planilhaCount: 0,
+        excelCount: 0,
+        excelFileLabels: new Set<string>(),
         servicoIds: [],
       };
       groups.set(key, entry);
@@ -279,6 +297,16 @@ export function computeSelosOrcamentoResumo(params: {
 
     if (item.id) {
       entry.servicoIds.push(item.id);
+    }
+
+    const origem = getServicoOrigemInfo(item);
+    if (origem.kind === "planilha") {
+      entry.planilhaCount += 1;
+    } else if (origem.kind === "excel") {
+      entry.excelCount += 1;
+      if (origem.label && origem.label !== "Importado via Excel") {
+        entry.excelFileLabels.add(origem.label);
+      }
     }
 
     if (!entry.proprietario && item.proprietario) {
@@ -299,6 +327,9 @@ export function computeSelosOrcamentoResumo(params: {
     entry.valorDuplicadoIgnorado =
       Math.round((entry.valorDuplicadoIgnorado + consolidated.valueIgnored) * 100) / 100;
     const val = getServicoValorFinal(item);
+    const fin = computeRowFinancialBreakdown(item);
+    entry.valorCalculadoTotal =
+      Math.round((entry.valorCalculadoTotal + fin.valorFinalCalculado) * 100) / 100;
     if (val !== null) {
       entry.valorFinalTotal = Math.round((entry.valorFinalTotal + val) * 100) / 100;
       entry.hasValorFinal = true;
@@ -330,6 +361,16 @@ export function computeSelosOrcamentoResumo(params: {
       Math.round((g.valorFinalTotal / SELO_TETO_ORCAMENTO) * 1000) / 10;
     const isAcima = g.valorFinalTotal > SELO_TETO_ORCAMENTO;
 
+    const qtdArquivosExcel = g.excelFileLabels.size;
+    const mixedSheetAndExcel = g.planilhaCount > 0 && g.excelCount > 0;
+    const mixedMultipleExcels = qtdArquivosExcel > 1;
+    const origensMixtas = mixedSheetAndExcel || mixedMultipleExcels;
+    const origensResumo = mixedSheetAndExcel
+      ? `Mistura: Planilha Google (${g.planilhaCount}) + Excel (${g.excelCount})`
+      : mixedMultipleExcels
+        ? `Mistura: ${qtdArquivosExcel} arquivos Excel no mesmo selo`
+        : undefined;
+
     const auditItem: SeloOrcamentoAuditado = {
       key: g.key,
       numeroSelo: g.numeroSelo,
@@ -346,6 +387,12 @@ export function computeSelosOrcamentoResumo(params: {
       qtdItens: g.qtdItens,
       duplicatasIgnoradas: g.duplicatasIgnoradas,
       valorDuplicadoIgnorado: g.valorDuplicadoIgnorado,
+      valorCalculadoTotal: g.valorCalculadoTotal,
+      planilhaCount: g.planilhaCount,
+      excelCount: g.excelCount,
+      qtdArquivosExcel,
+      origensMixtas,
+      origensResumo,
       servicoIds: g.servicoIds,
     };
 

@@ -161,4 +161,46 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
     expect(summary.duplicatasIgnoradas).toBe(0);
     expect(summary.totalAdicaoQtd).toBe(8);
   });
+
+  it("reconciles legacy blank-metadata rows 1-to-1 against matching populated Excel rows without losing distinct items", () => {
+    const summary = summarize([
+      service({
+        id: "legacy-sheet-row",
+        rowNumber: 12,
+        proprietario: "CARLOS JOSE DA SILVA",
+        laudo: "",
+        itemNumero: "",
+        codigoSinapi: "",
+        logRegistro: "[10/12/2026] Sheets: Importado",
+      }),
+      service({
+        id: "excel-populated-row",
+        rowNumber: 0,
+        proprietario: "Carlos José da Silva",
+        laudo: "L02",
+        itemNumero: "1.1",
+        codigoSinapi: "87775",
+        logRegistro: "[18/12/2026] Admin: Importado via Excel (QG_U02_LE_69814473472_Carlos_Jose_da_Silva.xlsx)",
+      }),
+      service({
+        id: "excel-distinct-row",
+        rowNumber: 0,
+        proprietario: "Carlos José da Silva",
+        laudo: "L02",
+        itemNumero: "1.2",
+        codigoSinapi: "88489",
+        colO: { coluna: "O", titulo: "Serviço", valor: "PINTURA", valorFormatado: "PINTURA" },
+      }),
+    ]);
+
+    expect(summary.itens).toHaveLength(2);
+    expect(summary.duplicatasIgnoradas).toBe(1);
+    expect(summary.valorDuplicadoIgnorado).toBe(100);
+    expect(summary.valorOriginalTotal).toBe(200);
+    expect(summary.valorFinalCalculadoTotal).toBe(200);
+    expect(summary.itens.map((x) => x.item.id)).toEqual([
+      "excel-populated-row",
+      "excel-distinct-row",
+    ]);
+  });
 });

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -137,6 +137,7 @@ interface SyncQueueViewProps {
     qtd_selos_previstos?: number | null;
   }) => Promise<void>;
   onMigrationComplete: (forceFullServicosPull?: boolean) => Promise<void>;
+  onBusyChange?: (label: string | null) => void;
   onSignOut: () => Promise<void>;
 }
 
@@ -160,6 +161,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   onAppsScriptValidated,
   onCreateCadastro,
   onMigrationComplete,
+  onBusyChange,
   onSignOut,
 }) => {
   const isDesktop = useIsDesktop();
@@ -227,6 +229,71 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
   const isAdmin = !supabaseReady || userProfile?.role === "administrador";
   const conflictItems = outbox.filter((o) => o.status === "conflito");
   const pendingOrErrorItems = outbox.filter((o) => o.status !== "conflito");
+
+  const activeAction = useMemo<{ label: string; detail?: string | null } | null>(() => {
+    if (syncStatus.syncing) {
+      return { label: "Sincronizando fila com Supabase..." };
+    }
+    if (dedupExecuting) {
+      return { label: "Removendo duplicados com segurança...", detail: dedupProgress };
+    }
+    if (dedupScanning) {
+      return { label: "Auditando duplicados no banco...", detail: dedupProgress };
+    }
+    if (conflictCleaning) {
+      return { label: "Limpando selos selecionados...", detail: conflictProgress };
+    }
+    if (conflictScanning) {
+      return { label: "Analisando selos auto-criados...", detail: conflictProgress };
+    }
+    if (restoringRecovery) {
+      return { label: "Restaurando registros de campo..." };
+    }
+    if (scanningRecovery) {
+      return { label: "Verificando histórico de campo..." };
+    }
+    if (pushingToSheets) {
+      return {
+        label: "Atualizando backup no Google Sheets...",
+        detail: pushSheetsProgress,
+      };
+    }
+    if (migrating) {
+      return {
+        label: migrationProgress?.stage || "Lendo backup Google Sheets...",
+        detail: migrationProgress?.detail || null,
+      };
+    }
+    if (healthLoading) {
+      return { label: "Verificando saúde do Supabase e Vercel..." };
+    }
+    return null;
+  }, [
+    syncStatus.syncing,
+    dedupExecuting,
+    dedupProgress,
+    dedupScanning,
+    conflictCleaning,
+    conflictProgress,
+    conflictScanning,
+    restoringRecovery,
+    scanningRecovery,
+    pushingToSheets,
+    pushSheetsProgress,
+    migrating,
+    migrationProgress,
+    healthLoading,
+  ]);
+
+  useEffect(() => {
+    onBusyChange?.(activeAction?.label || null);
+  }, [activeAction?.label, onBusyChange]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChange?.(null);
+    };
+  }, [onBusyChange]);
 
   useEffect(() => {
     if (
@@ -876,40 +943,11 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </Suspense>
       ) : (
         <>
-      {(() => {
-        const activeAction: { label: string; detail?: string | null } | null =
-          syncStatus.syncing
-            ? { label: "Sincronizando fila com Supabase..." }
-            : dedupExecuting
-              ? { label: "Removendo duplicados com segurança...", detail: dedupProgress }
-              : dedupScanning
-                ? { label: "Auditando duplicados no banco...", detail: dedupProgress }
-                : conflictCleaning
-                  ? { label: "Limpando selos selecionados...", detail: conflictProgress }
-                  : conflictScanning
-                    ? { label: "Analisando selos auto-criados...", detail: conflictProgress }
-                    : restoringRecovery
-                      ? { label: "Restaurando registros de campo..." }
-                      : scanningRecovery
-                        ? { label: "Verificando histórico de campo..." }
-                        : pushingToSheets
-                          ? { label: "Atualizando backup no Google Sheets...", detail: pushSheetsProgress }
-                          : migrating
-                            ? {
-                                label: migrationProgress?.stage || "Lendo backup Google Sheets...",
-                                detail: migrationProgress?.detail || null,
-                              }
-                            : healthLoading
-                              ? { label: "Verificando saúde do Supabase e Vercel..." }
-                              : null;
-        return (
-          <ActionClockBanner
-            active={Boolean(activeAction)}
-            label={activeAction?.label || ""}
-            detail={activeAction?.detail}
-          />
-        );
-      })()}
+      <ActionClockBanner
+        active={Boolean(activeAction)}
+        label={activeAction?.label || ""}
+        detail={activeAction?.detail}
+      />
       {/* Resumo de Status + Conta */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">

@@ -202,6 +202,7 @@ export default function App() {
     lastError: null,
   });
   const [showConflictModal, setShowConflictModal] = useState(false);
+  const [syncTabBusyLabel, setSyncTabBusyLabel] = useState<string | null>(null);
   const [servicosLookupTarget, setServicosLookupTarget] = useState<{
     localizacao: string;
     poligonal: string;
@@ -644,6 +645,7 @@ export default function App() {
   }
 
   const totalPendingAttention = syncStatus.pendingCount + syncStatus.errorCount;
+  const isSyncActivityRunning = syncStatus.syncing || Boolean(syncTabBusyLabel);
   const conflicts = outbox.filter((o) => o.status === "conflito");
   const currentTabTheme = TAB_THEMES[activeTab];
 
@@ -702,23 +704,13 @@ export default function App() {
               <span>Serviços Selos</span>
             </button>
             {canManageAdmin && (
-              <button
-                type="button"
+              <FilaSyncTabButton
+                active={activeTab === "sync"}
+                busy={isSyncActivityRunning}
+                busyLabel={syncTabBusyLabel || (syncStatus.syncing ? "Sincronizando..." : null)}
+                pendingCount={totalPendingAttention + conflicts.length}
                 onClick={() => switchTab("sync")}
-                className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
-                  activeTab === "sync"
-                    ? TAB_THEMES.sync.desktopActive
-                    : TAB_THEMES.sync.desktopInactive
-                }`}
-              >
-                <RefreshCw className="w-4 h-4 text-amber-700" />
-                <span>Fila &amp; Sync</span>
-                {(totalPendingAttention > 0 || conflicts.length > 0) && (
-                  <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
-                    ({totalPendingAttention + conflicts.length})
-                  </span>
-                )}
-              </button>
+              />
             )}
           </nav>
 
@@ -1028,6 +1020,7 @@ export default function App() {
                 onMigrationComplete={(forceFullServicosPull) =>
                   triggerSync(false, Boolean(forceFullServicosPull))
                 }
+                onBusyChange={setSyncTabBusyLabel}
                 onSignOut={handleSignOut}
               />
             </Suspense>
@@ -1121,7 +1114,7 @@ export default function App() {
               <span className={`absolute top-0 left-2 right-2 h-[3px] rounded-b-full ${TAB_THEMES.sync.mobileTopBar}`} />
             )}
             <div className="relative">
-              <RefreshCw className={`w-5 h-5 ${syncStatus.syncing ? "animate-spin" : ""} ${activeTab === "sync" ? "text-amber-700" : "text-amber-700/60"}`} />
+              <RefreshCw className={`w-5 h-5 ${isSyncActivityRunning ? "animate-spin" : ""} ${activeTab === "sync" ? "text-amber-700" : "text-amber-700/60"}`} />
               {(totalPendingAttention > 0 || conflicts.length > 0) && (
                 <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-600 text-white text-[10px] font-bold flex items-center justify-center font-mono-tabular">
                   {totalPendingAttention + conflicts.length}
@@ -1164,6 +1157,43 @@ const HeaderSyncButton: React.FC<{
           <Clock className="w-3 h-3 shrink-0" />
           <span>{formatElapsedClock(elapsedSeconds)}</span>
         </span>
+      )}
+    </button>
+  );
+};
+
+const FilaSyncTabButton: React.FC<{
+  active: boolean;
+  busy: boolean;
+  busyLabel: string | null;
+  pendingCount: number;
+  onClick: () => void;
+}> = ({ active, busy, busyLabel, pendingCount, onClick }) => {
+  const elapsedSeconds = useElapsedClock(busy);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={busy && busyLabel ? busyLabel : "Fila e sincronização"}
+      className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
+        active ? TAB_THEMES.sync.desktopActive : TAB_THEMES.sync.desktopInactive
+      }`}
+    >
+      <RefreshCw
+        className={`w-4 h-4 text-amber-700 ${busy ? "animate-spin" : ""}`}
+      />
+      <span>Fila &amp; Sync</span>
+      {busy ? (
+        <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 border border-amber-300 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-amber-900">
+          <Clock className="w-2.5 h-2.5 shrink-0" />
+          <span>{formatElapsedClock(elapsedSeconds)}</span>
+        </span>
+      ) : (
+        pendingCount > 0 && (
+          <span className="font-mono-tabular text-[11px] font-bold text-amber-800">
+            ({pendingCount})
+          </span>
+        )
       )}
     </button>
   );

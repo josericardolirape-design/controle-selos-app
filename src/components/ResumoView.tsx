@@ -2668,6 +2668,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                       <div key={owner.id}>
                                         {owner.proprietario || "Titular sem nome"} ·{" "}
                                         {maskCpf(owner.cpf_digits || owner.cpf)}
+                                        {owner.origem && (auditOwners.length > 1 || ownerMatchStatus !== "Titular confere") && (
+                                          <span className="ml-1 text-[9px] uppercase text-slate-400">
+                                            ({owner.origem})
+                                          </span>
+                                        )}
                                       </div>
                                     ))}
                                   </div>
@@ -2690,6 +2695,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
+                                {item.origensMixtas && item.origensResumo && (
+                                  <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
+                                    {item.origensResumo}
+                                  </div>
+                                )}
                                 {(item.duplicatasIgnoradas ?? 0) > 0 && (
                                   <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
                                     {item.duplicatasIgnoradas} linha(s) duplicada(s) ignorada(s)

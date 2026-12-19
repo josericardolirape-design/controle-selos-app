@@ -3,6 +3,7 @@ import {
   buildChecklistBudgetLookup,
   buildChecklistOwnerNamesBySealId,
   formatChecklistLot,
+  formatChecklistPoligonal,
 } from "../utils/checklistDisplay";
 import { matchBudgetAuditOwners } from "../utils/budgetAuditOwners";
 
@@ -21,6 +22,17 @@ describe("formatChecklistLot", () => {
   it("formats common numbered lot prefixes without changing unrelated text", () => {
     expect(formatChecklistLot("02 B")).toBe("Lote 2B");
     expect(formatChecklistLot("Nº 007")).toBe("Lote 7");
+  });
+});
+
+describe("formatChecklistPoligonal", () => {
+  it("formats numeric and prefixed polygons as Pol X while keeping unrelated labels intact", () => {
+    expect(formatChecklistPoligonal("2")).toBe("Pol 2");
+    expect(formatChecklistPoligonal("02")).toBe("Pol 2");
+    expect(formatChecklistPoligonal("Poligonal 03")).toBe("Pol 3");
+    expect(formatChecklistPoligonal("Pol. 4b")).toBe("Pol 4B");
+    expect(formatChecklistPoligonal("Setor Norte")).toBe("Setor Norte");
+    expect(formatChecklistPoligonal("  ")).toBe("");
   });
 });
 

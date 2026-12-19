@@ -64,6 +64,21 @@ export function formatChecklistLot(value?: string | null): string {
   return match ? `Lote ${Number(match[1])}${(match[2] || "").toUpperCase()}` : clean;
 }
 
+export function formatChecklistPoligonal(value?: string | null): string {
+  const clean = String(value || "").trim();
+  if (!clean) return "";
+
+  const match = clean.match(/^(?:pol(?:igonal)?\.?\s*)?0*(\d+)(?:\s*([a-z]))?$/i);
+  if (match) {
+    return `Pol ${Number(match[1])}${(match[2] || "").toUpperCase()}`;
+  }
+  const prefixed = clean.match(/^pol(?:igonal)?\.?\s+(.+)$/i);
+  if (prefixed?.[1]) {
+    return `Pol ${prefixed[1].trim()}`;
+  }
+  return clean;
+}
+
 export function buildChecklistOwnerNamesBySealId(
   seals: ChecklistSealMatch[],
   owners: ChecklistOwnerRecord[],

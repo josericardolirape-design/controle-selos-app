@@ -64,6 +64,7 @@ import {
   buildChecklistBudgetLookup,
   buildChecklistOwnerNamesBySealId,
   formatChecklistLot,
+  formatChecklistPoligonal,
   type ChecklistBudgetAudit,
   type ChecklistBudgetLookup,
   type ChecklistOwnerRecord,
@@ -1518,7 +1519,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                 : "bg-slate-50 text-slate-800 border-slate-200 hover:border-slate-300"
                             }`}
                           >
-                            <span className="truncate">{poly}</span>
+                            <span className="truncate">{formatChecklistPoligonal(poly)}</span>
                             {(openCount > 0 || (prevCount !== null && prevCount !== undefined)) && (
                               <span
                                 className={`text-[11px] font-mono-tabular shrink-0 ${
@@ -1863,7 +1864,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     </div>
                     <div className="text-base sm:text-lg font-bold text-slate-900 truncate">
                       {selectedLocalizacao} <span className="text-slate-400 font-normal">/</span>{" "}
-                      {selectedPoligonal}
+                      {formatChecklistPoligonal(selectedPoligonal)}
                     </div>
                   </div>
                   <div className="text-xs font-medium text-slate-600 font-mono-tabular text-right">
@@ -2041,7 +2042,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                       <span>
                         Nenhum mapa enviado ainda para{" "}
                         <strong>
-                          {selectedLocalizacao} ({selectedPoligonal})
+                          {selectedLocalizacao} ({formatChecklistPoligonal(selectedPoligonal)})
                         </strong>
                         . O administrador pode enviar a imagem ou PDF no PC pela aba{" "}
                         <strong>Fila &amp; Sync → Mapa da Região</strong>.

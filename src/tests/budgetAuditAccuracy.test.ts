@@ -112,4 +112,31 @@ describe("budget ceiling audit accuracy", () => {
       getBudgetAuditOwnerMatchStatus(owners, ["Karla Soares da Silva"]),
     ).toBe("Divergência: múltiplos titulares/CPFs");
   });
+
+  it("flags mixed origins when a seal combines legacy Google Sheets rows with Excel rows", () => {
+    const summary = computeSelosOrcamentoResumo({
+      servicos: [
+        {
+          ...service("sheet-extra", "SERVICO ANTIGO PLANILHA", 3875.31, "Carlos José da Silva"),
+          rowNumber: 15,
+          logRegistro: "[10/12/2026] Sheets",
+        },
+        {
+          ...service("excel-main", "REBOCO", 15915.9, "Carlos José da Silva"),
+          rowNumber: 0,
+          logRegistro: "[18/12/2026] Admin: Importado via Excel (QG_U02_LE_69814473472_Carlos_Jose_da_Silva.xlsx)",
+        },
+      ],
+      selos: [seal],
+      areas: [area],
+    });
+
+    expect(summary.todosAuditados).toHaveLength(1);
+    expect(summary.todosAuditados[0].origensMixtas).toBe(true);
+    expect(summary.todosAuditados[0].planilhaCount).toBe(1);
+    expect(summary.todosAuditados[0].excelCount).toBe(1);
+    expect(summary.todosAuditados[0].origensResumo).toBe(
+      "Mistura: Planilha Google (1) + Excel (1)",
+    );
+  });
 });

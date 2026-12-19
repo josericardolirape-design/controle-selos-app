@@ -660,34 +660,51 @@ function findDuplicateServiceRows(
   const duplicateInfoByIndex = new Map<number, { count: number; valueIgnored: number }>();
   const consolidatedRows = new Map<number, ServicoSeloItem>();
 
-  for (const group of groups.values()) {
-    if (group.length < 2) continue;
+  const hasAnyIdentityMetadata = (row: ServicoSeloItem): boolean =>
+    Boolean(
+      String(row.laudo || "").trim() ||
+        String(row.itemNumero || "").trim() ||
+        String(row.codigoSinapi || "").trim(),
+    );
+
+  const consolidateCluster = (
+    cluster: Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>,
+    preferPopulatedMetadata: boolean,
+  ) => {
+    if (cluster.length < 2) return;
 
     const latestExcelTimestamp = (row: ServicoSeloItem) =>
       getServicoOrigemInfo(row).kind === "excel" ? getRowRevisionTimestamp(row) : 0;
-    group.sort((a, b) => {
+    cluster.sort((a, b) => {
       const aEdited = a.fin.adicao > 0 || a.fin.supressao > 0;
       const bEdited = b.fin.adicao > 0 || b.fin.supressao > 0;
       if (aEdited !== bEdited) return aEdited ? -1 : 1;
+      if (preferPopulatedMetadata) {
+        const aHasMeta = hasAnyIdentityMetadata(a.row);
+        const bHasMeta = hasAnyIdentityMetadata(b.row);
+        if (aHasMeta !== bHasMeta) return aHasMeta ? -1 : 1;
+      }
       if (Boolean(a.row._pending) !== Boolean(b.row._pending)) {
         return a.row._pending ? -1 : 1;
       }
       const aOrigin = getServicoOrigemInfo(a.row).kind;
       const bOrigin = getServicoOrigemInfo(b.row).kind;
       if (aOrigin !== bOrigin) {
-        const rank = { planilha: 0, excel: 1, app: 2 };
+        const rank = preferPopulatedMetadata
+          ? { excel: 0, planilha: 1, app: 2 }
+          : { planilha: 0, excel: 1, app: 2 };
         return rank[aOrigin] - rank[bOrigin];
       }
       const timestampDiff = latestExcelTimestamp(b.row) - latestExcelTimestamp(a.row);
       return timestampDiff || a.index - b.index;
     });
 
-    const winner = group[0];
+    const winner = cluster[0];
     let mergedAdicao = winner.fin.adicao;
     let mergedSupressao = winner.fin.supressao;
     const absorbed: Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }> = [];
 
-    for (const candidate of group.slice(1)) {
+    for (const candidate of cluster.slice(1)) {
       const adicaoConflict =
         candidate.fin.adicao > 0 &&
         mergedAdicao > 0 &&
@@ -710,7 +727,7 @@ function findDuplicateServiceRows(
       absorbed.push(candidate);
     }
 
-    if (absorbed.length === 0) continue;
+    if (absorbed.length === 0) return;
 
     const needsEditMarker =
       (mergedAdicao > 0 || mergedSupressao > 0) && !hasAppEditLog(winner.row);
@@ -729,18 +746,79 @@ function findDuplicateServiceRows(
       consolidatedRow,
       catalogoUnitPriceMap,
     );
+    const prevInfo = duplicateInfoByIndex.get(winner.index);
     const valueIgnored = round2(
-      winner.fin.valorFinalCalculado +
+      (prevInfo?.valueIgnored ?? 0) +
+        winner.fin.valorFinalCalculado +
         absorbed.reduce((sum, item) => sum + item.fin.valorFinalCalculado, 0) -
         consolidatedFin.valorFinalCalculado,
     );
 
     consolidatedRows.set(winner.index, consolidatedRow);
     duplicateInfoByIndex.set(winner.index, {
-      count: absorbed.length,
+      count: (prevInfo?.count ?? 0) + absorbed.length,
       valueIgnored,
     });
     absorbed.forEach(({ index }) => duplicateIndexes.add(index));
+  };
+
+  // Passagem 1: correspondência estrita (inclui proprietário e laudo/item/SINAPI).
+  for (const group of groups.values()) {
+    consolidateCluster(group, false);
+  }
+
+  // Passagem 2: concilia linhas legadas sem metadados (ex.: Planilha Google antiga ou Excel pré-SINAPI)
+  // com a linha correspondente com metadados preenchidos — 1 para 1, somente quando tipo, descrição,
+  // unidade, quantidade, preço unitário e valor original coincidem exatamente.
+  const crossOriginBuckets = new Map<
+    string,
+    Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>
+  >();
+  servicos.forEach((row, index) => {
+    if (duplicateIndexes.has(index) || row._conflict || isRowAppAdded(row)) return;
+    const description = normalizeArea(row.colO?.valorFormatado || "");
+    if (!description) return;
+    const effectiveRow = consolidatedRows.get(index) || row;
+    const fin = computeRowFinancialBreakdown(effectiveRow, catalogoUnitPriceMap);
+    const looseKey = JSON.stringify([
+      resolveCanonicalServicoSeal(effectiveRow, sealIndex).key,
+      normalizeArea(effectiveRow.colM?.valorFormatado || ""),
+      description,
+      normalizeArea(fin.unidadeLabel),
+      round3(fin.qtdOriginal),
+      fin.unitPrice === null ? null : round4(fin.unitPrice),
+      round2(fin.valorOriginal),
+    ]);
+    const list = crossOriginBuckets.get(looseKey) || [];
+    list.push({ index, row: effectiveRow, fin });
+    crossOriginBuckets.set(looseKey, list);
+  });
+
+  for (const bucket of crossOriginBuckets.values()) {
+    if (bucket.length < 2) continue;
+    const populated = bucket.filter((entry) => hasAnyIdentityMetadata(entry.row));
+    const blank = bucket.filter((entry) => !hasAnyIdentityMetadata(entry.row));
+    // Só concilia automaticamente quando há linhas sem metadados e linhas com metadados preenchidos
+    // (ou origens mistas planilha × excel), preservando linhas distintas com metadados próprios.
+    if (populated.length > 0 && blank.length > 0) {
+      const pairCount = Math.min(populated.length, blank.length);
+      for (let i = 0; i < pairCount; i += 1) {
+        consolidateCluster([populated[i], blank[i]], true);
+      }
+      continue;
+    }
+    const planilhaRows = bucket.filter(
+      (entry) => getServicoOrigemInfo(entry.row).kind === "planilha",
+    );
+    const excelRows = bucket.filter(
+      (entry) => getServicoOrigemInfo(entry.row).kind === "excel",
+    );
+    if (planilhaRows.length > 0 && excelRows.length > 0) {
+      const pairCount = Math.min(planilhaRows.length, excelRows.length);
+      for (let i = 0; i < pairCount; i += 1) {
+        consolidateCluster([excelRows[i], planilhaRows[i]], true);
+      }
+    }
   }
 
   return { duplicateIndexes, duplicateInfoByIndex, consolidatedRows };
