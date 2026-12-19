@@ -72,6 +72,7 @@ import type {
 import { PWAInstallButton } from "./PWAInstallButton";
 import { AppsScriptHelperCard } from "./sync/AppsScriptHelperCard";
 import { ChecklistReviewPanel } from "./ChecklistReviewPanel";
+import { ActionClockBanner } from "./ActionClockBanner";
 
 const ExcelBatchImportTab = lazy(() =>
   import("./servicos/ExcelBatchImportTab").then((m) => ({
@@ -326,15 +327,32 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         onProgress: setDedupProgress,
       });
       setDedupExecResult(exec);
-      if (exec.deletedCount > 0 || exec.updatedSurvivorsCount > 0) {
+      const changed = exec.deletedCount > 0 || exec.updatedSurvivorsCount > 0;
+      if (changed || exec.errors.length === 0) {
+        setDedupAudit(null);
+      }
+      if (changed) {
         setDedupProgress("Recarregando base limpa do Supabase para o dispositivo...");
         await onMigrationComplete(true);
       }
-      const refreshed = await loadAndAuditDuplicates({
-        supabase,
-        onProgress: setDedupProgress,
-      });
-      setDedupAudit(refreshed);
+      if (changed && exec.errors.length === 0) {
+        setDedupProgress("Conferindo base limpa recarregada no dispositivo...");
+        const refreshedLocal = await loadAndAuditDuplicates({
+          supabase: null,
+          onProgress: setDedupProgress,
+        });
+        setDedupAudit(
+          dedupAudit.source === "supabase"
+            ? { ...refreshedLocal, source: "supabase" }
+            : refreshedLocal,
+        );
+      } else {
+        const refreshed = await loadAndAuditDuplicates({
+          supabase,
+          onProgress: setDedupProgress,
+        });
+        setDedupAudit(refreshed);
+      }
     } catch (err) {
       setDedupError(
         err instanceof Error ? err.message : "Erro ao executar limpeza de duplicados.",
@@ -858,6 +876,40 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
         </Suspense>
       ) : (
         <>
+      {(() => {
+        const activeAction: { label: string; detail?: string | null } | null =
+          syncStatus.syncing
+            ? { label: "Sincronizando fila com Supabase..." }
+            : dedupExecuting
+              ? { label: "Removendo duplicados com segurança...", detail: dedupProgress }
+              : dedupScanning
+                ? { label: "Auditando duplicados no banco...", detail: dedupProgress }
+                : conflictCleaning
+                  ? { label: "Limpando selos selecionados...", detail: conflictProgress }
+                  : conflictScanning
+                    ? { label: "Analisando selos auto-criados...", detail: conflictProgress }
+                    : restoringRecovery
+                      ? { label: "Restaurando registros de campo..." }
+                      : scanningRecovery
+                        ? { label: "Verificando histórico de campo..." }
+                        : pushingToSheets
+                          ? { label: "Atualizando backup no Google Sheets...", detail: pushSheetsProgress }
+                          : migrating
+                            ? {
+                                label: migrationProgress?.stage || "Lendo backup Google Sheets...",
+                                detail: migrationProgress?.detail || null,
+                              }
+                            : healthLoading
+                              ? { label: "Verificando saúde do Supabase e Vercel..." }
+                              : null;
+        return (
+          <ActionClockBanner
+            active={Boolean(activeAction)}
+            label={activeAction?.label || ""}
+            detail={activeAction?.detail}
+          />
+        );
+      })()}
       {/* Resumo de Status + Conta */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1">
@@ -918,8 +970,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           className="rounded-2xl border border-slate-200 bg-white"
         >
           <summary className="cursor-pointer list-none px-4 py-3.5 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-sm font-bold text-slate-800">Ferramentas de manutenção</span>
-            <span className="text-xs text-slate-500">Checklist, auditoria e saúde do sistema</span>
+            <span className="text-sm font-bold text-slate-800">Manutenção avançada</span>
+            <span className="text-xs text-slate-500">Saúde do sistema, limpeza de duplicados e diagnósticos legados</span>
             {healthSnapshot && (
               <span
                 className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
@@ -953,7 +1005,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           <summary className="cursor-pointer px-4 py-3.5 text-sm font-bold text-slate-800">
             Revisão e recuperação do Checklist
             <span className="ml-2 text-xs font-normal text-slate-500">
-              Ferramentas administrativas
+              Diagnósticos legados (opcional)
             </span>
           </summary>
           <div className="space-y-3 p-3 sm:p-4 pt-0">
@@ -1017,19 +1069,6 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               >
                 <History className="w-3.5 h-3.5 text-blue-700" />
                 <span>Verificar histórico de campo</span>
-              </button>
-              <button
-                type="button"
-                disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
-                onClick={() => {
-                  setShowIntegrationTools(true);
-                  setShowSheetsSection(true);
-                  void runGoogleSheetsImport(true);
-                }}
-                className="min-h-[38px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-[#176b4d]" />
-                <span>Atualizar pela Planilha Google Oficial</span>
               </button>
             </div>
           </div>
@@ -1532,10 +1571,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
           </div>
 
           {dedupProgress && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
-              <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d] shrink-0" />
-              <span>{dedupProgress}</span>
-            </div>
+            <ActionClockBanner
+              active={Boolean(dedupScanning || dedupExecuting)}
+              label={dedupProgress}
+            />
           )}
 
           {dedupError && (
@@ -1936,7 +1975,7 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
               <div className="space-y-0.5 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm sm:text-base font-bold text-slate-900">
-                    Google Sheets &amp; Apps Script (Programação)
+                    Google Sheets &amp; Apps Script (Backup)
                   </h2>
                   {detectedAppsScriptVersion && (
                     <span className="text-[11px] font-mono-tabular font-semibold px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[#176b4d]">
@@ -1946,8 +1985,8 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 </div>
                 <p className="text-xs text-slate-500">
                   {isValidGasUrl(gasBackupUrl || DEFAULT_GAS_URL)
-                    ? "URL /exec conectada. Gerencie aqui o Apps Script, Drive e espelhamento."
-                    : "Configure a URL /exec do Apps Script para espelhar na planilha e Drive."}
+                    ? "Backup/espelho conectado. O Supabase é a fonte oficial dos dados."
+                    : "Configure a URL /exec do Apps Script para usar a planilha como backup e Drive."}
                 </p>
               </div>
             </div>
@@ -1972,48 +2011,58 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 }}
               />
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={pushingToSheets || migrating || !supabaseReady || !syncStatus.online}
-                  onClick={() => void handlePushSupabaseToGoogleSheets()}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
-                >
-                  <UploadCloud className={`w-3.5 h-3.5 shrink-0 ${pushingToSheets ? "animate-pulse" : ""}`} />
-                  <span>
-                    {pushingToSheets
-                      ? "Corrigindo Planilha..."
-                      : "Corrigir Planilha Google (Supabase prevalece)"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
-                  onClick={() => void runGoogleSheetsImport(true)}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${migrating ? "animate-spin" : ""}`} />
-                  <span>
-                    {migrating
-                      ? "Atualizando da planilha..."
-                      : "Atualizar App pela Planilha Google (Oficial)"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
-                  onClick={() => void runGoogleSheetsImport(false)}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5"
-                >
-                  <Database className="w-3.5 h-3.5 text-slate-600" />
-                  <span>
-                    {migrating ? "Importando..." : "Importar tudo (inclui Serviços Selos)"}
-                  </span>
-                </button>
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={pushingToSheets || migrating || !supabaseReady || !syncStatus.online}
+                    onClick={() => void handlePushSupabaseToGoogleSheets()}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 text-left"
+                  >
+                    <UploadCloud className={`w-3.5 h-3.5 shrink-0 ${pushingToSheets ? "animate-pulse" : ""}`} />
+                    <span>
+                      {pushingToSheets
+                        ? "Atualizando backup..."
+                        : "Atualizar backup no Google Sheets (Supabase prevalece)"}
+                    </span>
+                  </button>
+                </div>
+
+                <details className="rounded-xl border border-slate-200 bg-slate-50/70">
+                  <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-slate-700">
+                    Restaurar / importar do backup Google (uso avançado)
+                  </summary>
+                  <div className="flex flex-wrap items-center gap-2 px-3 pb-3 pt-1">
+                    <button
+                      type="button"
+                      disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
+                      onClick={() => void runGoogleSheetsImport(true)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5 text-left"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${migrating ? "animate-spin" : ""}`} />
+                      <span>
+                        {migrating
+                          ? "Restaurando backup..."
+                          : "Restaurar do Google Sheets (Oficial)"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={migrating || pushingToSheets || !supabaseReady || !syncStatus.online}
+                      onClick={() => void runGoogleSheetsImport(false)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Database className="w-3.5 h-3.5 text-slate-600" />
+                      <span>
+                        {migrating ? "Importando..." : "Importar tudo (inclui Serviços Selos)"}
+                      </span>
+                    </button>
+                  </div>
+                </details>
               </div>
 
               <p className="text-[11px] text-slate-600 leading-relaxed bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3 py-2">
-                <strong>Regra de autoridade:</strong> O Supabase e os uploads em Excel têm prioridade total sobre a Planilha Google. Em divergências, o <strong>Supabase prevalece</strong>; clique em <strong>Corrigir Planilha Google (Supabase prevalece)</strong> para alinhar a aba Selos/Áreas e atualizar/criar automaticamente todas as abas <strong>&quot;Local - ...&quot;</strong>.
+                <strong>Modo backup:</strong> o Google Sheets serve apenas como cópia de segurança e espelho. O <strong>Supabase</strong> e os uploads em Excel têm prioridade total; use <strong>Atualizar backup no Google Sheets</strong> apenas quando quiser alinhar a planilha ao banco oficial.
               </p>
 
               {pushSheetsProgress && (

@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import {
   AlertTriangle,
   CheckSquare,
+  Clock,
   CloudOff,
   ListChecks,
   LogOut,
@@ -11,6 +12,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { AuthLoginView } from "./components/AuthLoginView";
+import { formatElapsedClock, useElapsedClock } from "./components/ActionClockBanner";
 import { ChecklistView } from "./components/ChecklistView";
 import { ConflictResolutionModal } from "./components/ConflictResolutionModal";
 import { PWAInstallButton } from "./components/PWAInstallButton";
@@ -752,21 +754,12 @@ export default function App() {
             <PWAInstallButton />
 
             {canManageAdmin ? (
-              <button
-                type="button"
-                onClick={() => void triggerSync(true)}
+              <HeaderSyncButton
+                syncing={syncStatus.syncing}
                 disabled={syncStatus.syncing || !isOnline || !supabaseReady}
-                className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? "animate-spin" : ""}`} />
-                <span>
-                  {syncStatus.syncing
-                    ? "Sincronizando..."
-                    : totalPendingAttention > 0
-                      ? `Enviar (${totalPendingAttention})`
-                      : "Sincronizar"}
-                </span>
-              </button>
+                totalPendingAttention={totalPendingAttention}
+                onClick={() => void triggerSync(true)}
+              />
             ) : (
               userProfile && (
                 <button
@@ -1143,3 +1136,35 @@ export default function App() {
     </>
   );
 }
+
+const HeaderSyncButton: React.FC<{
+  syncing: boolean;
+  disabled: boolean;
+  totalPendingAttention: number;
+  onClick: () => void;
+}> = ({ syncing, disabled, totalPendingAttention, onClick }) => {
+  const elapsedSeconds = useElapsedClock(syncing);
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      className="min-h-[40px] px-3 sm:px-3.5 py-2 rounded-xl bg-[#176b4d] hover:bg-[#13583f] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 flex items-center gap-1.5 transition-colors"
+    >
+      <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+      <span>
+        {syncing
+          ? "Sincronizando..."
+          : totalPendingAttention > 0
+            ? `Enviar (${totalPendingAttention})`
+            : "Sincronizar"}
+      </span>
+      {syncing && (
+        <span className="inline-flex items-center gap-1 pl-1 ml-0.5 border-l border-white/25 font-mono-tabular text-[11px]">
+          <Clock className="w-3 h-3 shrink-0" />
+          <span>{formatElapsedClock(elapsedSeconds)}</span>
+        </span>
+      )}
+    </button>
+  );
+};

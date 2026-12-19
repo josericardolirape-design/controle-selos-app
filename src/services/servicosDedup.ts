@@ -47,11 +47,13 @@ export async function loadAndAuditDuplicates(params: {
       const fetchAll = async (table: string, selectCols: string) => {
         const rows: Record<string, unknown>[] = [];
         const pageSize = 1000;
+        const maxPages = 250;
         let from = 0;
-        while (true) {
+        for (let page = 0; page < maxPages; page += 1) {
           const { data, error } = await params.supabase!
             .from(table)
             .select(selectCols)
+            .order("id", { ascending: true })
             .range(from, from + pageSize - 1);
           if (error) throw new Error(error.message);
           if (!data || data.length === 0) break;
@@ -97,11 +99,13 @@ export async function loadAndAuditDuplicates(params: {
 
       params.onProgress?.("Lendo serviços de selos do Supabase para auditoria...");
       const pageSize = 1000;
+      const maxPages = 250;
       let from = 0;
+      let pageNumber = 0;
       let includeImportHash = true;
       let includeCodigoSinapi = true;
       const rawServicos: Record<string, unknown>[] = [];
-      while (true) {
+      while (pageNumber < maxPages) {
         const cols = includeImportHash
           ? includeCodigoSinapi
             ? "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at"
@@ -110,6 +114,7 @@ export async function loadAndAuditDuplicates(params: {
         const { data, error } = await params.supabase
           .from("servicos_selos")
           .select(cols)
+          .order("id", { ascending: true })
           .range(from, from + pageSize - 1);
         if (error) {
           if (includeCodigoSinapi && /codigo_sinapi/i.test(error.message)) {
@@ -124,12 +129,16 @@ export async function loadAndAuditDuplicates(params: {
         }
         const batch = (data || []) as unknown as Record<string, unknown>[];
         if (batch.length === 0) break;
+        pageNumber += 1;
         rawServicos.push(...batch);
         params.onProgress?.(
-          `Auditando ${rawServicos.length.toLocaleString("pt-BR")} serviço(s) no Supabase...`,
+          `Auditando ${rawServicos.length.toLocaleString("pt-BR")} serviço(s) no Supabase (lote ${pageNumber})...`,
         );
         if (batch.length < pageSize) break;
         from += pageSize;
+      }
+      if (pageNumber >= maxPages) {
+        warning = "A leitura atingiu o limite de segurança de 250.000 linhas.";
       }
 
       servicos = rawServicos.map((raw) => ({
