@@ -164,6 +164,83 @@ describe("Agrupamento canônico de selos (Financeiro e Relatórios)", () => {
 });
 
 describe("Prevenção de duplicidade na importação Excel", () => {
+  it("mantém a identidade do serviço quando a quantidade é corrigida na planilha", () => {
+    const base = {
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "2",
+      selo: "H6",
+      tipoServico: "FACHADA",
+      servico: "Chapisco tradicional",
+    };
+    expect(buildServicoBaseKey({ ...base, quantidade: 10 })).toBe(
+      buildServicoBaseKey({ ...base, quantidade: 12 }),
+    );
+  });
+
+  it("classifica quantidade corrigida como o mesmo serviço, sem acumular uma segunda linha", () => {
+    const existingSources: ExistingServicoFingerprintSource[] = [
+      {
+        id: "db-quantidade",
+        legacy_row_number: 0,
+        localizacao_tratada: "Alto da bica - Passarinho",
+        poligonal_tratada: "2",
+        selo_concatenado: "H6",
+        col_m_valor: "FACHADA",
+        col_o_valor: "Chapisco tradicional",
+        col_q_titulo: "Quantidade",
+        col_q_valor: "10",
+      },
+    ];
+    const baseKey = buildServicoBaseKey({
+      localizacao: "Alto da bica - Passarinho",
+      poligonal: "2",
+      selo: "H6",
+      tipoServico: "FACHADA",
+      servico: "Chapisco tradicional",
+      quantidade: 12,
+    });
+    const incoming = {
+      sourceFile: "corrigido.xlsx",
+      sourceRow: 4,
+      laudo: "9206",
+      dataVisita: "01/12/2026",
+      titular: "Ana Clara",
+      cpf: "",
+      municipio: "RECIFE",
+      nucleo: "Alto da bica - Passarinho",
+      colunaG: "2 — Alto da bica - Passarinho",
+      poligonalTratada: "2",
+      localizacaoTratada: "Alto da bica - Passarinho",
+      setor: "3",
+      quadra: "H",
+      unidade: "6",
+      seloConcatenado: "H6",
+      lote: "1",
+      itemNumero: "1",
+      tipoServico: "FACHADA",
+      codigoSinapi: "87878",
+      servico: "Chapisco tradicional",
+      unidadeMedida: "m2",
+      quantidade: 12,
+      precoUnitario: 10,
+      valorTotal: 120,
+      adicao: 0,
+      supressao: 0,
+      saldo: 12,
+      valorFinal: 120,
+      logAlteracao: "",
+      baseKey,
+      fileOccurrenceIndex: 1,
+      importHash: `${baseKey}#1`,
+      duplicateStatus: "novo" as const,
+    };
+    const classified = classifyBatchDuplicates([incoming], existingSources, {
+      ignoreLegacySheetRows: true,
+    });
+    expect(classified.novos).toHaveLength(0);
+    expect(classified.duplicadosBanco).toHaveLength(1);
+  });
+
   it("reconhece duplicado mesmo quando 'Poligonal 2' vs '2' e 'Alto da bica' vs 'Alto da bica - Passarinho'", () => {
     const knownAreas = ["Alto da bica - Passarinho"];
 
