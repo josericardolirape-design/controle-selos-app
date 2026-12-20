@@ -3,6 +3,8 @@ import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import {
   buildServiceUnitPriceStudy,
   deriveOwnRowUnitPrice,
+  extractExcelFilename,
+  extractSinapiCodeFromDescription,
 } from "../utils/serviceUnitPriceStudy";
 import {
   buildServiceUnitPriceStudyPdf,
@@ -311,5 +313,128 @@ describe("buildServiceUnitPriceStudy", () => {
     const studyDerived = deriveOwnRowUnitPrice(rowWithSavedUnit);
     expect(studyDerived?.precoUnitario).toBe(15.29);
     expect(studyDerived?.derivacao).toBe("coluna_preco_unitario");
+  });
+
+  it("extrai código SINAPI da descrição quando ausente e preserva nomes com (1).xlsx", () => {
+    expect(
+      extractSinapiCodeFromDescription(
+        "CHAPISCO APLICADO EM ALVENARIA. AF_10/2022 - CÓDIGO: 87905",
+      ),
+    ).toBe("87905");
+    expect(
+      extractSinapiCodeFromDescription("TRANSPORTE (REF. SEINFRA) - CÓDIGO: COMP.10"),
+    ).toBe("COMP.10");
+    expect(
+      extractSinapiCodeFromDescription("REVESTIMENTO INTERNO - ORSE: 10425"),
+    ).toBe("10425");
+    expect(
+      extractSinapiCodeFromDescription("TRANSPORTE DE MATERIAIS (REF. C2536/SEINFRA-CE)"),
+    ).toBe("C2536");
+    expect(
+      extractSinapiCodeFromDescription("TRANSPORTE (REF. C2536/SEINFRA-CE) - CÓDIGO: COMP.10"),
+    ).toBe("COMP.10");
+    expect(
+      extractExcelFilename(
+        "[19/12/2026 10:00] Admin: Importado via Excel (QA_U15_LE_19201290306_Ernesto (1).xlsx)",
+      ),
+    ).toBe("QA_U15_LE_19201290306_Ernesto (1).xlsx");
+    expect(
+      extractExcelFilename(
+        "[19/12/2026 10:00] Admin: Importado via Excel (arquivo (1).xlsx) | Adição: 2; Supressão: 0",
+      ),
+    ).toBe("arquivo (1).xlsx");
+  });
+
+  it("separa arredondamento (<= R$ 0,05) de diferença real e inclui ocorrências únicas sob demanda", () => {
+    const servicos = [
+      // Chapisco fachada 87905: variação de apenas R$ 0,03 (arredondamento)
+      makeExcelRow({
+        id: "c1",
+        seloConcatenado: "A1",
+        codigoSinapi: "",
+        colO: {
+          coluna: "O",
+          titulo: "Serviço",
+          valor: "CHAPISCO FACHADA - CÓDIGO: 87905",
+          valorFormatado: "CHAPISCO FACHADA - CÓDIGO: 87905",
+        },
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10,000" },
+        valorFinal: 94.3, // 9.43
+      }),
+      makeExcelRow({
+        id: "c2",
+        seloConcatenado: "B2",
+        colunaI: "B",
+        colunaJ: "2",
+        codigoSinapi: "",
+        colO: {
+          coluna: "O",
+          titulo: "Serviço",
+          valor: "CHAPISCO FACHADA - CÓDIGO: 87905",
+          valorFormatado: "CHAPISCO FACHADA - CÓDIGO: 87905",
+        },
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10,000" },
+        valorFinal: 94.6, // 9.46
+      }),
+      // Serviço com diferença real
+      makeExcelRow({
+        id: "p1",
+        seloConcatenado: "A1",
+        codigoSinapi: "88489",
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10,000" },
+        valorFinal: 100.0, // 10.00
+      }),
+      makeExcelRow({
+        id: "p2",
+        seloConcatenado: "B2",
+        colunaI: "B",
+        colunaJ: "2",
+        codigoSinapi: "88489",
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10,000" },
+        valorFinal: 102.0, // 10.20 (dif. 0.20 > 0.05)
+      }),
+      // Chapisco interno único a R$ 5,40
+      makeExcelRow({
+        id: "u1",
+        seloConcatenado: "H8",
+        localizacaoTratada: "Mustardinha",
+        poligonalTratada: "1",
+        codigoSinapi: "",
+        colO: {
+          coluna: "O",
+          titulo: "Serviço",
+          valor: "CHAPISCO INTERNO - CÓDIGO: 87879",
+          valorFormatado: "CHAPISCO INTERNO - CÓDIGO: 87879",
+        },
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10,000" },
+        valorFinal: 54.0, // 5.40
+      }),
+    ];
+
+    const withoutSingle = buildServiceUnitPriceStudy({
+      servicos,
+      areas: sampleAreas,
+      selos: sampleSelos,
+    });
+    expect(withoutSingle.totalDivergenciasReais).toBe(1);
+    expect(withoutSingle.totalApenasArredondamento).toBe(1);
+    expect(withoutSingle.grupos).toHaveLength(2);
+    // Diferença real deve vir primeiro
+    expect(withoutSingle.grupos[0].hasRealDivergence).toBe(true);
+    expect(withoutSingle.grupos[0].codigosSinapi).toEqual(["88489"]);
+    expect(withoutSingle.grupos[1].isRoundingOnly).toBe(true);
+    expect(withoutSingle.grupos[1].codigosSinapi).toEqual(["87905"]);
+    expect(withoutSingle.grupos[1].itens[0].sinapiExtraidoDaDescricao).toBe(true);
+
+    const withSingle = buildServiceUnitPriceStudy({
+      servicos,
+      areas: sampleAreas,
+      selos: sampleSelos,
+      includeSingletons: true,
+    });
+    expect(withSingle.grupos).toHaveLength(3);
+    const singleton = withSingle.grupos.find((g) => g.isSingleton);
+    expect(singleton?.codigosSinapi).toEqual(["87879"]);
+    expect(singleton?.precoMin).toBe(5.4);
   });
 });

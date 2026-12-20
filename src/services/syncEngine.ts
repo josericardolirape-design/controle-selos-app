@@ -42,6 +42,11 @@ import type {
 } from "../types/checklist";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 import {
+  BUDGET_CEILING_CONFIG_KEY,
+  parseBudgetCeilingValue,
+  setUniversalBudgetCeiling,
+} from "../utils/budgetCeiling";
+import {
   REGION_MAPS_CONFIG_KEY,
   REGION_MAPS_DIRTY_META_KEY,
   flushPendingRegionMapsToSupabase,
@@ -410,27 +415,41 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
               }
             }
           })(),
-          (async (): Promise<{ gasUrl: string | null; regionMapsJson: string | null }> => {
+          (async (): Promise<{
+            gasUrl: string | null;
+            regionMapsJson: string | null;
+            budgetCeiling: number | null;
+          }> => {
             try {
               const { data, error } = await client
                 .from("configuracoes_app")
                 .select("key, value")
-                .in("key", ["gas_webapp_url", REGION_MAPS_CONFIG_KEY]);
+                .in("key", [
+                  "gas_webapp_url",
+                  REGION_MAPS_CONFIG_KEY,
+                  BUDGET_CEILING_CONFIG_KEY,
+                ]);
               if (error || !Array.isArray(data)) {
-                return { gasUrl: null, regionMapsJson: null };
+                return { gasUrl: null, regionMapsJson: null, budgetCeiling: null };
               }
               let gasUrl: string | null = null;
               let regionMapsJson: string | null = null;
+              let budgetCeiling: number | null = null;
               for (const row of data) {
                 if (row.key === "gas_webapp_url" && row.value) {
                   gasUrl = String(row.value).trim() || null;
                 } else if (row.key === REGION_MAPS_CONFIG_KEY && row.value !== undefined) {
                   regionMapsJson = row.value !== null ? String(row.value) : null;
+                } else if (row.key === BUDGET_CEILING_CONFIG_KEY && row.value) {
+                  budgetCeiling = parseBudgetCeilingValue(row.value);
                 }
               }
-              return { gasUrl, regionMapsJson };
+              if (budgetCeiling !== null) {
+                setUniversalBudgetCeiling(budgetCeiling);
+              }
+              return { gasUrl, regionMapsJson, budgetCeiling };
             } catch {
-              return { gasUrl: null, regionMapsJson: null };
+              return { gasUrl: null, regionMapsJson: null, budgetCeiling: null };
             }
           })(),
         ]);

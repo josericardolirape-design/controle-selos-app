@@ -20,6 +20,7 @@ import {
 } from "../../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../../types/checklist";
 import { resolveAreaByLocationName } from "../../utils/executiveAnalytics";
+import { useUniversalBudgetCeiling } from "../../utils/budgetCeiling";
 import {
   buildSelosFinancialSummaries,
   type CatalogoUnitPriceMap,
@@ -80,6 +81,8 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
   const [reportActionMsg, setReportActionMsg] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
+  const [budgetCeiling] = useUniversalBudgetCeiling();
+
   // Todos os selos com cálculo completo a partir da composição analítica original
   const allSeloSummaries = useMemo(
     () =>
@@ -88,8 +91,9 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
         catalogoUnitPriceMap,
         areas,
         selosReferencia,
+        teto: budgetCeiling,
       }),
-    [allServicos, catalogoUnitPriceMap, areas, selosReferencia],
+    [allServicos, catalogoUnitPriceMap, areas, selosReferencia, budgetCeiling],
   );
 
   const areaByKey = useMemo(() => {
@@ -620,7 +624,7 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
                     Resumo 1 · Valor Final por Selo (Composição Analítica Original)
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Fórmula: <span className="font-semibold text-slate-700">Valor Final Calculado = Valor Original + (+) Adições − (-) Supressões</span> · Teto unitário por selo: R$ 16.200,00.
+                    Fórmula: <span className="font-semibold text-slate-700">Valor Final Calculado = Valor Original + (+) Adições − (-) Supressões</span> · Teto unitário por selo: {formatCurrencyBRL(budgetCeiling)}.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 text-xs font-bold font-mono-tabular">

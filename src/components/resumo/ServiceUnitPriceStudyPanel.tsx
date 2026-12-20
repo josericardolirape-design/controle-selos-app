@@ -20,7 +20,9 @@ import {
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../../types/checklist";
 import { formatChecklistPoligonal } from "../../utils/checklistDisplay";
 import {
+  ROUNDING_TOLERANCE_REAIS,
   buildServiceUnitPriceStudy,
+  formatPriceDerivacaoLabel,
   type PriceStudyFilter,
   type PriceStudyGroupMode,
   type ServiceUnitPriceGroup,
@@ -80,6 +82,8 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
   const [isOpen, setIsOpen] = useState(false);
   const [groupMode, setGroupMode] = useState<PriceStudyGroupMode>("descricao");
   const [statusFilter, setStatusFilter] = useState<PriceStudyFilter>("todos");
+  const [hideRoundingOnly, setHideRoundingOnly] = useState(false);
+  const [includeSingletons, setIncludeSingletons] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
   const [visibleCount, setVisibleCount] = useState(STUDY_PAGE_SIZE);
@@ -99,22 +103,26 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
             construtora: construtora || undefined,
             localizacao: localizacao || undefined,
             groupMode,
+            includeSingletons,
           })
         : null,
-    [isOpen, servicos, areas, selos, construtora, localizacao, groupMode],
+    [isOpen, servicos, areas, selos, construtora, localizacao, groupMode, includeSingletons],
   );
 
   const filteredGroups = useMemo(() => {
     if (!study) return [];
-    const byStatus =
+    let list =
       statusFilter === "todos"
         ? study.grupos
         : study.grupos.filter((g) => g.status === statusFilter);
+    if (hideRoundingOnly) {
+      list = list.filter((g) => !g.isRoundingOnly);
+    }
     const raw = searchTerm.trim();
-    if (!raw) return byStatus;
+    if (!raw) return list;
     const qText = normalizeText(raw);
     const qArea = normalizeArea(raw);
-    return byStatus.filter((g) => {
+    return list.filter((g) => {
       if (normalizeArea(g.descricao).includes(qArea)) return true;
       if (normalizeArea(g.tipoPrincipal).includes(qArea)) return true;
       if (g.codigosSinapi.some((c) => normalizeText(c).includes(qText))) return true;
@@ -127,7 +135,30 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
           normalizeArea(i.arquivoOrigem).includes(qArea),
       );
     });
-  }, [study, statusFilter, searchTerm]);
+  }, [study, statusFilter, hideRoundingOnly, searchTerm]);
+
+  const searchSummary = useMemo(() => {
+    if (!searchTerm.trim() || filteredGroups.length === 0) return null;
+    let min = Infinity;
+    let max = -Infinity;
+    let totalOcc = 0;
+    const sinapis = new Set<string>();
+    for (const g of filteredGroups) {
+      if (g.precoMin < min) min = g.precoMin;
+      if (g.precoMax > max) max = g.precoMax;
+      totalOcc += g.totalOcorrencias;
+      for (const s of g.codigosSinapi) sinapis.add(s);
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
+    return {
+      variantes: filteredGroups.length,
+      totalOcc,
+      min,
+      max,
+      diff: Math.round((max - min) * 100) / 100,
+      sinapis: Array.from(sinapis).sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true })),
+    };
+  }, [searchTerm, filteredGroups]);
 
   const visibleGroups = filteredGroups.slice(0, visibleCount);
 
@@ -389,7 +420,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
             {study.totalPrecosDivergentes}
           </p>
           <span className="text-[11px] text-rose-700/90">
-            {study.totalOcorrenciasDivergentes} ocorrência(s) com variação
+            {study.totalDivergenciasReais} real(&gt; R$ {ROUNDING_TOLERANCE_REAIS.toFixed(2).replace(".", ",")}) · {study.totalApenasArredondamento} arredond.
           </span>
         </button>
 
@@ -444,6 +475,32 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
             </button>
           </div>
 
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-2.5 min-h-[34px] cursor-pointer select-none hover:bg-slate-100">
+            <input
+              type="checkbox"
+              checked={hideRoundingOnly}
+              onChange={(e) => {
+                setHideRoundingOnly(e.target.checked);
+                setVisibleCount(STUDY_PAGE_SIZE);
+              }}
+              className="rounded border-slate-300 text-indigo-700 focus:ring-indigo-500"
+            />
+            <span>Ocultar arredond. (≤ R$ 0,05)</span>
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-2.5 min-h-[34px] cursor-pointer select-none hover:bg-slate-100">
+            <input
+              type="checkbox"
+              checked={includeSingletons}
+              onChange={(e) => {
+                setIncludeSingletons(e.target.checked);
+                setVisibleCount(STUDY_PAGE_SIZE);
+              }}
+              className="rounded border-slate-300 text-indigo-700 focus:ring-indigo-500"
+            />
+            <span>Incluir únicos (1x)</span>
+          </label>
+
           <span className="text-[11px] font-medium text-slate-500">
             Exibindo {filteredGroups.length} serviço(s)
           </span>
@@ -477,6 +534,25 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
         </div>
       </div>
 
+      {searchSummary && (
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            Varredura para <strong>"{searchTerm.trim()}"</strong>:{" "}
+            <strong>{searchSummary.variantes}</strong> variante(s) / grupo(s) ·{" "}
+            <strong>{searchSummary.totalOcc}</strong> ocorrência(s)
+            {searchSummary.sinapis.length > 0
+              ? ` · Códigos: ${searchSummary.sinapis.join(", ")}`
+              : ""}
+          </span>
+          <span className="font-mono-tabular font-bold">
+            Faixa geral: {formatCurrencyBRL(searchSummary.min)} → {formatCurrencyBRL(searchSummary.max)}
+            {searchSummary.diff > 0
+              ? ` (dif. ${formatCurrencyBRL(searchSummary.diff)})`
+              : " (mesmo preço)"}
+          </span>
+        </div>
+      )}
+
       {/* Lista de serviços agrupados */}
       {filteredGroups.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-6 text-center space-y-1">
@@ -495,14 +571,21 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
           {visibleGroups.map((group) => {
             const isExpanded = expandedKeys.has(group.key);
             const isDiff = group.status === "divergentes";
+            const isReal = group.hasRealDivergence;
+            const isRounding = group.isRoundingOnly;
+            const isSingle = group.isSingleton;
 
             return (
               <div
                 key={group.key}
                 className={`rounded-xl border transition-colors overflow-hidden ${
-                  isDiff
+                  isReal
                     ? "border-rose-200 bg-white"
-                    : "border-emerald-200/90 bg-white"
+                    : isRounding
+                      ? "border-amber-200 bg-white"
+                      : isSingle
+                        ? "border-slate-200 bg-white"
+                        : "border-emerald-200/90 bg-white"
                 }`}
               >
                 <button
@@ -510,24 +593,42 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
                   onClick={() => toggleExpanded(group.key)}
                   aria-expanded={isExpanded}
                   className={`w-full text-left px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 transition-colors ${
-                    isDiff ? "hover:bg-rose-50/40" : "hover:bg-emerald-50/40"
+                    isReal
+                      ? "hover:bg-rose-50/40"
+                      : isRounding
+                        ? "hover:bg-amber-50/40"
+                        : isSingle
+                          ? "hover:bg-slate-50/80"
+                          : "hover:bg-emerald-50/40"
                   }`}
                 >
                   <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
-                          isDiff
+                          isReal
                             ? "bg-rose-50 border-rose-200 text-rose-800"
-                            : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                            : isRounding
+                              ? "bg-amber-50 border-amber-200 text-amber-900"
+                              : isSingle
+                                ? "bg-slate-100 border-slate-200 text-slate-700"
+                                : "bg-emerald-50 border-emerald-200 text-emerald-800"
                         }`}
                       >
-                        {isDiff ? (
+                        {isReal || isRounding ? (
                           <AlertTriangle className="w-3 h-3" />
                         ) : (
                           <CheckCircle2 className="w-3 h-3" />
                         )}
-                        <span>{isDiff ? "Preços diferentes" : "Preços iguais"}</span>
+                        <span>
+                          {isReal
+                            ? "Diferença real"
+                            : isRounding
+                              ? "Arredond. (≤ R$ 0,05)"
+                              : isSingle
+                                ? "Ocorrência única"
+                                : "Preços iguais"}
+                        </span>
                       </span>
 
                       <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md">
@@ -570,20 +671,36 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
                     <div className="text-right">
                       {isDiff ? (
                         <>
-                          <p className="text-xs font-bold text-rose-700 font-mono-tabular">
+                          <p
+                            className={`text-xs font-bold font-mono-tabular ${
+                              isReal ? "text-rose-700" : "text-amber-800"
+                            }`}
+                          >
                             {formatCurrencyBRL(group.precoMin)} → {formatCurrencyBRL(group.precoMax)}
                           </p>
-                          <p className="text-[11px] font-semibold text-rose-600 font-mono-tabular">
+                          <p
+                            className={`text-[11px] font-semibold font-mono-tabular ${
+                              isReal ? "text-rose-600" : "text-amber-700"
+                            }`}
+                          >
                             {group.faixasPreco.length} preços · dif. {formatCurrencyBRL(group.variacaoReais)} ({formatNumBR(group.variacaoPct, 1)}%)
                           </p>
                         </>
                       ) : (
                         <>
-                          <p className="text-sm font-bold text-[#176b4d] font-mono-tabular">
+                          <p
+                            className={`text-sm font-bold font-mono-tabular ${
+                              isSingle ? "text-slate-800" : "text-[#176b4d]"
+                            }`}
+                          >
                             {formatCurrencyBRL(group.precoMin)}
                           </p>
-                          <p className="text-[11px] text-emerald-700">
-                            Mesmo unitário em todas
+                          <p
+                            className={`text-[11px] ${
+                              isSingle ? "text-slate-500" : "text-emerald-700"
+                            }`}
+                          >
+                            {isSingle ? "Registro único" : "Mesmo unitário em todas"}
                           </p>
                         </>
                       )}
@@ -639,6 +756,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
                                 <th className="py-2 px-2">Selo</th>
                                 <th className="py-2 px-2">Proprietário</th>
                                 <th className="py-2 px-2">SINAPI</th>
+                                <th className="py-2 px-2 text-right">Valor unit.</th>
                                 <th className="py-2 px-2 text-right">Qtd.</th>
                                 <th className="py-2 px-2 text-right">Valor final</th>
                                 <th className="py-2 px-2">Origem / Arquivo</th>
@@ -666,8 +784,37 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
                                     <td className="py-2 px-2 text-slate-700 max-w-[200px] truncate" title={occ.proprietario}>
                                       {occ.proprietario || "—"}
                                     </td>
-                                    <td className="py-2 px-2 font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                                    <td
+                                      className="py-2 px-2 font-mono text-[11px] text-slate-700 whitespace-nowrap"
+                                      title={
+                                        occ.sinapiExtraidoDaDescricao
+                                          ? "Extraído da descrição do serviço"
+                                          : undefined
+                                      }
+                                    >
                                       {occ.codigoSinapi || "—"}
+                                      {occ.sinapiExtraidoDaDescricao && (
+                                        <span className="block text-[9px] font-sans text-slate-400">
+                                          da descr.
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td
+                                      className={`py-2 px-2 text-right font-mono-tabular whitespace-nowrap ${
+                                        isReal
+                                          ? "font-bold text-rose-700"
+                                          : isRounding
+                                            ? "font-bold text-amber-800"
+                                            : isSingle
+                                              ? "font-bold text-slate-800"
+                                              : "font-bold text-[#176b4d]"
+                                      }`}
+                                      title={`${formatPriceDerivacaoLabel(occ.precoDerivacao, "detalhado")} · Exato: R$ ${occ.precoUnitarioExato.toFixed(4).replace(".", ",")}`}
+                                    >
+                                      {formatCurrencyBRL(occ.precoUnitario)}
+                                      <span className="block text-[9px] font-sans font-normal text-slate-400">
+                                        {formatPriceDerivacaoLabel(occ.precoDerivacao, "curto")}
+                                      </span>
                                     </td>
                                     <td className="py-2 px-2 text-right font-mono-tabular text-slate-700 whitespace-nowrap">
                                       {formatNumBR(occ.qtdOriginal, 3)}

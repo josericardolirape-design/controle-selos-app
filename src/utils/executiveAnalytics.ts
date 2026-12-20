@@ -72,11 +72,18 @@ export interface SeloOrcamentoAuditado {
 }
 
 export interface SelosOrcamentoResumo {
+  tetoValor: number;
   totalAuditados: number;
   totalConformes: number;
   totalAcimaTeto: number;
   semValorFinalCount: number;
+  totalOrcado: number;
+  totalRealizado: number;
   totalExcedente: number;
+  totalEconomia: number;
+  saldoLiquido: number;
+  percentualConsumido: number;
+  projetoEstourou: boolean;
   maiorValor: number | null;
   selosAcimaTeto: SeloOrcamentoAuditado[];
   selosConformes: SeloOrcamentoAuditado[];
@@ -98,7 +105,12 @@ export function computeSelosOrcamentoResumo(params: {
   areas: AreaItem[];
   construtora?: string;
   localizacao?: string;
+  teto?: number;
 }): SelosOrcamentoResumo {
+  const tetoValor =
+    typeof params.teto === "number" && Number.isFinite(params.teto) && params.teto > 0
+      ? Math.round(params.teto * 100) / 100
+      : SELO_TETO_ORCAMENTO;
   const areaByKey = new Map<string, AreaItem>();
   const areaById = new Map<string, AreaItem>();
   for (const a of params.areas) {
@@ -340,7 +352,9 @@ export function computeSelosOrcamentoResumo(params: {
   let totalConformes = 0;
   let totalAcimaTeto = 0;
   let semValorFinalCount = 0;
+  let totalRealizado = 0;
   let totalExcedente = 0;
+  let totalEconomia = 0;
   let maiorValor: number | null = null;
   const selosAcimaTeto: SeloOrcamentoAuditado[] = [];
   const selosConformes: SeloOrcamentoAuditado[] = [];
@@ -352,14 +366,14 @@ export function computeSelosOrcamentoResumo(params: {
       continue;
     }
     totalAuditados += 1;
+    totalRealizado = Math.round((totalRealizado + g.valorFinalTotal) * 100) / 100;
     if (maiorValor === null || g.valorFinalTotal > maiorValor) {
       maiorValor = g.valorFinalTotal;
     }
 
-    const excedente = Math.round((g.valorFinalTotal - SELO_TETO_ORCAMENTO) * 100) / 100;
-    const percentualTeto =
-      Math.round((g.valorFinalTotal / SELO_TETO_ORCAMENTO) * 1000) / 10;
-    const isAcima = g.valorFinalTotal > SELO_TETO_ORCAMENTO;
+    const excedente = Math.round((g.valorFinalTotal - tetoValor) * 100) / 100;
+    const percentualTeto = Math.round((g.valorFinalTotal / tetoValor) * 1000) / 10;
+    const isAcima = g.valorFinalTotal > tetoValor;
 
     const qtdArquivosExcel = g.excelFileLabels.size;
     const mixedSheetAndExcel = g.planilhaCount > 0 && g.excelCount > 0;
@@ -380,7 +394,7 @@ export function computeSelosOrcamentoResumo(params: {
       proprietario: g.proprietario,
       status: g.status,
       valorFinalTotal: g.valorFinalTotal,
-      teto: SELO_TETO_ORCAMENTO,
+      teto: tetoValor,
       excedente,
       percentualTeto,
       isAcima,
@@ -404,9 +418,19 @@ export function computeSelosOrcamentoResumo(params: {
       selosAcimaTeto.push(auditItem);
     } else {
       totalConformes += 1;
+      const economia = Math.round((tetoValor - g.valorFinalTotal) * 100) / 100;
+      if (economia > 0) {
+        totalEconomia = Math.round((totalEconomia + economia) * 100) / 100;
+      }
       selosConformes.push(auditItem);
     }
   }
+
+  const totalOrcado = Math.round(totalAuditados * tetoValor * 100) / 100;
+  const saldoLiquido = Math.round((totalEconomia - totalExcedente) * 100) / 100;
+  const percentualConsumido =
+    totalOrcado > 0 ? Math.round((totalRealizado / totalOrcado) * 1000) / 10 : 0;
+  const projetoEstourou = saldoLiquido < 0;
 
   const sortByVal = (a: SeloOrcamentoAuditado, b: SeloOrcamentoAuditado) =>
     b.excedente - a.excedente ||
@@ -418,11 +442,18 @@ export function computeSelosOrcamentoResumo(params: {
   todosAuditados.sort(sortByVal);
 
   return {
+    tetoValor,
     totalAuditados,
     totalConformes,
     totalAcimaTeto,
     semValorFinalCount,
+    totalOrcado,
+    totalRealizado,
     totalExcedente,
+    totalEconomia,
+    saldoLiquido,
+    percentualConsumido,
+    projetoEstourou,
     maiorValor,
     selosAcimaTeto,
     selosConformes,

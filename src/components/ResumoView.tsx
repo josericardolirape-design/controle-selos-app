@@ -50,9 +50,14 @@ import {
   computeControlePrazosSelos,
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
-  SELO_TETO_ORCAMENTO,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
+import {
+  DEFAULT_SELO_TETO_ORCAMENTO,
+  parseBudgetCeilingValue,
+  saveSharedBudgetCeilingToSupabase,
+  useUniversalBudgetCeiling,
+} from "../utils/budgetCeiling";
 import { loadMoradoresCpfRegistry } from "../services/moradoresCpfSync";
 import {
   createBudgetAuditLookupIndex,
@@ -73,10 +78,11 @@ import { computeDurationDays } from "../utils/sealListFilter";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { formatChecklistPoligonal } from "../utils/checklistDisplay";
 import { ServiceUnitPriceStudyPanel } from "./resumo/ServiceUnitPriceStudyPanel";
-import type {
-  PriceStudyFilter,
-  ServiceUnitPriceGroup,
-  ServiceUnitPriceStudyResult,
+import {
+  formatPriceDerivacaoLabel,
+  type PriceStudyFilter,
+  type ServiceUnitPriceGroup,
+  type ServiceUnitPriceStudyResult,
 } from "../utils/serviceUnitPriceStudy";
 
 interface ResumoViewProps {
@@ -177,6 +183,64 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     statusFilter: PriceStudyFilter;
     searchTerm: string;
   } | null>(null);
+
+  const [budgetCeiling, setBudgetCeiling] = useUniversalBudgetCeiling();
+  const [ceilingInput, setCeilingInput] = useState(() =>
+    String(budgetCeiling).replace(".", ","),
+  );
+  const [savingCeiling, setSavingCeiling] = useState(false);
+  const [ceilingFeedback, setCeilingFeedback] = useState<{
+    type: "success" | "warning" | "error";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setCeilingInput(
+      budgetCeiling.toLocaleString("pt-BR", {
+        minimumFractionDigits: Number.isInteger(budgetCeiling) ? 0 : 2,
+        maximumFractionDigits: 2,
+      }),
+    );
+  }, [budgetCeiling]);
+
+  const handleApplyBudgetCeiling = async (targetRaw?: number) => {
+    const parsed =
+      typeof targetRaw === "number" ? targetRaw : parseBudgetCeilingValue(ceilingInput);
+    if (parsed === null || parsed <= 0) {
+      setCeilingFeedback({
+        type: "error",
+        text: "Informe um valor válido maior que zero (ex.: 16.200 ou 17.500,00).",
+      });
+      return;
+    }
+    const saved = setBudgetCeiling(parsed);
+    setSavingCeiling(true);
+    setCeilingFeedback(null);
+    try {
+      const client = getSupabaseClient();
+      if (client && isOnline) {
+        const remote = await saveSharedBudgetCeilingToSupabase(client, saved);
+        if (remote.ok) {
+          setCeilingFeedback({
+            type: "success",
+            text: `Teto universal atualizado para ${formatCurrencyBRL(saved)} em todo o aplicativo e salvo no Supabase.`,
+          });
+        } else {
+          setCeilingFeedback({
+            type: "warning",
+            text: `Teto aplicado em todo este dispositivo (${formatCurrencyBRL(saved)}). Para gravar no Supabase para todos os usuários, é necessário estar logado como administrador.`,
+          });
+        }
+      } else {
+        setCeilingFeedback({
+          type: "warning",
+          text: `Teto atualizado localmente para ${formatCurrencyBRL(saved)}. Será sincronizado ao conectar como administrador.`,
+        });
+      }
+    } finally {
+      setSavingCeiling(false);
+    }
+  };
 
   // Sincronização direta da Coluna W da planilha (PC apenas)
   const [syncingColW, setSyncingColW] = useState(false);
@@ -478,8 +542,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       areas,
       construtora: construtora || undefined,
       localizacao: localizacao || undefined,
+      teto: budgetCeiling,
     });
-  }, [isDesktop, allServicosCache, selosAtivos, areas, construtora, localizacao]);
+  }, [isDesktop, allServicosCache, selosAtivos, areas, construtora, localizacao, budgetCeiling]);
 
   const budgetAuditIndex = useMemo(
     () =>
@@ -736,7 +801,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           orcamentoResumo,
           itens: selosOrcamentoParaImpressao,
           filtroTeto: printTetoOption,
-          tetoValor: SELO_TETO_ORCAMENTO,
+          tetoValor: budgetCeiling,
           construtoraFiltro: construtora,
           localizacaoFiltro: localizacao,
         },
@@ -2283,7 +2348,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 Auditoria financeira (PC · Coluna W)
               </p>
               <h2 className="text-base font-bold text-slate-900">
-                Selos acima do teto orçamentário ({formatCurrencyBRL(SELO_TETO_ORCAMENTO)})
+                Selos acima do teto orçamentário ({formatCurrencyBRL(budgetCeiling)})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 Soma a fórmula da Coluna W (Valor final = Saldo × Preço unitário) de todos os serviços de cada selo na Google Planilha.
@@ -2332,6 +2397,80 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               }`}
             >
               {colWMessage.text}
+            </div>
+          )}
+
+          {/* Controle Dinâmico do Teto Orçamentário Universal */}
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/45 p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-xs font-bold text-indigo-950">
+                Teto orçamentário universal por selo
+              </p>
+              <p className="text-[11px] text-indigo-800/90">
+                Alterar este valor recalcula automaticamente o Teto Orçamentário, Checklist, Serviços Selos, Relatórios e PDFs.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center rounded-xl border border-indigo-300 bg-white overflow-hidden focus-within:ring-2 focus-within:ring-indigo-400">
+                <span className="px-2.5 text-xs font-bold text-slate-500 bg-slate-50 border-r border-slate-200 h-[36px] flex items-center">
+                  R$
+                </span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Teto orçamentário universal por selo"
+                  value={ceilingInput}
+                  onChange={(e) => setCeilingInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleApplyBudgetCeiling();
+                    }
+                  }}
+                  placeholder="16.200,00"
+                  className="w-32 h-[36px] px-2.5 text-xs font-bold font-mono-tabular text-slate-900 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleApplyBudgetCeiling()}
+                disabled={savingCeiling}
+                className="min-h-[36px] px-3.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 disabled:opacity-60 text-white text-xs font-bold transition-colors"
+              >
+                {savingCeiling ? "Aplicando..." : "Aplicar teto"}
+              </button>
+              {Math.abs(budgetCeiling - DEFAULT_SELO_TETO_ORCAMENTO) >= 0.01 && (
+                <button
+                  type="button"
+                  onClick={() => void handleApplyBudgetCeiling(DEFAULT_SELO_TETO_ORCAMENTO)}
+                  disabled={savingCeiling}
+                  className="min-h-[36px] px-3 rounded-xl border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-xs font-semibold transition-colors"
+                >
+                  Restaurar {formatCurrencyBRL(DEFAULT_SELO_TETO_ORCAMENTO)}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {ceilingFeedback && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium flex items-center justify-between gap-2 ${
+                ceilingFeedback.type === "success"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                  : ceilingFeedback.type === "warning"
+                    ? "border-amber-200 bg-amber-50 text-amber-900"
+                    : "border-red-200 bg-red-50 text-red-900"
+              }`}
+            >
+              <span>{ceilingFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setCeilingFeedback(null)}
+                className="text-current opacity-70 hover:opacity-100"
+                aria-label="Fechar aviso"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -2492,6 +2631,144 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
           </div>
 
+          {/* Caixa de Análise Financeira do Projeto (Orçado × Realizado · Economia − Estouro) */}
+          {orcamentoResumo.totalAuditados > 0 && (() => {
+            const isOver = orcamentoResumo.projetoEstourou;
+            const absSaldo = Math.abs(orcamentoResumo.saldoLiquido);
+            const barWidth = Math.min(100, Math.max(0, orcamentoResumo.percentualConsumido));
+            const barColor = isOver
+              ? "bg-rose-600"
+              : orcamentoResumo.percentualConsumido >= 90
+                ? "bg-amber-500"
+                : "bg-[#176b4d]";
+            return (
+              <div
+                className={`rounded-2xl border p-4 space-y-3.5 ${
+                  isOver
+                    ? "border-rose-300 bg-rose-50/60"
+                    : "border-emerald-300 bg-emerald-50/60"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p
+                      className={`text-[11px] font-bold uppercase tracking-wider ${
+                        isOver ? "text-rose-800" : "text-emerald-800"
+                      }`}
+                    >
+                      Análise financeira do projeto · Teto {formatCurrencyBRL(budgetCeiling)}/selo
+                    </p>
+                    <h3
+                      className={`text-base font-extrabold ${
+                        isOver ? "text-rose-900" : "text-[#135940]"
+                      }`}
+                    >
+                      {isOver
+                        ? `Projeto acima da meta — estouro líquido de ${formatCurrencyBRL(absSaldo)}`
+                        : `Projeto dentro da meta — economia líquida de ${formatCurrencyBRL(absSaldo)}`}
+                    </h3>
+                    <p className="text-xs text-slate-700">
+                      Cálculo: <strong>Economia ({formatCurrencyBRL(orcamentoResumo.totalEconomia)})</strong>{" "}
+                      − <strong>Estouro bruto ({formatCurrencyBRL(orcamentoResumo.totalExcedente)})</strong>{" "}
+                      ={" "}
+                      <strong className={isOver ? "text-rose-700" : "text-[#176b4d]"}>
+                        {isOver ? "-" : "+"}
+                        {formatCurrencyBRL(absSaldo)}
+                      </strong>{" "}
+                      ({orcamentoResumo.totalAuditados} selo(s) auditado(s)).
+                    </p>
+                  </div>
+                  <span
+                    className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold font-mono-tabular shrink-0 ${
+                      isOver
+                        ? "bg-white border-rose-300 text-rose-700"
+                        : "bg-white border-emerald-300 text-[#176b4d]"
+                    }`}
+                  >
+                    {orcamentoResumo.percentualConsumido.toFixed(1).replace(".", ",")}% do teto total
+                  </span>
+                </div>
+
+                {/* Barra de consumo do orçamento total */}
+                <div className="h-2.5 w-full rounded-full bg-white/90 border border-slate-200 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                    style={{ width: `${barWidth}%` }}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                  <div className="rounded-xl bg-white border border-slate-200 p-2.5">
+                    <p className="text-[10px] font-semibold text-slate-500 uppercase">
+                      Orçamento total
+                    </p>
+                    <p className="text-sm font-bold font-mono-tabular text-slate-900 mt-0.5">
+                      {formatCurrencyBRL(orcamentoResumo.totalOrcado)}
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      {orcamentoResumo.totalAuditados} × {formatCurrencyBRL(budgetCeiling)}
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl bg-white border border-slate-200 p-2.5">
+                    <p className="text-[10px] font-semibold text-slate-500 uppercase">
+                      Realizado (Col. W)
+                    </p>
+                    <p className="text-sm font-bold font-mono-tabular text-slate-900 mt-0.5">
+                      {formatCurrencyBRL(orcamentoResumo.totalRealizado)}
+                    </p>
+                    <p className="text-[10px] text-slate-500">
+                      Soma dos selos auditados
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl bg-white border border-rose-200 p-2.5">
+                    <p className="text-[10px] font-semibold text-rose-700 uppercase">
+                      (−) Estouro bruto
+                    </p>
+                    <p className="text-sm font-bold font-mono-tabular text-rose-700 mt-0.5">
+                      -{formatCurrencyBRL(orcamentoResumo.totalExcedente)}
+                    </p>
+                    <p className="text-[10px] text-rose-600">
+                      {orcamentoResumo.totalAcimaTeto} selo(s) acima do teto
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl bg-white border border-emerald-200 p-2.5">
+                    <p className="text-[10px] font-semibold text-emerald-700 uppercase">
+                      (+) Economia
+                    </p>
+                    <p className="text-sm font-bold font-mono-tabular text-[#176b4d] mt-0.5">
+                      +{formatCurrencyBRL(orcamentoResumo.totalEconomia)}
+                    </p>
+                    <p className="text-[10px] text-emerald-700">
+                      {orcamentoResumo.totalConformes} selo(s) ≤ teto
+                    </p>
+                  </div>
+
+                  <div
+                    className={`rounded-xl border p-2.5 col-span-2 sm:col-span-1 ${
+                      isOver
+                        ? "bg-rose-700 border-rose-800 text-white"
+                        : "bg-[#176b4d] border-[#135940] text-white"
+                    }`}
+                  >
+                    <p className="text-[10px] font-semibold uppercase opacity-90">
+                      (=) Saldo líquido
+                    </p>
+                    <p className="text-sm font-extrabold font-mono-tabular mt-0.5">
+                      {isOver ? "-" : "+"}
+                      {formatCurrencyBRL(absSaldo)}
+                    </p>
+                    <p className="text-[10px] opacity-90">
+                      {isOver ? "Acima da meta" : "Dentro da meta"}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
           {loadingServicosTeto && !servicosTetoLoaded ? (
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-600 flex items-center gap-2">
               <RefreshCw className="w-4 h-4 animate-spin text-rose-700 shrink-0" />
@@ -2510,7 +2787,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                   <span>
                     Todos os {orcamentoResumo.totalAuditados} selos auditados estão Conforme (dentro do teto de{" "}
-                    {formatCurrencyBRL(SELO_TETO_ORCAMENTO)}).
+                    {formatCurrencyBRL(budgetCeiling)}).
                   </span>
                 </div>
               )}
@@ -3311,12 +3588,24 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 >
                   <div
                     className={`px-3 py-1.5 border-b border-slate-300 flex items-center justify-between gap-2 ${
-                      g.status === "divergentes" ? "bg-rose-50" : "bg-emerald-50"
+                      g.hasRealDivergence
+                        ? "bg-rose-50"
+                        : g.isRoundingOnly
+                          ? "bg-amber-50"
+                          : g.isSingleton
+                            ? "bg-slate-50"
+                            : "bg-emerald-50"
                     }`}
                   >
                     <div className="min-w-0">
                       <span className="text-[10px] font-bold uppercase mr-2">
-                        {g.status === "divergentes" ? "[Preços diferentes]" : "[Preços iguais]"}
+                        {g.hasRealDivergence
+                          ? "[Diferença real]"
+                          : g.isRoundingOnly
+                            ? "[Arredond. ≤ R$ 0,05]"
+                            : g.isSingleton
+                              ? "[Ocorrência única]"
+                              : "[Preços iguais]"}
                       </span>
                       <span className="text-xs font-bold text-slate-900">{g.descricao}</span>
                       {g.codigosSinapi.length > 0 && (
@@ -3334,7 +3623,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   <table className="w-full text-[10px] border-collapse">
                     <thead>
                       <tr className="bg-slate-100 text-slate-600 text-left border-b border-slate-200">
-                        <th className="py-1 px-2">Unit.</th>
+                        <th className="py-1 px-2">Valor Unit.</th>
                         <th className="py-1 px-2">Área / Pol.</th>
                         <th className="py-1 px-2">Selo</th>
                         <th className="py-1 px-2">SINAPI</th>
@@ -3347,8 +3636,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     <tbody className="divide-y divide-slate-200">
                       {g.itens.map((occ) => (
                         <tr key={occ.id}>
-                          <td className="py-1 px-2 font-bold font-mono-tabular">
+                          <td className="py-1 px-2 font-bold font-mono-tabular whitespace-nowrap">
                             {formatCurrencyBRL(occ.precoUnitario)}
+                            <span className="block text-[8.5px] font-normal text-slate-500">
+                              {formatPriceDerivacaoLabel(occ.precoDerivacao, "curto")}
+                            </span>
                           </td>
                           <td className="py-1 px-2">
                             {occ.localizacao}
@@ -3390,7 +3682,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     : printTetoOption === "conformes"
                       ? "Somente selos conformes (≤ teto)"
                       : "Somente selos acima do orçado"}{" "}
-                  · Teto: {formatCurrencyBRL(SELO_TETO_ORCAMENTO)} ·{" "}
+                  · Teto: {formatCurrencyBRL(budgetCeiling)} ·{" "}
                   {construtora || "Todas as construtoras"}
                   {localizacao ? ` · ${localizacao}` : ""}
                 </p>
@@ -3423,6 +3715,31 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   {formatCurrencyBRL(orcamentoResumo.totalExcedente)}
                 </div>
               </div>
+            </div>
+
+            <div
+              className={`border rounded-lg p-2.5 text-[11px] flex items-center justify-between gap-2 ${
+                orcamentoResumo.projetoEstourou
+                  ? "border-rose-300 bg-rose-50 text-rose-900"
+                  : "border-emerald-300 bg-emerald-50 text-emerald-900"
+              }`}
+            >
+              <div>
+                <strong>
+                  {orcamentoResumo.projetoEstourou
+                    ? `Projeto acima da meta: estouro líquido de ${formatCurrencyBRL(Math.abs(orcamentoResumo.saldoLiquido))}`
+                    : `Projeto dentro da meta: economia líquida de ${formatCurrencyBRL(orcamentoResumo.saldoLiquido)}`}
+                </strong>
+                <span className="ml-2 text-[10px] text-slate-700">
+                  Orçado: {formatCurrencyBRL(orcamentoResumo.totalOrcado)} · Realizado:{" "}
+                  {formatCurrencyBRL(orcamentoResumo.totalRealizado)} · Estouro: -
+                  {formatCurrencyBRL(orcamentoResumo.totalExcedente)} · Economia: +
+                  {formatCurrencyBRL(orcamentoResumo.totalEconomia)}
+                </span>
+              </div>
+              <span className="font-bold font-mono-tabular shrink-0">
+                {orcamentoResumo.percentualConsumido.toFixed(1).replace(".", ",")}%
+              </span>
             </div>
 
             <div>

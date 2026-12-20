@@ -21,6 +21,9 @@ export type PriceStudyGroupMode = "descricao" | "sinapi";
 export type PriceStudyStatus = "iguais" | "divergentes";
 export type PriceStudyFilter = "todos" | "iguais" | "divergentes";
 
+/** Diferenças unitárias até este valor (em R$) costumam vir de arredondamento de 2 casas em Valor Final ÷ Qtd. */
+export const ROUNDING_TOLERANCE_REAIS = 0.05;
+
 export interface ServicePriceOccurrence {
   id: string;
   key: string;
@@ -32,6 +35,7 @@ export interface ServicePriceOccurrence {
   tipo: string;
   descricao: string;
   codigoSinapi: string;
+  sinapiExtraidoDaDescricao: boolean;
   unidade: string;
   qtdOriginal: number;
   adicao: number;
@@ -72,6 +76,9 @@ export interface ServiceUnitPriceGroup {
   unidades: string[];
   hasMultipleSinapi: boolean;
   status: PriceStudyStatus;
+  isRoundingOnly: boolean;
+  hasRealDivergence: boolean;
+  isSingleton: boolean;
   totalOcorrencias: number;
   selosUnicos: number;
   precoMin: number;
@@ -93,6 +100,8 @@ export interface ServiceUnitPriceStudyResult {
   totalServicosRepetidos: number;
   totalPrecosIguais: number;
   totalPrecosDivergentes: number;
+  totalDivergenciasReais: number;
+  totalApenasArredondamento: number;
   totalOcorrenciasIguais: number;
   totalOcorrenciasDivergentes: number;
   totalSelosEnvolvidos: number;
@@ -263,10 +272,61 @@ export function deriveOwnRowUnitPrice(row: ServicoSeloItem): {
   return null;
 }
 
-function extractExcelFilename(logRegistro: string): string {
+export function extractSinapiCodeFromDescription(descricao: string): string {
+  const text = String(descricao || "");
+  if (!text) return "";
+  // Prioriza código explícito (CÓDIGO, SINAPI, ORSE, SEINFRA, SICRO, SBC, TCPO) e usa REF. como fallback.
+  const explicit = text.match(
+    /(?:c[óo]d(?:igo)?\.?|sinapi|orse|seinfra|sicro|sbc|tcpo)\s*[:\-]?\s*(comp\.?\s*\d+|[a-z]\d{3,6}|\d{3,7})/i,
+  );
+  if (explicit?.[1]) {
+    return explicit[1].replace(/\s+/g, "").toUpperCase();
+  }
+  const ref = text.match(
+    /\bref\.?\s*[:\-]?\s*(comp\.?\s*\d+|[a-z]\d{3,6}|\d{3,7})/i,
+  );
+  return ref?.[1] ? ref[1].replace(/\s+/g, "").toUpperCase() : "";
+}
+
+export function formatPriceDerivacaoLabel(
+  derivacao: ServicePriceOccurrence["precoDerivacao"],
+  variant: "curto" | "detalhado" = "curto",
+): string {
+  if (variant === "detalhado") {
+    switch (derivacao) {
+      case "coluna_preco_unitario":
+        return "Excel (gravado)";
+      case "col_q_div_p":
+        return "Estimado (Col Q ÷ Col P)";
+      case "valor_final_div_qtd_orig":
+        return "Estimado (Valor Final ÷ Qtd orig.)";
+      case "valor_final_div_qtd_final":
+        return "Estimado (Valor Final ÷ Qtd final)";
+    }
+  }
+  switch (derivacao) {
+    case "coluna_preco_unitario":
+      return "Excel";
+    case "col_q_div_p":
+      return "Calc. Q÷P";
+    case "valor_final_div_qtd_orig":
+      return "Est. W÷Qtd";
+    case "valor_final_div_qtd_final":
+      return "Est. W÷Qtd fin.";
+  }
+}
+
+export function extractExcelFilename(logRegistro: string): string {
   const log = String(logRegistro || "");
-  const match = log.match(/Importado via Excel(?:\s*\(([^)]+)\))?/i);
-  return match?.[1]?.trim() || "";
+  const marker = /Importado via Excel\s*\(/i;
+  const hit = marker.exec(log);
+  if (!hit) return "";
+  const rest = log.slice(hit.index + hit[0].length);
+  // Segmento termina antes de " | " ou fim da linha — preserva parênteses internos como "(1).xlsx"
+  const segment = rest.split(/\s*\|\s*|\r?\n/)[0] || "";
+  const closeIdx = segment.lastIndexOf(")");
+  const candidate = (closeIdx >= 0 ? segment.slice(0, closeIdx) : segment).trim();
+  return candidate;
 }
 
 function formatLocationShort(localizacao: string, poligonal: string, numeroSelo: string): string {
@@ -316,8 +376,10 @@ export function buildServiceUnitPriceStudy(params: {
   construtora?: string;
   localizacao?: string;
   groupMode?: PriceStudyGroupMode;
+  includeSingletons?: boolean;
 }): ServiceUnitPriceStudyResult {
   const groupMode: PriceStudyGroupMode = params.groupMode ?? "descricao";
+  const includeSingletons = Boolean(params.includeSingletons);
   const construtoraFilter = normalizeText(params.construtora || "");
   const localizacaoFilter = normalizeArea(params.localizacao || "");
 
@@ -358,7 +420,10 @@ export function buildServiceUnitPriceStudy(params: {
       continue;
     }
 
-    const codigoSinapi = String(item.codigoSinapi || "").trim();
+    const rawSinapi = String(item.codigoSinapi || "").trim();
+    const fallbackSinapi = rawSinapi ? "" : extractSinapiCodeFromDescription(descricao);
+    const codigoSinapi = rawSinapi || fallbackSinapi;
+    const sinapiExtraidoDaDescricao = !rawSinapi && Boolean(fallbackSinapi);
     const sinapiNorm = normalizeText(codigoSinapi);
     const descNorm = normalizeArea(descricao);
 
@@ -384,6 +449,7 @@ export function buildServiceUnitPriceStudy(params: {
       tipo: String(item.colM?.valorFormatado || "").replace(/\s+/g, " ").trim() || "Serviço",
       descricao,
       codigoSinapi,
+      sinapiExtraidoDaDescricao,
       unidade: derived.unidade,
       qtdOriginal: derived.qtdOriginal,
       adicao: derived.adicao,
@@ -413,12 +479,15 @@ export function buildServiceUnitPriceStudy(params: {
   const grupos: ServiceUnitPriceGroup[] = [];
   let totalPrecosIguais = 0;
   let totalPrecosDivergentes = 0;
+  let totalDivergenciasReais = 0;
+  let totalApenasArredondamento = 0;
   let totalOcorrenciasIguais = 0;
   let totalOcorrenciasDivergentes = 0;
   let maiorVariacaoReais = 0;
 
   for (const [key, rawItems] of groupMap.entries()) {
-    if (rawItems.length < 2) continue;
+    const isSingleton = rawItems.length < 2;
+    if (isSingleton && !includeSingletons) continue;
     const itens = [...rawItems].sort(sortOccurrences);
 
     const bandsByPrice = new Map<number, ServicePriceOccurrence[]>();
@@ -472,12 +541,18 @@ export function buildServiceUnitPriceStudy(params: {
     const variacaoReais = round2(precoMax - precoMin);
     const variacaoPct = precoMin > 0 ? round2(((precoMax - precoMin) / precoMin) * 100) : 0;
     const status: PriceStudyStatus = faixasPreco.length > 1 ? "divergentes" : "iguais";
+    const isRoundingOnly =
+      status === "divergentes" && variacaoReais <= ROUNDING_TOLERANCE_REAIS;
+    const hasRealDivergence =
+      status === "divergentes" && variacaoReais > ROUNDING_TOLERANCE_REAIS;
 
     if (status === "divergentes") {
       totalPrecosDivergentes += 1;
       totalOcorrenciasDivergentes += itens.length;
+      if (isRoundingOnly) totalApenasArredondamento += 1;
+      else totalDivergenciasReais += 1;
       if (variacaoReais > maiorVariacaoReais) maiorVariacaoReais = variacaoReais;
-    } else {
+    } else if (!isSingleton) {
       totalPrecosIguais += 1;
       totalOcorrenciasIguais += itens.length;
     }
@@ -503,6 +578,9 @@ export function buildServiceUnitPriceStudy(params: {
       unidades,
       hasMultipleSinapi: codigosSinapi.length > 1,
       status,
+      isRoundingOnly,
+      hasRealDivergence,
+      isSingleton,
       totalOcorrencias: itens.length,
       selosUnicos: seloKeys.size,
       precoMin,
@@ -517,7 +595,14 @@ export function buildServiceUnitPriceStudy(params: {
   }
 
   grupos.sort((a, b) => {
-    if (a.status !== b.status) return a.status === "divergentes" ? -1 : 1;
+    const rank = (g: ServiceUnitPriceGroup) => {
+      if (g.hasRealDivergence) return 0;
+      if (g.isRoundingOnly) return 1;
+      if (!g.isSingleton) return 2;
+      return 3;
+    };
+    const rDiff = rank(a) - rank(b);
+    if (rDiff !== 0) return rDiff;
     if (a.status === "divergentes" && b.variacaoReais !== a.variacaoReais) {
       return b.variacaoReais - a.variacaoReais;
     }
@@ -527,15 +612,19 @@ export function buildServiceUnitPriceStudy(params: {
     return a.descricao.localeCompare(b.descricao, "pt-BR", { sensitivity: "base" });
   });
 
+  const totalServicosRepetidos = totalPrecosIguais + totalPrecosDivergentes;
+
   return {
     groupMode,
     totalLinhasAvaliadas,
     totalOcorrenciasComPreco,
     totalIgnoradosSemPreco,
     totalServicosUnicos,
-    totalServicosRepetidos: grupos.length,
+    totalServicosRepetidos,
     totalPrecosIguais,
     totalPrecosDivergentes,
+    totalDivergenciasReais,
+    totalApenasArredondamento,
     totalOcorrenciasIguais,
     totalOcorrenciasDivergentes,
     totalSelosEnvolvidos: uniqueSealsAll.size,

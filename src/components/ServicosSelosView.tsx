@@ -70,6 +70,7 @@ import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
 import { findPossibleManualServiceDuplicates } from "../utils/servicosDedup";
 import { formatChecklistLot } from "../utils/checklistDisplay";
+import { useUniversalBudgetCeiling } from "../utils/budgetCeiling";
 import type {
   AreaItem,
   SeloItem,
@@ -84,7 +85,6 @@ const ServicosReportTab = lazy(() =>
 );
 
 const SERVICOS_CATALOGO_META_KEY = "servicos_catalogo_v2";
-const SELO_TETO_ORCAMENTO = 16200;
 
 interface ServicosSelosViewProps {
   gasUrl: string;
@@ -194,6 +194,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   initialLookup = null,
 }) => {
   const isDesktop = useIsDesktop();
+  const [budgetCeiling] = useUniversalBudgetCeiling();
   const [viewTab, setViewTab] = useState<"pesquisa" | "relatorio">("pesquisa");
   const [responsavel, setResponsavel] = useState<string>(
     () => getStoredResponsavelLog() || defaultResponsavel,
@@ -552,9 +553,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         catalogoUnitPriceMap,
         areas,
         selosReferencia: selosCruzadosAba.length > 0 ? selosCruzadosAba : selosBase,
-        teto: SELO_TETO_ORCAMENTO,
+        teto: budgetCeiling,
       }),
-    [results, catalogoUnitPriceMap, areas, selosCruzadosAba, selosBase],
+    [results, catalogoUnitPriceMap, areas, selosCruzadosAba, selosBase, budgetCeiling],
   );
 
   const compositionItems = useMemo(
@@ -2504,7 +2505,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
             <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                  Orçamento por selo — Original vs Calculado (Teto {formatCurrencyBRL(SELO_TETO_ORCAMENTO)})
+                  Orçamento por selo — Original vs Calculado (Teto {formatCurrencyBRL(budgetCeiling)})
                 </h3>
                 <div className="flex items-center gap-2 text-xs font-bold">
                   <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800">

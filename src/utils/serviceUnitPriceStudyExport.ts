@@ -2,10 +2,11 @@ import { jsPDF } from "jspdf";
 import * as XLSX from "xlsx";
 import { formatCurrencyBRL, todayIsoDate } from "../services/checklistClient";
 import { formatChecklistPoligonal } from "./checklistDisplay";
-import type {
-  PriceStudyFilter,
-  ServiceUnitPriceGroup,
-  ServiceUnitPriceStudyResult,
+import {
+  formatPriceDerivacaoLabel,
+  type PriceStudyFilter,
+  type ServiceUnitPriceGroup,
+  type ServiceUnitPriceStudyResult,
 } from "./serviceUnitPriceStudy";
 
 const BRL_NUM_FMT = '"R$" #,##0.00';
@@ -37,14 +38,17 @@ function formatNumBR(value: number, maxDigits = 3): string {
   });
 }
 
-function statusLabel(status: ServiceUnitPriceGroup["status"]): string {
-  return status === "divergentes" ? "Preços diferentes" : "Preços iguais";
+function statusLabel(group: ServiceUnitPriceGroup): string {
+  if (group.hasRealDivergence) return "Diferença real (> R$ 0,05)";
+  if (group.isRoundingOnly) return "Arredondamento (≤ R$ 0,05)";
+  if (group.isSingleton) return "Ocorrência única";
+  return "Preços iguais";
 }
 
 function filterLabel(filter: PriceStudyFilter): string {
   if (filter === "iguais") return "Somente preços iguais";
   if (filter === "divergentes") return "Somente preços diferentes";
-  return "Todos os serviços repetidos (iguais e diferentes)";
+  return "Todos os serviços (iguais e diferentes)";
 }
 
 function formatOrigemCurta(kind: "planilha" | "excel" | "app"): string {
@@ -148,7 +152,7 @@ export function buildServiceUnitPriceStudyWorkbook({
         : locaisLista.join(" | ");
 
     resumoAoa.push([
-      statusLabel(g.status),
+      statusLabel(g),
       g.codigosSinapi.join(", ") || "—",
       g.tipoPrincipal,
       g.descricao,
@@ -215,7 +219,7 @@ export function buildServiceUnitPriceStudyWorkbook({
         new Set(faixa.itens.map((i) => formatLocalSelo(i.localizacao, i.poligonal, i.numeroSelo))),
       );
       faixasAoa.push([
-        statusLabel(g.status),
+        statusLabel(g),
         g.codigosSinapi.join(", ") || "—",
         g.descricao,
         faixa.precoUnitario,
@@ -264,12 +268,13 @@ export function buildServiceUnitPriceStudyWorkbook({
       "Origem / Arquivo",
       "Laudo",
       "Item",
+      "Origem do unit.",
     ],
   ];
   for (const g of grupos) {
     for (const occ of g.itens) {
       detAoa.push([
-        statusLabel(g.status),
+        statusLabel(g),
         occ.codigoSinapi || "—",
         occ.tipo,
         occ.descricao,
@@ -287,6 +292,7 @@ export function buildServiceUnitPriceStudyWorkbook({
         occ.arquivoOrigem || occ.origemLabel,
         occ.laudo || "—",
         occ.itemNumero || "—",
+        formatPriceDerivacaoLabel(occ.precoDerivacao, "detalhado"),
       ]);
     }
   }
@@ -299,7 +305,7 @@ export function buildServiceUnitPriceStudyWorkbook({
     wsDet[`O${r}`] = { t: "n", v: Number(detAoa[r - 1][14] ?? 0), z: BRL_NUM_FMT };
   }
   wsDet["!cols"] = [
-    { wch: 18 },
+    { wch: 24 },
     { wch: 16 },
     { wch: 22 },
     { wch: 50 },
@@ -317,6 +323,7 @@ export function buildServiceUnitPriceStudyWorkbook({
     { wch: 40 },
     { wch: 12 },
     { wch: 10 },
+    { wch: 28 },
   ];
   XLSX.utils.book_append_sheet(wb, wsDet, "Onde Estão (Detalhe)");
 
@@ -441,16 +448,30 @@ export function buildServiceUnitPriceStudyPdf({
       doc.rect(margin, y, contentWidth, 10.5, "FD");
 
       doc.setFont("helvetica", "bold");
-      doc.setFontSize(7.2);
-      doc.setTextColor(isDiff ? 190 : 23, isDiff ? 18 : 107, isDiff ? 60 : 77);
-      doc.text(isDiff ? "[PRECOS DIFERENTES]" : "[PRECOS IGUAIS]", margin + 2.5, y + 4.3);
+      doc.setFontSize(6.9);
+      const badgeColor: [number, number, number] = g.hasRealDivergence
+        ? [190, 18, 60]
+        : g.isRoundingOnly
+          ? [180, 83, 9]
+          : g.isSingleton
+            ? [71, 85, 105]
+            : [23, 107, 77];
+      const badgeText = g.hasRealDivergence
+        ? "[DIFERENCA REAL]"
+        : g.isRoundingOnly
+          ? "[ARREDOND. <= 0,05]"
+          : g.isSingleton
+            ? "[UNICO (1X)]"
+            : "[PRECOS IGUAIS]";
+      doc.setTextColor(badgeColor[0], badgeColor[1], badgeColor[2]);
+      doc.text(badgeText, margin + 2.5, y + 4.3);
 
       doc.setFont("helvetica", "bold");
       doc.setFontSize(8.2);
       doc.setTextColor(15, 23, 42);
       doc.text(
         truncateToWidth(doc, g.descricao, contentWidth - 40),
-        margin + 32,
+        margin + 36,
         y + 4.3,
       );
 

@@ -704,7 +704,22 @@ function detectHeaderAndColumns(matrix: unknown[][]): {
     lote: findCol([(h) => h === "lote" || h.includes("lote")], 10),
     item: findCol([(h) => h === "item"], 11),
     tipoServico: findCol([(h) => h.includes("tipo de servico") || h === "tipo"], 12),
-    codigoSinapi: findCol([(h) => h.includes("sinapi") || h.includes("codigo")], 13),
+    codigoSinapi: findCol(
+      [
+        (h) =>
+          h.includes("sinapi") ||
+          h.includes("codigo") ||
+          h.includes("orse") ||
+          h.includes("seinfra") ||
+          h.includes("sicro") ||
+          h.includes("tcpo") ||
+          h === "cod" ||
+          h.startsWith("cod ") ||
+          h.startsWith("cod.") ||
+          h === "sbc",
+      ],
+      13,
+    ),
     servico: findCol(
       [
         (h) =>

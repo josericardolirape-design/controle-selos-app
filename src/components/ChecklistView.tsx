@@ -47,10 +47,8 @@ import {
   uploadSeloPdfToDrive,
 } from "../services/checklistClient";
 import { extractPolyCore } from "../utils/acompanhamentoSelosBatch";
-import {
-  SELO_TETO_ORCAMENTO,
-  computeSelosOrcamentoResumo,
-} from "../utils/executiveAnalytics";
+import { computeSelosOrcamentoResumo } from "../utils/executiveAnalytics";
+import { useUniversalBudgetCeiling } from "../utils/budgetCeiling";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { searchGlobalSelos } from "../utils/globalSealSearch";
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
@@ -196,6 +194,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
   const [cadLinkLocalizacao, setCadLinkLocalizacao] = useState("");
   const [cadQtdPrevistos, setCadQtdPrevistos] = useState("");
   const [cadFeedback, setCadFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [budgetCeiling] = useUniversalBudgetCeiling();
 
   // Edit cadastro modal state
   const [editingCadastro, setEditingCadastro] = useState(false);
@@ -379,6 +378,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
           servicos: rows,
           selos: selosBase,
           areas,
+          teto: budgetCeiling,
         });
         if (active) setOrcamentoLookup(buildChecklistBudgetLookup(resumo.todosAuditados));
       };
@@ -411,7 +411,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [syncVersion, selosTodos, selosEmAndamento, areas]);
+  }, [syncVersion, selosTodos, selosEmAndamento, areas, budgetCeiling]);
 
   useEffect(() => {
     let active = true;
@@ -2868,7 +2868,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                     </div>
                     <div className="font-mono-tabular text-[11px] opacity-90">
                       Valor final (Col. W): {formatCurrencyBRL(modalAudit.valorFinalTotal)} · Teto:{" "}
-                      {formatCurrencyBRL(SELO_TETO_ORCAMENTO)}
+                      {formatCurrencyBRL(budgetCeiling)}
                     </div>
                   </div>
                   <span className="font-mono-tabular font-extrabold text-sm shrink-0">

@@ -1308,6 +1308,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                       <th className="px-3 py-2">Localização / Pol.</th>
                       <th className="px-3 py-2">Serviço (Col O)</th>
                       <th className="px-3 py-2 text-right">Qtd (Q)</th>
+                      <th className="px-3 py-2 text-right">Preço unit. (R)</th>
                       <th className="px-3 py-2 text-right">Saldo (V)</th>
                       <th className="px-3 py-2 text-right">Valor final (W)</th>
                       <th className="px-3 py-2">Status</th>
@@ -1341,6 +1342,11 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                         </td>
                         <td className="px-3 py-2 align-top text-right font-mono-tabular whitespace-nowrap">
                           {formatNumberBR(row.quantidade, 3)} {row.unidadeMedida}
+                        </td>
+                        <td className="px-3 py-2 align-top text-right font-mono-tabular font-semibold text-indigo-800 whitespace-nowrap">
+                          {row.precoUnitario > 0
+                            ? formatCurrencyBRL(row.precoUnitario)
+                            : "—"}
                         </td>
                         <td className="px-3 py-2 align-top text-right font-mono-tabular whitespace-nowrap">
                           {formatNumberBR(row.saldo, 3)}

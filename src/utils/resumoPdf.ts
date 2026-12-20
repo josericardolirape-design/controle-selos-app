@@ -985,7 +985,27 @@ export function buildTetoOrcamentoPdf({
     doc.setTextColor(kpi.color[0], kpi.color[1], kpi.color[2]);
     doc.text(kpi.value, x + 2.5, y + 12);
   });
-  y += 22;
+  y += 19;
+
+  // Análise financeira do projeto (Orçado × Realizado · Economia − Estouro)
+  const isOverBudget = orcamentoResumo.saldoLiquido < 0;
+  doc.setFillColor(isOverBudget ? 255 : 236, isOverBudget ? 241 : 253, isOverBudget ? 242 : 245);
+  doc.setDrawColor(isOverBudget ? 253 : 167, isOverBudget ? 164 : 243, isOverBudget ? 175 : 208);
+  doc.roundedRect(margin, y, contentWidth, 16, 2, 2, "FD");
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(8.2);
+  doc.setTextColor(isOverBudget ? 159 : 23, isOverBudget ? 18 : 107, isOverBudget ? 57 : 77);
+  const verdict = isOverBudget
+    ? `PROJETO ACIMA DA META: estouro liquido de ${formatCurrencyBRL(Math.abs(orcamentoResumo.saldoLiquido))} (${orcamentoResumo.percentualConsumido.toFixed(1).replace(".", ",")}% consumido)`
+    : `PROJETO DENTRO DA META: economia liquida de ${formatCurrencyBRL(orcamentoResumo.saldoLiquido)} (${orcamentoResumo.percentualConsumido.toFixed(1).replace(".", ",")}% consumido)`;
+  doc.text(truncateToWidth(doc, verdict, contentWidth - 6), margin + 3, y + 5.5);
+
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(7.4);
+  doc.setTextColor(51, 65, 85);
+  const eqLine = `Orcado total: ${formatCurrencyBRL(orcamentoResumo.totalOrcado)} | Realizado: ${formatCurrencyBRL(orcamentoResumo.totalRealizado)} | Estouro bruto: -${formatCurrencyBRL(orcamentoResumo.totalExcedente)} | Economia: +${formatCurrencyBRL(orcamentoResumo.totalEconomia)}`;
+  doc.text(truncateToWidth(doc, eqLine, contentWidth - 6), margin + 3, y + 11.5);
+  y += 21;
 
   doc.setTextColor(15, 23, 42);
   doc.setFont("helvetica", "bold");

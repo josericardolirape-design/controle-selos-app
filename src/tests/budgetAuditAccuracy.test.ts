@@ -139,4 +139,52 @@ describe("budget ceiling audit accuracy", () => {
       "Mistura: Planilha Google (1) + Excel (1)",
     );
   });
+
+  it("recalculates overflow, savings and net project balance for a custom universal budget ceiling", async () => {
+    const { parseBudgetCeilingValue } = await import("../utils/budgetCeiling");
+    expect(parseBudgetCeilingValue("17.500,50")).toBe(17500.5);
+    expect(parseBudgetCeilingValue("R$ 16.200")).toBe(16200);
+    expect(parseBudgetCeilingValue("0")).toBeNull();
+
+    const seal2: SeloItem = { ...seal, id: "seal-e2", numero_selo: "E2" };
+    const servicos = [
+      service("s1", "SERVICO A", 18000),
+      {
+        ...service("s2", "SERVICO B", 13000),
+        selo_id: seal2.id,
+        colunaI: "E",
+        colunaJ: "2",
+        seloConcatenado: "E2",
+        chaveConcatenada: `${area.nome}|2|E2`,
+      },
+    ];
+
+    // Com teto 16.200: orçado = 32.400, realizado = 31.000, estouro = 1.800, economia = 3.200, saldo = +1.400
+    const at16200 = computeSelosOrcamentoResumo({
+      servicos,
+      selos: [seal, seal2],
+      areas: [area],
+      teto: 16200,
+    });
+    expect(at16200.tetoValor).toBe(16200);
+    expect(at16200.totalOrcado).toBe(32400);
+    expect(at16200.totalRealizado).toBe(31000);
+    expect(at16200.totalExcedente).toBe(1800);
+    expect(at16200.totalEconomia).toBe(3200);
+    expect(at16200.saldoLiquido).toBe(1400);
+    expect(at16200.projetoEstourou).toBe(false);
+
+    // Com teto 15.000: orçado = 30.000, realizado = 31.000, estouro = 3.000, economia = 2.000, saldo = -1.000
+    const at15000 = computeSelosOrcamentoResumo({
+      servicos,
+      selos: [seal, seal2],
+      areas: [area],
+      teto: 15000,
+    });
+    expect(at15000.totalOrcado).toBe(30000);
+    expect(at15000.totalExcedente).toBe(3000);
+    expect(at15000.totalEconomia).toBe(2000);
+    expect(at15000.saldoLiquido).toBe(-1000);
+    expect(at15000.projetoEstourou).toBe(true);
+  });
 });
