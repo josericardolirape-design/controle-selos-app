@@ -77,6 +77,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
   onPrintStudy,
   onInspectSeloServicos,
 }) => {
+  const [isOpen, setIsOpen] = useState(false);
   const [groupMode, setGroupMode] = useState<PriceStudyGroupMode>("descricao");
   const [statusFilter, setStatusFilter] = useState<PriceStudyFilter>("todos");
   const [searchTerm, setSearchTerm] = useState("");
@@ -90,18 +91,21 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
 
   const study = useMemo(
     () =>
-      buildServiceUnitPriceStudy({
-        servicos,
-        areas,
-        selos,
-        construtora: construtora || undefined,
-        localizacao: localizacao || undefined,
-        groupMode,
-      }),
-    [servicos, areas, selos, construtora, localizacao, groupMode],
+      isOpen
+        ? buildServiceUnitPriceStudy({
+            servicos,
+            areas,
+            selos,
+            construtora: construtora || undefined,
+            localizacao: localizacao || undefined,
+            groupMode,
+          })
+        : null,
+    [isOpen, servicos, areas, selos, construtora, localizacao, groupMode],
   );
 
   const filteredGroups = useMemo(() => {
+    if (!study) return [];
     const byStatus =
       statusFilter === "todos"
         ? study.grupos
@@ -123,7 +127,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
           normalizeArea(i.arquivoOrigem).includes(qArea),
       );
     });
-  }, [study.grupos, statusFilter, searchTerm]);
+  }, [study, statusFilter, searchTerm]);
 
   const visibleGroups = filteredGroups.slice(0, visibleCount);
 
@@ -148,6 +152,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
   };
 
   const handleExportExcel = async () => {
+    if (!study) return;
     setExportingExcel(true);
     setFeedback(null);
     try {
@@ -177,6 +182,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
   };
 
   const handleExportPdf = async () => {
+    if (!study) return;
     setExportingPdf(true);
     setFeedback(null);
     try {
@@ -209,6 +215,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
   };
 
   const handlePrint = () => {
+    if (!study) return;
     if (onPrintStudy) {
       onPrintStudy({
         study,
@@ -220,6 +227,37 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
     }
     window.print();
   };
+
+  if (!isOpen || !study) {
+    return (
+      <section
+        id="estudo-precos-unitarios"
+        className="bg-white rounded-2xl border border-slate-200 p-5 print:hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5 max-w-3xl">
+            <p className="text-[11px] font-semibold tracking-wider text-indigo-700 uppercase">
+              Estudo de preços unitários · Somente leitura
+            </p>
+            <h2 className="text-base font-bold text-slate-900">
+              Comparativo de preços unitários por serviço (SINAPI / Descrição)
+            </h2>
+            <p className="text-xs text-slate-500">
+              Carregado sob demanda para manter o Teto Orçamentário rápido. Mostra onde o mesmo serviço aparece com preços iguais ou diferentes, com exportação em Excel e PDF.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIsOpen(true)}
+            className="min-h-[40px] px-4 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold flex items-center gap-2 transition-colors shrink-0"
+          >
+            <ChevronDown className="w-4 h-4" />
+            <span>Abrir estudo de preços</span>
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -267,6 +305,14 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Imprimir</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 text-xs font-semibold flex items-center gap-1 transition-colors"
+          >
+            <ChevronUp className="w-3.5 h-3.5" />
+            <span>Recolher</span>
           </button>
         </div>
       </div>

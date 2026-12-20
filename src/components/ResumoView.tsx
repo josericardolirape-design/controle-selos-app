@@ -55,6 +55,7 @@ import {
 } from "../utils/executiveAnalytics";
 import { loadMoradoresCpfRegistry } from "../services/moradoresCpfSync";
 import {
+  createBudgetAuditLookupIndex,
   extractBudgetAuditLogOwners,
   getBudgetAuditOwnerMatchStatus,
   findBudgetAuditPdfUrls,
@@ -480,19 +481,33 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     });
   }, [isDesktop, allServicosCache, selosAtivos, areas, construtora, localizacao]);
 
+  const budgetAuditIndex = useMemo(
+    () =>
+      isDesktop
+        ? createBudgetAuditLookupIndex(
+            allServicosCache,
+            selosAtivos,
+            allMoradoresCpfCache,
+          )
+        : undefined,
+    [isDesktop, allServicosCache, selosAtivos, allMoradoresCpfCache],
+  );
+
   const auditPdfUrlByKey = useMemo(() => {
     const urls = new Map<string, string>();
+    if (!budgetAuditIndex) return urls;
     for (const item of orcamentoResumo?.todosAuditados || []) {
       const pdfUrl = findBudgetAuditPdfUrls(
         item,
         allServicosCache,
         selosAtivos,
         allMoradoresCpfCache,
+        budgetAuditIndex,
       )[0];
       if (pdfUrl) urls.set(item.key, pdfUrl);
     }
     return urls;
-  }, [allMoradoresCpfCache, allServicosCache, orcamentoResumo, selosAtivos]);
+  }, [allMoradoresCpfCache, allServicosCache, budgetAuditIndex, orcamentoResumo, selosAtivos]);
 
   const filterOrcamentoList = useCallback(
     (mode: TetoListFilter) => {
@@ -2595,15 +2610,15 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                       <tbody className="divide-y divide-slate-100 text-sm">
                         {selosOrcamentoFiltrados.slice(0, visibleTetoCount).map((item) => {
                           const compTheme = getConstrutoraTheme(item.construtora);
-                          const serviceIds = new Set(item.servicoIds || []);
-                          const auditServices = allServicosCache.filter(
-                            (service) => service.id && serviceIds.has(service.id),
-                          );
+                          const auditServices = (item.servicoIds || [])
+                            .map((id) => budgetAuditIndex?.serviceById.get(id))
+                            .filter((service): service is ServicoSeloItem => Boolean(service));
                           const auditOwners = matchBudgetAuditOwners(
                             item,
                             auditServices,
                             selosAtivos,
                             allMoradoresCpfCache,
+                            budgetAuditIndex,
                           );
                           const logOwners =
                             auditOwners.length === 0

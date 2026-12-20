@@ -288,4 +288,28 @@ describe("buildServiceUnitPriceStudy", () => {
     expect(pdf.filename).toMatch(/^estudo-precos-unitarios-todos-\d{4}-\d{2}-\d{2}\.pdf$/);
     expect(pdf.blob.size).toBeGreaterThan(500);
   });
+
+  it("prioriza precoUnitario gravado da planilha Excel acima do catálogo e da divisão por quantidade", async () => {
+    const { buildCatalogoUnitPriceMap, resolveSafeUnitPrice } = await import(
+      "../utils/servicosFinancials"
+    );
+    const catalog = buildCatalogoUnitPriceMap([
+      {
+        tipo: "PINTURA",
+        descricao: "PINTURA LÁTEX ACRÍLICA",
+        valorUnitario: 99.99,
+      },
+    ]);
+    const rowWithSavedUnit = makeExcelRow({
+      precoUnitario: 15.29,
+      adicao: 3,
+      supressao: 0,
+      valorFinal: 198.77,
+    });
+
+    expect(resolveSafeUnitPrice(rowWithSavedUnit, catalog)).toBe(15.29);
+    const studyDerived = deriveOwnRowUnitPrice(rowWithSavedUnit);
+    expect(studyDerived?.precoUnitario).toBe(15.29);
+    expect(studyDerived?.derivacao).toBe("coluna_preco_unitario");
+  });
 });

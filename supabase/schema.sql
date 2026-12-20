@@ -358,6 +358,8 @@ ALTER TABLE public.servicos_selos
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS codigo_sinapi text NOT NULL DEFAULT '';
 ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS preco_unitario numeric(14, 4);
+ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS import_hash text;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_servicos_selos_import_hash_full
@@ -1472,6 +1474,7 @@ BEGIN
         laudo,
         item_numero,
         codigo_sinapi,
+        preco_unitario,
         import_hash
       )
       VALUES (
@@ -1507,6 +1510,7 @@ BEGIN
         coalesce(v_item ->> 'laudo', ''),
         coalesce(v_item ->> 'item_numero', ''),
         coalesce(v_item ->> 'codigo_sinapi', ''),
+        nullif(trim(coalesce(v_item ->> 'preco_unitario', '')), '')::numeric(14, 4),
         v_hash
       )
       ON CONFLICT (import_hash) DO UPDATE SET
@@ -1539,7 +1543,8 @@ BEGIN
         log_registro = EXCLUDED.log_registro,
         laudo = EXCLUDED.laudo,
         item_numero = EXCLUDED.item_numero,
-        codigo_sinapi = EXCLUDED.codigo_sinapi
+        codigo_sinapi = EXCLUDED.codigo_sinapi,
+        preco_unitario = EXCLUDED.preco_unitario
       RETURNING id INTO v_saved_id;
     ELSE
       INSERT INTO public.servicos_selos (
@@ -1575,6 +1580,7 @@ BEGIN
         laudo,
         item_numero,
         codigo_sinapi,
+        preco_unitario,
         import_hash
       )
       VALUES (
@@ -1610,6 +1616,7 @@ BEGIN
         coalesce(v_item ->> 'laudo', ''),
         coalesce(v_item ->> 'item_numero', ''),
         coalesce(v_item ->> 'codigo_sinapi', ''),
+        nullif(trim(coalesce(v_item ->> 'preco_unitario', '')), '')::numeric(14, 4),
         v_hash
       )
       ON CONFLICT (import_hash) DO NOTHING

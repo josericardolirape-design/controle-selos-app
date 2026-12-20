@@ -161,6 +161,7 @@ export interface ServicoSeloItem {
   laudo?: string | null;
   itemNumero?: string | null;
   codigoSinapi?: string | null;
+  precoUnitario?: number | null;
   importHash?: string | null;
   version?: number;
   updated_at?: string;

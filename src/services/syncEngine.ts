@@ -191,6 +191,16 @@ export function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSe
     ...(raw.codigo_sinapi !== undefined
       ? { codigoSinapi: raw.codigo_sinapi ? String(raw.codigo_sinapi) : null }
       : {}),
+    ...(raw.preco_unitario !== undefined
+      ? {
+          precoUnitario:
+            raw.preco_unitario !== null &&
+            Number.isFinite(Number(raw.preco_unitario)) &&
+            Number(raw.preco_unitario) > 0
+              ? Math.round(Number(raw.preco_unitario) * 10000) / 10000
+              : null,
+        }
+      : {}),
     ...(raw.import_hash !== undefined
       ? { importHash: raw.import_hash ? String(raw.import_hash) : null }
       : {}),
@@ -374,22 +384,28 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           (async () => {
             try {
               return await fetchServicosIncremental(
-                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at",
+                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, preco_unitario, import_hash, version, updated_at",
               );
             } catch {
               try {
                 return await fetchServicosIncremental(
-                  "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, import_hash, version, updated_at",
+                  "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at",
                 );
               } catch {
                 try {
                   return await fetchServicosIncremental(
-                    "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                    "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, import_hash, version, updated_at",
                   );
                 } catch {
-                  return await fetchServicosIncremental(
-                    "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
-                  );
+                  try {
+                    return await fetchServicosIncremental(
+                      "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                    );
+                  } catch {
+                    return await fetchServicosIncremental(
+                      "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at",
+                    );
+                  }
                 }
               }
             }
@@ -974,6 +990,7 @@ export class OfflineFirstSyncEngine {
         type LocalEnrichment = {
           colW?: ServicoSeloItem["colW"];
           valorFinal?: number | null;
+          precoUnitario?: number | null;
           localizacaoTratada?: string;
           poligonalTratada?: string;
           colunaG?: string;
@@ -990,8 +1007,13 @@ export class OfflineFirstSyncEngine {
           const hasW =
             (typeof locItem.valorFinal === "number" && Number.isFinite(locItem.valorFinal)) ||
             Boolean(locItem.colW?.valorFormatado && locItem.colW.valorFormatado !== "—");
+          const hasPrecoUnit =
+            typeof locItem.precoUnitario === "number" &&
+            Number.isFinite(locItem.precoUnitario) &&
+            locItem.precoUnitario > 0;
           const enrichment: LocalEnrichment = {
             ...(hasW ? { colW: locItem.colW, valorFinal: locItem.valorFinal } : {}),
+            ...(hasPrecoUnit ? { precoUnitario: locItem.precoUnitario } : {}),
             ...(locItem.localizacaoTratada ? { localizacaoTratada: locItem.localizacaoTratada } : {}),
             ...(locItem.poligonalTratada ? { poligonalTratada: locItem.poligonalTratada } : {}),
             ...(locItem.colunaG ? { colunaG: locItem.colunaG } : {}),
@@ -1048,6 +1070,9 @@ export class OfflineFirstSyncEngine {
               ...s,
               ...(fallbackMeta && !remoteHasW && fallbackMeta.valorFinal !== undefined
                 ? { colW: fallbackMeta.colW, valorFinal: fallbackMeta.valorFinal }
+                : {}),
+              ...(s.precoUnitario === undefined && fallbackMeta?.precoUnitario !== undefined
+                ? { precoUnitario: fallbackMeta.precoUnitario }
                 : {}),
               localizacaoTratada: s.localizacaoTratada || fallbackMeta?.localizacaoTratada || "",
               poligonalTratada: s.poligonalTratada || fallbackMeta?.poligonalTratada || "",

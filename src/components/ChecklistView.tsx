@@ -31,6 +31,7 @@ import type {
   PoligonalItem,
   RegionMapsMap,
   SeloItem,
+  ServicoSeloItem,
 } from "../types/checklist";
 import { db } from "../db/dexieDb";
 import {
@@ -360,32 +361,55 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
     return base.filter((s) => allowedAreaKeys.has(normalizeArea(s.localizacao)));
   }, [selosTodos, selosEmAndamento, construtoraFilter, areasByConstrutora]);
 
+  const checklistServicosCacheRef = useRef<{
+    syncVersion: number | undefined;
+    rows: ServicoSeloItem[];
+  } | null>(null);
+
   useEffect(() => {
     let active = true;
     const selosBase = selosTodos && selosTodos.length > 0 ? selosTodos : selosEmAndamento;
     setOrcamentoError("");
-    void db.servicos_selos
-      .toArray()
-      .then((rows) => {
+
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+      const runWithRows = (rows: ServicoSeloItem[]) => {
+        if (!active) return;
         const resumo = computeSelosOrcamentoResumo({
           servicos: rows,
           selos: selosBase,
           areas,
         });
         if (active) setOrcamentoLookup(buildChecklistBudgetLookup(resumo.todosAuditados));
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        console.error("Erro ao carregar os dados de orçamento do checklist:", error);
-        setOrcamentoLookup(buildChecklistBudgetLookup([]));
-        setOrcamentoError(
-          error instanceof Error
-            ? `Não foi possível carregar os dados de orçamento: ${error.message}`
-            : "Não foi possível carregar os dados de orçamento do checklist.",
-        );
-      });
+      };
+
+      const cached = checklistServicosCacheRef.current;
+      if (cached && cached.syncVersion === syncVersion) {
+        runWithRows(cached.rows);
+        return;
+      }
+
+      void db.servicos_selos
+        .toArray()
+        .then((rows) => {
+          checklistServicosCacheRef.current = { syncVersion, rows };
+          runWithRows(rows);
+        })
+        .catch((error: unknown) => {
+          if (!active) return;
+          console.error("Erro ao carregar os dados de orçamento do checklist:", error);
+          setOrcamentoLookup(buildChecklistBudgetLookup([]));
+          setOrcamentoError(
+            error instanceof Error
+              ? `Não foi possível carregar os dados de orçamento: ${error.message}`
+              : "Não foi possível carregar os dados de orçamento do checklist.",
+          );
+        });
+    }, 0);
+
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
   }, [syncVersion, selosTodos, selosEmAndamento, areas]);
 

@@ -415,7 +415,13 @@ export function buildCatalogoUnitPriceMap(
     const adicao = Number(row.adicao ?? 0);
     const supressao = Number(row.supressao ?? 0);
     let unit: number | null = null;
-    if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
+    if (
+      typeof row.precoUnitario === "number" &&
+      Number.isFinite(row.precoUnitario) &&
+      row.precoUnitario > 0
+    ) {
+      unit = round4(row.precoUnitario);
+    } else if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
       unit = round4(qVal / pVal);
     } else if (adicao === 0 && supressao === 0) {
       const vf = getItemValorFinal(row);
@@ -442,6 +448,15 @@ export function resolveSafeUnitPrice(
   row: ServicoSeloItem,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
 ): number | null {
+  // 0. Preço unitário gravado diretamente da planilha Excel enviada: máxima prioridade e sem sobrescrita pelo catálogo
+  if (
+    typeof row.precoUnitario === "number" &&
+    Number.isFinite(row.precoUnitario) &&
+    row.precoUnitario > 0
+  ) {
+    return round4(row.precoUnitario);
+  }
+
   const { qIsQuantity, pVal, qVal } = detectColLayout(row);
   const isAppAdded = isRowAppAdded(row);
   const adicao = Math.max(0, round2(Number(row.adicao ?? 0)));
@@ -624,10 +639,20 @@ function findDuplicateServiceRows(
   sealIndex: ReturnType<typeof createCanonicalSealLookupIndex>,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
 ): DuplicateServiceRows {
-  const groups = new Map<
-    string,
-    Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>
-  >();
+  type IndexedEntry = {
+    index: number;
+    row: ServicoSeloItem;
+    fin: RowFinancialBreakdown;
+    sealKey: string;
+    tipoNorm: string;
+    description: string;
+    unitNorm: string;
+    qtdRounded: string;
+    unitPriceKey: string;
+    valOrigRounded: string;
+  };
+  const groups = new Map<string, IndexedEntry[]>();
+  const evaluated: IndexedEntry[] = [];
 
   servicos.forEach((row, index) => {
     if (row._conflict || isRowAppAdded(row)) return;
@@ -635,25 +660,34 @@ function findDuplicateServiceRows(
     if (!description) return;
 
     const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
+    const sealKey = resolveCanonicalServicoSeal(row, sealIndex).key;
+    const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
+    const unitNorm = normalizeArea(fin.unidadeLabel);
+    const qtdRounded = String(round3(fin.qtdOriginal));
+    const unitPriceKey = fin.unitPrice === null ? "" : String(round4(fin.unitPrice));
+    const valOrigRounded = String(round2(fin.valorOriginal));
     const identitySuffix = buildServicoIdentitySuffix({
       laudo: row.laudo,
       itemNumero: row.itemNumero,
       codigoSinapi: row.codigoSinapi,
     });
-    const key = JSON.stringify([
-      resolveCanonicalServicoSeal(row, sealIndex).key,
-      normalizeArea(row.proprietario || ""),
-      normalizeArea(row.colM?.valorFormatado || ""),
+    const entry: IndexedEntry = {
+      index,
+      row,
+      fin,
+      sealKey,
+      tipoNorm,
       description,
-      identitySuffix,
-      normalizeArea(fin.unidadeLabel),
-      round3(fin.qtdOriginal),
-      fin.unitPrice === null ? null : round4(fin.unitPrice),
-      round2(fin.valorOriginal),
-    ]);
-    const group = groups.get(key) || [];
-    group.push({ index, row, fin });
-    groups.set(key, group);
+      unitNorm,
+      qtdRounded,
+      unitPriceKey,
+      valOrigRounded,
+    };
+    evaluated.push(entry);
+    const key = `${sealKey}\u0001${normalizeArea(row.proprietario || "")}\u0001${tipoNorm}\u0001${description}\u0001${identitySuffix}\u0001${unitNorm}\u0001${qtdRounded}\u0001${unitPriceKey}\u0001${valOrigRounded}`;
+    const group = groups.get(key);
+    if (group) group.push(entry);
+    else groups.set(key, [entry]);
   });
 
   const duplicateIndexes = new Set<number>();
@@ -768,31 +802,24 @@ function findDuplicateServiceRows(
   }
 
   // Passagem 2: concilia linhas legadas sem metadados (ex.: Planilha Google antiga ou Excel pré-SINAPI)
-  // com a linha correspondente com metadados preenchidos — 1 para 1, somente quando tipo, descrição,
-  // unidade, quantidade, preço unitário e valor original coincidem exatamente.
-  const crossOriginBuckets = new Map<
-    string,
-    Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>
-  >();
-  servicos.forEach((row, index) => {
-    if (duplicateIndexes.has(index) || row._conflict || isRowAppAdded(row)) return;
-    const description = normalizeArea(row.colO?.valorFormatado || "");
-    if (!description) return;
-    const effectiveRow = consolidatedRows.get(index) || row;
-    const fin = computeRowFinancialBreakdown(effectiveRow, catalogoUnitPriceMap);
-    const looseKey = JSON.stringify([
-      resolveCanonicalServicoSeal(effectiveRow, sealIndex).key,
-      normalizeArea(effectiveRow.colM?.valorFormatado || ""),
-      description,
-      normalizeArea(fin.unidadeLabel),
-      round3(fin.qtdOriginal),
-      fin.unitPrice === null ? null : round4(fin.unitPrice),
-      round2(fin.valorOriginal),
-    ]);
-    const list = crossOriginBuckets.get(looseKey) || [];
-    list.push({ index, row: effectiveRow, fin });
-    crossOriginBuckets.set(looseKey, list);
-  });
+  // reutilizando os campos já calculados na Passagem 1 (sem recomputar milhares de regexes).
+  const crossOriginBuckets = new Map<string, IndexedEntry[]>();
+  for (const entry of evaluated) {
+    if (duplicateIndexes.has(entry.index)) continue;
+    const updatedRow = consolidatedRows.get(entry.index);
+    const effective =
+      updatedRow && updatedRow !== entry.row
+        ? {
+            ...entry,
+            row: updatedRow,
+            fin: computeRowFinancialBreakdown(updatedRow, catalogoUnitPriceMap),
+          }
+        : entry;
+    const looseKey = `${effective.sealKey}\u0001${effective.tipoNorm}\u0001${effective.description}\u0001${effective.unitNorm}\u0001${effective.qtdRounded}\u0001${effective.unitPriceKey}\u0001${effective.valOrigRounded}`;
+    const list = crossOriginBuckets.get(looseKey);
+    if (list) list.push(effective);
+    else crossOriginBuckets.set(looseKey, [effective]);
+  }
 
   for (const bucket of crossOriginBuckets.values()) {
     if (bucket.length < 2) continue;

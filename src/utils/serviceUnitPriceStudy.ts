@@ -40,7 +40,11 @@ export interface ServicePriceOccurrence {
   valorFinal: number | null;
   precoUnitario: number;
   precoUnitarioExato: number;
-  precoDerivacao: "col_q_div_p" | "valor_final_div_qtd_orig" | "valor_final_div_qtd_final";
+  precoDerivacao:
+    | "coluna_preco_unitario"
+    | "col_q_div_p"
+    | "valor_final_div_qtd_orig"
+    | "valor_final_div_qtd_final";
   origemKind: "planilha" | "excel" | "app";
   origemLabel: string;
   arquivoOrigem: string;
@@ -163,6 +167,26 @@ export function deriveOwnRowUnitPrice(row: ServicoSeloItem): {
   const supressao = Math.max(0, round3(Number(row.supressao ?? 0)));
   const qtdFinal = Math.max(0, round3(qtdOriginal + adicao - supressao));
   const vf = getItemValorFinal(row);
+
+  // 0. Preço unitário gravado diretamente da planilha Excel enviada
+  if (
+    typeof row.precoUnitario === "number" &&
+    Number.isFinite(row.precoUnitario) &&
+    row.precoUnitario > 0
+  ) {
+    const exact = round4(row.precoUnitario);
+    return {
+      precoUnitario: round2(exact),
+      precoUnitarioExato: exact,
+      derivacao: "coluna_preco_unitario",
+      unidade,
+      qtdOriginal,
+      adicao,
+      supressao,
+      qtdFinal,
+      valorFinal: vf,
+    };
+  }
 
   // Layout legado [Col P = Qtd, Col Q = Total Inicial]
   if (!isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {

@@ -514,6 +514,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         laudo: row.laudo,
         item_numero: row.itemNumero,
         codigo_sinapi: row.codigoSinapi,
+        preco_unitario: row.precoUnitario > 0 ? row.precoUnitario : null,
         import_hash: row.importHash,
       };
       return {
@@ -648,6 +649,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
           laudo: p.row.laudo || null,
           itemNumero: p.row.itemNumero || null,
           codigoSinapi: p.row.codigoSinapi || null,
+          precoUnitario: p.row.precoUnitario > 0 ? p.row.precoUnitario : null,
           importHash: p.row.importHash || null,
           version: 1,
           updated_at: new Date().toISOString(),
@@ -705,6 +707,7 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
 
   let supportsExtendedCols = true;
   let supportsSinapiCol = true;
+  let supportsPrecoUnitarioCol = true;
   let supportsColW = true;
 
   for (let start = 0; start < workingRows.length; start += chunkSize) {
@@ -789,6 +792,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         if (supportsSinapiCol) {
           withHash.codigo_sinapi = p.row.codigoSinapi;
         }
+        if (supportsPrecoUnitarioCol && p.row.precoUnitario > 0) {
+          withHash.preco_unitario = p.row.precoUnitario;
+        }
         return withHash;
       });
       const { data, error } = await supabase
@@ -809,6 +815,8 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
       if (/import_hash|on conflict|constraint/i.test(error.message)) {
         chunkError =
           "Importação cancelada: import_hash precisa existir e ter um índice único (UNIQUE) sem cláusula WHERE. Índices parciais não são compatíveis com o upsert idempotente. Execute a definição atual de supabase/schema.sql no Supabase e tente novamente.";
+      } else if (supportsPrecoUnitarioCol && /preco_unitario/i.test(error.message)) {
+        supportsPrecoUnitarioCol = false;
       } else if (supportsSinapiCol && /codigo_sinapi/i.test(error.message)) {
         supportsSinapiCol = false;
       } else if (supportsExtendedCols && /laudo|item_numero/i.test(error.message)) {
@@ -885,6 +893,11 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
           supressaoTitulo: "Supressão",
           dataRegistro: p.dataReg,
           logRegistro: p.logReg,
+          laudo: p.row.laudo || null,
+          itemNumero: p.row.itemNumero || null,
+          codigoSinapi: p.row.codigoSinapi || null,
+          precoUnitario: p.row.precoUnitario > 0 ? p.row.precoUnitario : null,
+          importHash: p.row.importHash || null,
           version: 1,
           updated_at: new Date().toISOString(),
         });
