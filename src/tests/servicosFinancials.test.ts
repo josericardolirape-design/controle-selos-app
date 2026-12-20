@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ServicoSeloItem } from "../types/checklist";
 import { buildServicosReportWorkbook } from "../utils/servicosReportExcel";
+import { deriveUnitPriceFromRow } from "../utils/servicosGroup";
 import {
   auditSeloOrigemAndDuplicates,
   buildSelosFinancialSummaries,
@@ -202,5 +203,137 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
       "excel-populated-row",
       "excel-distinct-row",
     ]);
+  });
+});
+
+describe("same-seal unit price isolation for additions and suppressions", () => {
+  it("deriveUnitPriceFromRow prioritizes explicit precoUnitario from Excel over vf / netQty", () => {
+    const row = service({
+      precoUnitario: 9.4425,
+      colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+      colW: { coluna: "W", titulo: "Valor final", valor: 150, valorFormatado: "R$ 150,00" },
+      valorFinal: 150,
+    });
+
+    expect(deriveUnitPriceFromRow(row)).toBe(9.4425);
+  });
+
+  it("uses each seal/owner's own unit price before the global catalog for app-added rows", () => {
+    const globalCatalog = {
+      byPair: new Map<string, number>([["PISO::CHAPISCO", 20]]),
+      byDesc: new Map<string, number>([["CHAPISCO", 20]]),
+    };
+
+    const summaries = buildSelosFinancialSummaries({
+      catalogoUnitPriceMap: globalCatalog,
+      areas: [{ id: "area-a", nome: "Área A", construtora: "Construtora A", version: 1 }],
+      servicos: [
+        service({
+          id: "owner-a-orig",
+          seloConcatenado: "A01",
+          colunaI: "A",
+          colunaJ: "01",
+          proprietario: "Titular A",
+          colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+          colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+          colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+          colW: { coluna: "W", titulo: "Valor final", valor: 94.4, valorFormatado: "R$ 94,40" },
+          valorFinal: 94.4,
+          precoUnitario: 9.44,
+        }),
+        service({
+          id: "owner-a-app-add",
+          seloConcatenado: "A01",
+          colunaI: "A",
+          colunaJ: "01",
+          proprietario: "Titular A",
+          proprietarioColuna: "APP",
+          colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+          colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+          colP: { coluna: "P", titulo: "Qtd", valor: "0", valorFormatado: "0" },
+          colQ: { coluna: "Q", titulo: "Total", valor: "0", valorFormatado: "0" },
+          colW: undefined,
+          valorFinal: null,
+          adicao: 5,
+          supressao: 0,
+          precoUnitario: null,
+          logRegistro: "20/12/2026 09:00 | Fiscal | Serviço incluído no app | Adição: 5",
+        }),
+        service({
+          id: "owner-b-orig",
+          seloConcatenado: "B02",
+          colunaI: "B",
+          colunaJ: "02",
+          proprietario: "Titular B",
+          colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+          colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+          colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+          colW: { coluna: "W", titulo: "Valor final", valor: 120, valorFormatado: "R$ 120,00" },
+          valorFinal: 120,
+          precoUnitario: 12,
+        }),
+        service({
+          id: "owner-b-app-add",
+          seloConcatenado: "B02",
+          colunaI: "B",
+          colunaJ: "02",
+          proprietario: "Titular B",
+          proprietarioColuna: "APP",
+          colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+          colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+          colP: { coluna: "P", titulo: "Qtd", valor: "0", valorFormatado: "0" },
+          colQ: { coluna: "Q", titulo: "Total", valor: "0", valorFormatado: "0" },
+          colW: undefined,
+          valorFinal: null,
+          adicao: 2,
+          supressao: 0,
+          precoUnitario: null,
+          logRegistro: "20/12/2026 09:05 | Fiscal | Serviço incluído no app | Adição: 2",
+        }),
+      ],
+    });
+
+    const seloA = summaries.find((s) => s.numeroSelo.includes("A01") || s.proprietario === "Titular A");
+    const seloB = summaries.find((s) => s.numeroSelo.includes("B02") || s.proprietario === "Titular B");
+
+    const addA = seloA?.itens.find((x) => x.item.id === "owner-a-app-add");
+    const addB = seloB?.itens.find((x) => x.item.id === "owner-b-app-add");
+
+    expect(addA?.fin.unitPrice).toBe(9.44);
+    expect(addA?.fin.valorAdicao).toBe(47.2);
+    expect(addB?.fin.unitPrice).toBe(12);
+    expect(addB?.fin.valorAdicao).toBe(24);
+  });
+
+  it("keeps explicit locked precoUnitario on an app-added row even when global catalog differs", () => {
+    const globalCatalog = {
+      byPair: new Map<string, number>([["PISO::CHAPISCO", 35]]),
+      byDesc: new Map<string, number>([["CHAPISCO", 35]]),
+    };
+
+    const summaries = buildSelosFinancialSummaries({
+      catalogoUnitPriceMap: globalCatalog,
+      areas: [{ id: "area-a", nome: "Área A", construtora: "Construtora A", version: 1 }],
+      servicos: [
+        service({
+          id: "locked-add",
+          proprietarioColuna: "APP",
+          colM: { coluna: "M", titulo: "Tipo", valor: "PISO", valorFormatado: "PISO" },
+          colO: { coluna: "O", titulo: "Serviço", valor: "CHAPISCO", valorFormatado: "CHAPISCO" },
+          colP: { coluna: "P", titulo: "Qtd", valor: "0", valorFormatado: "0" },
+          colQ: { coluna: "Q", titulo: "Total", valor: "0", valorFormatado: "0" },
+          colW: undefined,
+          valorFinal: null,
+          adicao: 4,
+          supressao: 0,
+          precoUnitario: 11.25,
+          logRegistro: "20/12/2026 09:10 | Fiscal | Serviço incluído no app | Adição: 4",
+        }),
+      ],
+    });
+
+    const lockedItem = summaries[0]?.itens.find((x) => x.item.id === "locked-add");
+    expect(lockedItem?.fin.unitPrice).toBe(11.25);
+    expect(lockedItem?.fin.valorAdicao).toBe(45);
   });
 });

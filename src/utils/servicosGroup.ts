@@ -17,7 +17,7 @@ export function hasColWData(item: ServicoSeloItem): boolean {
   return Boolean(raw && raw !== "—" && raw !== "-");
 }
 
-function isColQQuantityLayout(item: ServicoSeloItem): {
+export function isColQQuantityLayout(item: ServicoSeloItem): {
   qIsQuantity: boolean;
   pVal: number | null;
   qVal: number | null;
@@ -51,16 +51,24 @@ export function getItemQtdPrevista(item: ServicoSeloItem): number {
 }
 
 export function deriveUnitPriceFromRow(row: ServicoSeloItem): number | null {
+  // 0. Prioridade máxima: preço unitário gravado diretamente da planilha Excel deste próprio selo/titular
+  if (
+    typeof row.precoUnitario === "number" &&
+    Number.isFinite(row.precoUnitario) &&
+    row.precoUnitario > 0
+  ) {
+    return Math.round(row.precoUnitario * 10000) / 10000;
+  }
   const { qIsQuantity, pVal, qVal } = isColQQuantityLayout(row);
   if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
-    return Math.round((qVal / pVal) * 100) / 100;
+    return Math.round((qVal / pVal) * 10000) / 10000;
   }
   const baseQty = qIsQuantity ? (qVal ?? 0) : (pVal ?? 0);
   const vf = getItemValorFinal(row);
   if (vf !== null && vf > 0) {
     const netQty = baseQty + Number(row.adicao ?? 0) - Number(row.supressao ?? 0);
     if (netQty > 0) {
-      return Math.round((vf / netQty) * 100) / 100;
+      return Math.round((vf / netQty) * 10000) / 10000;
     }
   }
   return null;

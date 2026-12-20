@@ -447,6 +447,7 @@ export function buildCatalogoUnitPriceMap(
 export function resolveSafeUnitPrice(
   row: ServicoSeloItem,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
+  sameSealUnitPriceMap?: CatalogoUnitPriceMap,
 ): number | null {
   // 0. Preço unitário gravado diretamente da planilha Excel enviada: máxima prioridade e sem sobrescrita pelo catálogo
   if (
@@ -495,6 +496,21 @@ export function resolveSafeUnitPrice(
     return round4(vf / qtdOriginal);
   }
 
+  // 3.5. Preço unitário vindo de outra linha original do MESMO selo / mesmo proprietário (antes do catálogo global!)
+  if (sameSealUnitPriceMap) {
+    const descNorm = normalizeArea(row.colO?.valorFormatado || "");
+    if (descNorm) {
+      const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
+      const fromSameSeal =
+        (tipoNorm ? sameSealUnitPriceMap.byPair.get(`${tipoNorm}::${descNorm}`) : undefined) ??
+        sameSealUnitPriceMap.byDesc.get(descNorm) ??
+        null;
+      if (fromSameSeal !== null && fromSameSeal > 0) {
+        return fromSameSeal;
+      }
+    }
+  }
+
   // 4. Catálogo oficial da aba 'serviços' + irmãos sincronizados (não é afetado por edições _pending em fila offline)
   if (catalogoUnitPriceMap) {
     const descNorm = normalizeArea(row.colO?.valorFormatado || "");
@@ -537,6 +553,7 @@ export function resolveSafeUnitPrice(
 export function computeRowFinancialBreakdown(
   row: ServicoSeloItem,
   catalogoUnitPriceMap?: CatalogoUnitPriceMap,
+  sameSealUnitPriceMap?: CatalogoUnitPriceMap,
 ): RowFinancialBreakdown {
   const isAppAdded = isRowAppAdded(row);
   const { qIsQuantity, qVal, unidadeLabel } = detectColLayout(row);
@@ -545,7 +562,7 @@ export function computeRowFinancialBreakdown(
   const supressao = Math.max(0, round3(Number(row.supressao ?? 0)));
   const qtdFinal = Math.max(0, round3(qtdOriginal + adicao - supressao));
 
-  const unitPrice = resolveSafeUnitPrice(row, catalogoUnitPriceMap);
+  const unitPrice = resolveSafeUnitPrice(row, catalogoUnitPriceMap, sameSealUnitPriceMap);
   const vf = getItemValorFinal(row);
 
   let valorOriginal = 0;
@@ -923,6 +940,32 @@ export function buildSelosFinancialSummaries(params: {
     }
   >();
 
+  // Pré-constrói mapa de preços unitários exclusivamente das linhas originais de cada selo
+  // para garantir que adições/supressões usem o preço do próprio selo antes do catálogo global.
+  const sameSealUnitMaps = new Map<string, CatalogoUnitPriceMap>();
+  for (const consolidatedRow of consolidatedRows) {
+    const { item } = consolidatedRow;
+    if (isRowAppAdded(item)) continue;
+    const descNorm = normalizeArea(item.colO?.valorFormatado || "");
+    if (!descNorm) continue;
+    const ownUnit = resolveSafeUnitPrice(item);
+    if (ownUnit === null || ownUnit <= 0) continue;
+    const resolved = resolveCanonicalServicoSeal(item, sealIndex);
+    const key = resolved.key;
+    let sealMap = sameSealUnitMaps.get(key);
+    if (!sealMap) {
+      sealMap = { byPair: new Map(), byDesc: new Map() };
+      sameSealUnitMaps.set(key, sealMap);
+    }
+    const tipoNorm = normalizeArea(item.colM?.valorFormatado || "");
+    if (tipoNorm && !sealMap.byPair.has(`${tipoNorm}::${descNorm}`)) {
+      sealMap.byPair.set(`${tipoNorm}::${descNorm}`, ownUnit);
+    }
+    if (!sealMap.byDesc.has(descNorm)) {
+      sealMap.byDesc.set(descNorm, ownUnit);
+    }
+  }
+
   for (const consolidatedRow of consolidatedRows) {
     const { item, originalIndex: index } = consolidatedRow;
     const resolved = resolveCanonicalServicoSeal(item, sealIndex);
@@ -961,7 +1004,11 @@ export function buildSelosFinancialSummaries(params: {
       entry.proprietario = String(item.proprietario).trim();
     }
 
-    const fin = computeRowFinancialBreakdown(item, params.catalogoUnitPriceMap);
+    const fin = computeRowFinancialBreakdown(
+      item,
+      params.catalogoUnitPriceMap,
+      sameSealUnitMaps.get(key),
+    );
     const wrapped: SeloItemWithFinance = {
       item,
       fin,

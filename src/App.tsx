@@ -587,6 +587,7 @@ export default function App() {
     total?: string;
     adicao: number;
     supressao: number;
+    precoUnitario?: number | null;
     responsavel: string;
     allowDuplicate?: boolean;
   }): Promise<ServicoSeloItem> => {

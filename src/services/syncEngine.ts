@@ -2113,6 +2113,7 @@ export async function createLocalServicoSeloAndEnqueue(
     total?: string;
     adicao: number;
     supressao: number;
+    precoUnitario?: number | null;
     responsavel: string;
     allowDuplicate?: boolean;
   },
@@ -2129,6 +2130,12 @@ export async function createLocalServicoSeloAndEnqueue(
   const total = (payload.total || "").trim() || "0";
   const adicao = Math.round((Number(payload.adicao) || 0) * 100) / 100;
   const supressao = Math.round((Number(payload.supressao) || 0) * 100) / 100;
+  const precoUnitario =
+    typeof payload.precoUnitario === "number" &&
+    Number.isFinite(payload.precoUnitario) &&
+    payload.precoUnitario > 0
+      ? Math.round(payload.precoUnitario * 10000) / 10000
+      : null;
 
   if (!loc || !poly || !numeroSelo || !servico || !responsavel) {
     throw new Error("Preencha localização, poligonal, selo, serviço e responsável.");
@@ -2223,6 +2230,7 @@ export async function createLocalServicoSeloAndEnqueue(
     adicaoTitulo: "Adição",
     supressao,
     supressaoTitulo: "Supressão",
+    ...(precoUnitario !== null ? { precoUnitario } : {}),
     dataRegistro: dateBr,
     logRegistro: logLine,
     version: 1,
@@ -2249,6 +2257,7 @@ export async function createLocalServicoSeloAndEnqueue(
       total,
       adicao,
       supressao,
+      ...(precoUnitario !== null ? { preco_unitario: precoUnitario } : {}),
       responsavel,
     },
     expected_version: null,

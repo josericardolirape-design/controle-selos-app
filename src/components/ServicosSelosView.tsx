@@ -52,8 +52,11 @@ import {
 } from "../services/checklistClient";
 import {
   deriveUnitPriceFromRow,
+  getItemQtdPrevista,
+  getItemValorFinal,
   groupServicosComAlteracao,
   hasColWData,
+  isColQQuantityLayout,
 } from "../utils/servicosGroup";
 import {
   auditSeloOrigemAndDuplicates,
@@ -63,6 +66,8 @@ import {
   computeRowFinancialBreakdown,
   getServicoAuditSourceKey,
   getServicoOrigemInfo,
+  isRowAppAdded,
+  resolveSafeUnitPrice,
 } from "../utils/servicosFinancials";
 import { getSupabaseClient } from "../lib/supabaseClient";
 import { deleteOrphanServicos } from "../services/orphanServicosFix";
@@ -121,6 +126,7 @@ interface ServicosSelosViewProps {
     total?: string;
     adicao: number;
     supressao: number;
+    precoUnitario?: number | null;
     responsavel: string;
     allowDuplicate?: boolean;
   }) => Promise<ServicoSeloItem>;
@@ -1007,19 +1013,25 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
   // Registros do selo atualmente selecionado no modal "Incluir Novo Serviço"
   const activeCreateSealRows = useMemo(() => {
     const locNorm = normalizeArea(newLocalizacao);
-    const polyNorm = normalizeText(newPoligonal);
+    const polyCore = extractPolyCore(newPoligonal) || normalizeText(newPoligonal);
     const seloNorm = normalizeSeal(newNumeroSelo);
+    const propNorm = normalizeArea(newProprietario);
     if (!locNorm || !seloNorm) return [] as ServicoSeloItem[];
 
     const matchRow = (row: ServicoSeloItem) => {
       const rLoc = normalizeArea(row.localizacaoTratada || row.colunaG || "");
-      const rPoly = normalizeText(row.poligonalTratada || "");
+      const rPolyCore =
+        extractPolyCore(row.poligonalTratada || "") ||
+        normalizeText(row.poligonalTratada || "");
       const rSelo = normalizeSeal(
         row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`,
       );
-      if (rLoc !== locNorm && !rLoc.includes(locNorm) && !locNorm.includes(rLoc)) return false;
-      if (polyNorm && rPoly && rPoly !== polyNorm) return false;
-      return rSelo === seloNorm;
+      if (rLoc !== locNorm) return false;
+      if (polyCore && rPolyCore && rPolyCore !== polyCore) return false;
+      if (rSelo !== seloNorm) return false;
+      const rProp = normalizeArea(row.proprietario || "");
+      if (propNorm && rProp && rProp !== propNorm) return false;
+      return true;
     };
 
     const byKey = new Map<string, ServicoSeloItem>();
@@ -1042,7 +1054,15 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     for (const r of allCachedServicos) addCandidate(r);
 
     return Array.from(byKey.values());
-  }, [allCachedServicos, liveCreateSealRows, newLocalizacao, newNumeroSelo, newPoligonal, results]);
+  }, [
+    allCachedServicos,
+    liveCreateSealRows,
+    newLocalizacao,
+    newNumeroSelo,
+    newPoligonal,
+    newProprietario,
+    results,
+  ]);
 
   // Busca na planilha dados do selo selecionado no modal (proprietário + itens existentes)
   useEffect(() => {
@@ -1267,7 +1287,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         catalogoLookup.todasDescricoes.find((it) => normalizeArea(it.descricao) === descNorm) ||
         null;
 
-      // 1. Primeiro verifica se já existe no selo selecionado
+      // 1. Primeiro verifica se já existe no próprio selo/proprietário selecionado
       const sealMatch =
         activeCreateSealRows.find((r) => {
           const rDesc = normalizeArea(r.colO?.valorFormatado || "");
@@ -1280,42 +1300,48 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         null;
 
       if (sealMatch) {
-        const qtd = parseMoneyValue(sealMatch.colP?.valor ?? sealMatch.colP?.valorFormatado) ?? 0;
-        const total = parseMoneyValue(sealMatch.colQ?.valor ?? sealMatch.colQ?.valorFormatado) ?? 0;
-        const derivedUnit = deriveUnitPriceFromRow(sealMatch) ?? catItem?.valorUnitario ?? null;
+        const { qIsQuantity, qVal } = isColQQuantityLayout(sealMatch);
+        const qtd = getItemQtdPrevista(sealMatch);
+        const ownUnit = deriveUnitPriceFromRow(sealMatch);
+        const total = qIsQuantity
+          ? (getItemValorFinal(sealMatch) ?? 0)
+          : (qVal ?? 0);
+        const hasOwnUnit = ownUnit !== null && ownUnit > 0;
+        const resolvedUnit = hasOwnUnit ? ownUnit : (catItem?.valorUnitario ?? null);
         return {
-          source: "selo" as const,
+          source: (hasOwnUnit ? "selo" : "planilha") as "selo" | "planilha",
           existingRow: sealMatch,
           qtdPrevista: qtd,
           totalPrevisto:
             total > 0
               ? total
-              : qtd > 0 && derivedUnit
-                ? Math.round(qtd * derivedUnit * 100) / 100
+              : qtd > 0 && resolvedUnit
+                ? Math.round(qtd * resolvedUnit * 100) / 100
                 : 0,
-          valorUnitario: derivedUnit,
+          valorUnitario: resolvedUnit,
         };
       }
 
-      // 2. Busca na mesma localização em cache ou no catálogo da aba serviços/planilha
+      // 2. Não consta neste selo: usa referência externa apenas como sugestão inicial
       const locNorm = normalizeArea(newLocalizacao);
       const refRow =
         allCachedServicos.find((r) => {
+          if (isRowAppAdded(r)) return false;
           const rDesc = normalizeArea(r.colO?.valorFormatado || "");
           if (rDesc !== descNorm) return false;
           if (locNorm && normalizeArea(r.localizacaoTratada || r.colunaG || "") !== locNorm) {
             return false;
           }
-          const q = parseMoneyValue(r.colP?.valor ?? r.colP?.valorFormatado) ?? 0;
-          const t = parseMoneyValue(r.colQ?.valor ?? r.colQ?.valorFormatado) ?? 0;
-          return q > 0 || t > 0 || (deriveUnitPriceFromRow(r) ?? 0) > 0;
+          const q = getItemQtdPrevista(r);
+          const u = deriveUnitPriceFromRow(r);
+          return q > 0 || (u !== null && u > 0);
         }) || null;
 
       const qtdFromPlanilha =
         (catItem?.qtdPrevista !== null && catItem?.qtdPrevista !== undefined
           ? catItem.qtdPrevista
           : null) ??
-        (refRow ? parseMoneyValue(refRow.colP?.valor ?? refRow.colP?.valorFormatado) : null) ??
+        (refRow ? getItemQtdPrevista(refRow) : null) ??
         0;
       const unitFromPlanilha =
         (catItem?.valorUnitario !== null && catItem?.valorUnitario !== undefined && catItem.valorUnitario > 0
@@ -1327,7 +1353,11 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         (catItem?.totalPrevisto !== null && catItem?.totalPrevisto !== undefined && catItem.totalPrevisto > 0
           ? catItem.totalPrevisto
           : null) ??
-        (refRow ? parseMoneyValue(refRow.colQ?.valor ?? refRow.colQ?.valorFormatado) : null) ??
+        (refRow
+          ? isColQQuantityLayout(refRow).qIsQuantity
+            ? getItemValorFinal(refRow)
+            : isColQQuantityLayout(refRow).qVal
+          : null) ??
         (qtdFromPlanilha > 0 && unitFromPlanilha
           ? Math.round(qtdFromPlanilha * unitFromPlanilha * 100) / 100
           : 0);
@@ -1429,9 +1459,9 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
     const qtdAposAdicao = Math.round((qtdBase + addNum) * 100) / 100;
     const effectiveUnit =
       createUnitPrice && createUnitPrice > 0
-        ? createUnitPrice
+        ? Math.round(createUnitPrice * 10000) / 10000
         : qtdBase > 0 && totalBase > 0
-          ? Math.round((totalBase / qtdBase) * 100) / 100
+          ? Math.round((totalBase / qtdBase) * 10000) / 10000
           : null;
     const totalAposAdicaoValor =
       effectiveUnit !== null && effectiveUnit > 0
@@ -1446,6 +1476,115 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
       totalAposAdicaoValor,
     };
   }, [createUnitPrice, newAdicao, newQuantidade, newTotal]);
+
+  const activeItemUnitInfo = useMemo(() => {
+    if (!activeItem) return null;
+    const seloLabel =
+      formatCanonicalSealNumber(
+        activeItem.seloConcatenado || `${activeItem.colunaI || ""}${activeItem.colunaJ || ""}`,
+        "strip0",
+      ) ||
+      activeItem.seloConcatenado ||
+      "";
+    const ownerLabel = String(activeItem.proprietario || "").trim();
+
+    if (
+      typeof activeItem.precoUnitario === "number" &&
+      Number.isFinite(activeItem.precoUnitario) &&
+      activeItem.precoUnitario > 0
+    ) {
+      return {
+        unitPrice: Math.round(activeItem.precoUnitario * 10000) / 10000,
+        origin: "selo" as const,
+        label: "Excel deste selo",
+        seloLabel,
+        ownerLabel,
+      };
+    }
+
+    const ownUnit = resolveSafeUnitPrice(activeItem);
+    if (ownUnit !== null && ownUnit > 0) {
+      return {
+        unitPrice: ownUnit,
+        origin: "selo" as const,
+        label: "Do próprio selo",
+        seloLabel,
+        ownerLabel,
+      };
+    }
+
+    const locNorm = normalizeArea(activeItem.localizacaoTratada || activeItem.colunaG || "");
+    const polyCore =
+      extractPolyCore(activeItem.poligonalTratada || "") ||
+      normalizeText(activeItem.poligonalTratada || "");
+    const seloNorm = normalizeSeal(
+      activeItem.seloConcatenado || `${activeItem.colunaI || ""}${activeItem.colunaJ || ""}`,
+    );
+    const propNorm = normalizeArea(ownerLabel);
+    const sameSealMap = {
+      byPair: new Map<string, number>(),
+      byDesc: new Map<string, number>(),
+    };
+
+    const pool = [...allCachedServicos, ...allReportServicos, ...results];
+    for (const row of pool) {
+      if (isRowAppAdded(row)) continue;
+      if (row.id && activeItem.id && row.id === activeItem.id) continue;
+      const rLoc = normalizeArea(row.localizacaoTratada || row.colunaG || "");
+      const rPolyCore =
+        extractPolyCore(row.poligonalTratada || "") ||
+        normalizeText(row.poligonalTratada || "");
+      const rSelo = normalizeSeal(
+        row.seloConcatenado || `${row.colunaI || ""}${row.colunaJ || ""}`,
+      );
+      if (rLoc !== locNorm || rSelo !== seloNorm) continue;
+      if (polyCore && rPolyCore && rPolyCore !== polyCore) continue;
+      const rProp = normalizeArea(row.proprietario || "");
+      if (propNorm && rProp && rProp !== propNorm) continue;
+
+      const u = resolveSafeUnitPrice(row);
+      if (u === null || u <= 0) continue;
+      const dNorm = normalizeArea(row.colO?.valorFormatado || "");
+      if (!dNorm) continue;
+      const tNorm = normalizeArea(row.colM?.valorFormatado || "");
+      if (tNorm && !sameSealMap.byPair.has(`${tNorm}::${dNorm}`)) {
+        sameSealMap.byPair.set(`${tNorm}::${dNorm}`, u);
+      }
+      if (!sameSealMap.byDesc.has(dNorm)) {
+        sameSealMap.byDesc.set(dNorm, u);
+      }
+    }
+
+    const fromSameSeal = resolveSafeUnitPrice(activeItem, undefined, sameSealMap);
+    if (fromSameSeal !== null && fromSameSeal > 0) {
+      return {
+        unitPrice: fromSameSeal,
+        origin: "selo" as const,
+        label: "Outra linha deste selo",
+        seloLabel,
+        ownerLabel,
+      };
+    }
+
+    const fromExternal = resolveSafeUnitPrice(activeItem, catalogoUnitPriceMap);
+    if (fromExternal !== null && fromExternal > 0) {
+      return {
+        unitPrice: fromExternal,
+        origin: "externo" as const,
+        label: "Ref. externa (não consta neste selo)",
+        seloLabel,
+        ownerLabel,
+      };
+    }
+
+    return {
+      unitPrice: null,
+      origin: null,
+      label: "Sem preço unitário",
+      seloLabel,
+      ownerLabel,
+    };
+  }, [activeItem, allCachedServicos, allReportServicos, catalogoUnitPriceMap, results]);
   const currentCreateDuplicateKey = buildManualServiceDuplicateKey({
     localizacao: newLocalizacao.trim(),
     poligonal: newPoligonal.trim(),
@@ -1575,9 +1714,16 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
         responsavel: respTrim,
       };
 
+      const resolvedUnitForSave =
+        createCalculationPreview.effectiveUnit !== null &&
+        createCalculationPreview.effectiveUnit > 0
+          ? Math.round(createCalculationPreview.effectiveUnit * 10000) / 10000
+          : null;
+
       const created = onCreateServicoSelo
         ? await onCreateServicoSelo({
             ...servicePayload,
+            ...(resolvedUnitForSave !== null ? { precoUnitario: resolvedUnitForSave } : {}),
             allowDuplicate: allowPossibleDuplicate,
           })
         : await createServicoSeloRow(servicePayload, gasUrl);
@@ -3150,6 +3296,48 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
               </button>
             </div>
 
+            {activeItemUnitInfo && (
+              <div
+                className={`rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                  activeItemUnitInfo.origin === "selo"
+                    ? "bg-emerald-50/80 border-emerald-200 text-emerald-950"
+                    : activeItemUnitInfo.origin === "externo"
+                      ? "bg-amber-50/90 border-amber-200 text-amber-950"
+                      : "bg-slate-50 border-slate-200 text-slate-700"
+                }`}
+              >
+                <div className="min-w-0">
+                  <span className="font-semibold">
+                    Selo {activeItemUnitInfo.seloLabel || "-"}
+                  </span>
+                  {activeItemUnitInfo.ownerLabel && (
+                    <span className="text-slate-600">
+                      {" "}
+                      · {activeItemUnitInfo.ownerLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 font-mono-tabular">
+                  <span className="font-bold">
+                    {activeItemUnitInfo.unitPrice !== null
+                      ? `Unit.: ${formatCurrencyBRL(activeItemUnitInfo.unitPrice)}`
+                      : "Unit.: —"}
+                  </span>
+                  <span
+                    className={`font-sans text-[10px] font-bold px-2 py-0.5 rounded-md border ${
+                      activeItemUnitInfo.origin === "selo"
+                        ? "bg-white border-emerald-300 text-emerald-800"
+                        : activeItemUnitInfo.origin === "externo"
+                          ? "bg-white border-amber-300 text-amber-800"
+                          : "bg-white border-slate-300 text-slate-600"
+                    }`}
+                  >
+                    {activeItemUnitInfo.label}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <form onSubmit={(e) => void handleSaveRowUpdate(e)} className="space-y-4">
               {/* Modo de lançamento */}
               <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100">
@@ -3826,8 +4014,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                       Qtd prevista (Col P)
                     </label>
                     {createServiceSource && !qtdManuallyEdited && (
-                      <span className="text-[10px] font-semibold text-emerald-700">
-                        {createServiceSource === "selo" ? "do selo" : "da planilha"}
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          createServiceSource === "selo"
+                            ? "text-emerald-700"
+                            : "text-amber-700"
+                        }`}
+                      >
+                        {createServiceSource === "selo" ? "do próprio selo" : "ref. externa"}
                       </span>
                     )}
                   </div>
@@ -3868,8 +4062,14 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         Total previsto (Col Q)
                       </label>
                       {createServiceSource && !totalManuallyEdited && (
-                        <span className="text-[10px] font-semibold text-emerald-700">
-                          {createServiceSource === "selo" ? "do selo" : "da planilha"}
+                        <span
+                          className={`text-[10px] font-semibold ${
+                            createServiceSource === "selo"
+                              ? "text-emerald-700"
+                              : "text-amber-700"
+                          }`}
+                        >
+                          {createServiceSource === "selo" ? "do próprio selo" : "ref. externa"}
                         </span>
                       )}
                     </div>
@@ -3898,9 +4098,21 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                     Adição inicial
                   </label>
                   {isDesktop && createCalculationPreview.effectiveUnit !== null && (
-                    <span className="text-[11px] font-semibold text-emerald-800 bg-white/90 border border-emerald-200 rounded-md px-2 py-0.5 font-mono-tabular">
-                      Unitário: {formatCurrencyBRL(createCalculationPreview.effectiveUnit)}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-emerald-800 bg-white/90 border border-emerald-200 rounded-md px-2 py-0.5 font-mono-tabular">
+                        Unitário: {formatCurrencyBRL(createCalculationPreview.effectiveUnit)}
+                      </span>
+                      {createServiceSource === "selo" && (
+                        <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 rounded-md px-2 py-0.5">
+                          Do próprio selo
+                        </span>
+                      )}
+                      {createServiceSource === "planilha" && (
+                        <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-300 rounded-md px-2 py-0.5">
+                          Ref. externa (não existe neste selo)
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
 
