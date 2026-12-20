@@ -70,6 +70,13 @@ import {
 import { groupSealsByLocationAlpha } from "../utils/resumoData";
 import { computeDurationDays } from "../utils/sealListFilter";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
+import { formatChecklistPoligonal } from "../utils/checklistDisplay";
+import { ServiceUnitPriceStudyPanel } from "./resumo/ServiceUnitPriceStudyPanel";
+import type {
+  PriceStudyFilter,
+  ServiceUnitPriceGroup,
+  ServiceUnitPriceStudyResult,
+} from "../utils/serviceUnitPriceStudy";
 
 interface ResumoViewProps {
   construtoras: string[];
@@ -163,6 +170,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [tetoListFilter, setTetoListFilter] = useState<TetoListFilter>("acima");
   const [printTetoOption, setPrintTetoOption] = useState<TetoPrintOption>("todos");
   const [searchTeto, setSearchTeto] = useState("");
+  const [priceStudyPrintPayload, setPriceStudyPrintPayload] = useState<{
+    study: ServiceUnitPriceStudyResult;
+    grupos: ServiceUnitPriceGroup[];
+    statusFilter: PriceStudyFilter;
+    searchTerm: string;
+  } | null>(null);
 
   // Sincronização direta da Coluna W da planilha (PC apenas)
   const [syncingColW, setSyncingColW] = useState(false);
@@ -730,7 +743,26 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   };
 
   const handlePrintPage = () => {
+    setPriceStudyPrintPayload(null);
     window.print();
+  };
+
+  const handlePrintPriceStudy = (payload: {
+    study: ServiceUnitPriceStudyResult;
+    grupos: ServiceUnitPriceGroup[];
+    statusFilter: PriceStudyFilter;
+    searchTerm: string;
+  }) => {
+    setPriceStudyPrintPayload(payload);
+    window.setTimeout(() => {
+      const clear = () => {
+        setPriceStudyPrintPayload(null);
+        window.removeEventListener("afterprint", clear);
+      };
+      window.addEventListener("afterprint", clear);
+      window.print();
+      window.setTimeout(clear, 1500);
+    }, 60);
   };
 
   const locMissingCount = useMemo(
@@ -2228,6 +2260,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
       {/* ABA EXCLUSIVA PC: TETO ORÇAMENTÁRIO (COLUNA W DA PLANILHA) */}
       {isDesktop && activeSubTab === "teto" && orcamentoResumo && (
+        <>
         <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -2809,6 +2842,17 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
           )}
         </section>
+
+        <ServiceUnitPriceStudyPanel
+          servicos={allServicosCache}
+          areas={areas}
+          selos={selosAtivos}
+          construtora={construtora || undefined}
+          localizacao={localizacao || undefined}
+          onPrintStudy={handlePrintPriceStudy}
+          onInspectSeloServicos={onInspectSeloServicos}
+        />
+        </>
       )}
       </div>
 
@@ -3187,7 +3231,137 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           </div>
         )}
 
-        {isDesktop && activeSubTab === "teto" && orcamentoResumo && (
+        {isDesktop && activeSubTab === "teto" && priceStudyPrintPayload && (
+          <div className="space-y-4">
+            <div className="border-b-2 border-indigo-700 pb-3 flex items-end justify-between">
+              <div>
+                <h1 className="text-xl font-bold text-indigo-900">
+                  Estudo de Preços Unitários (SINAPI / Serviços)
+                </h1>
+                <p className="text-xs text-slate-600">
+                  Agrupamento:{" "}
+                  {priceStudyPrintPayload.study.groupMode === "sinapi"
+                    ? "Código SINAPI"
+                    : "Descrição do serviço"}{" "}
+                  · Filtro:{" "}
+                  {priceStudyPrintPayload.statusFilter === "iguais"
+                    ? "Somente preços iguais"
+                    : priceStudyPrintPayload.statusFilter === "divergentes"
+                      ? "Somente preços diferentes"
+                      : "Todos (iguais e diferentes)"}
+                  {construtora ? ` · ${construtora}` : " · Todas as construtoras"}
+                  {localizacao ? ` · ${localizacao}` : ""}
+                  {priceStudyPrintPayload.searchTerm
+                    ? ` · Busca: "${priceStudyPrintPayload.searchTerm}"`
+                    : ""}
+                </p>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Gerado em {new Date().toLocaleDateString("pt-BR")}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 text-center">
+              <div className="border border-slate-300 rounded-lg p-2">
+                <p className="text-[10px] text-slate-500">Serviços repetidos</p>
+                <p className="text-sm font-bold text-slate-900">
+                  {priceStudyPrintPayload.study.totalServicosRepetidos}
+                </p>
+              </div>
+              <div className="border border-emerald-300 rounded-lg p-2">
+                <p className="text-[10px] text-emerald-700">Preços iguais</p>
+                <p className="text-sm font-bold text-[#176b4d]">
+                  {priceStudyPrintPayload.study.totalPrecosIguais}
+                </p>
+              </div>
+              <div className="border border-rose-300 rounded-lg p-2">
+                <p className="text-[10px] text-rose-700">Preços diferentes</p>
+                <p className="text-sm font-bold text-rose-700">
+                  {priceStudyPrintPayload.study.totalPrecosDivergentes}
+                </p>
+              </div>
+              <div className="border border-amber-300 rounded-lg p-2">
+                <p className="text-[10px] text-amber-800">Maior diferença</p>
+                <p className="text-sm font-bold text-amber-900">
+                  {formatCurrencyBRL(priceStudyPrintPayload.study.maiorVariacaoReais)}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {priceStudyPrintPayload.grupos.map((g) => (
+                <div
+                  key={g.key}
+                  className="border border-slate-300 rounded-lg overflow-hidden break-inside-avoid"
+                >
+                  <div
+                    className={`px-3 py-1.5 border-b border-slate-300 flex items-center justify-between gap-2 ${
+                      g.status === "divergentes" ? "bg-rose-50" : "bg-emerald-50"
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <span className="text-[10px] font-bold uppercase mr-2">
+                        {g.status === "divergentes" ? "[Preços diferentes]" : "[Preços iguais]"}
+                      </span>
+                      <span className="text-xs font-bold text-slate-900">{g.descricao}</span>
+                      {g.codigosSinapi.length > 0 && (
+                        <span className="text-[10px] text-slate-600 ml-2">
+                          (SINAPI: {g.codigosSinapi.join(", ")})
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-bold font-mono-tabular whitespace-nowrap">
+                      {g.status === "divergentes"
+                        ? `${formatCurrencyBRL(g.precoMin)} a ${formatCurrencyBRL(g.precoMax)}`
+                        : formatCurrencyBRL(g.precoMin)}
+                    </span>
+                  </div>
+                  <table className="w-full text-[10px] border-collapse">
+                    <thead>
+                      <tr className="bg-slate-100 text-slate-600 text-left border-b border-slate-200">
+                        <th className="py-1 px-2">Unit.</th>
+                        <th className="py-1 px-2">Área / Pol.</th>
+                        <th className="py-1 px-2">Selo</th>
+                        <th className="py-1 px-2">SINAPI</th>
+                        <th className="py-1 px-2 text-right">Qtd.</th>
+                        <th className="py-1 px-2 text-right">Valor Final</th>
+                        <th className="py-1 px-2">Proprietário</th>
+                        <th className="py-1 px-2">Origem</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {g.itens.map((occ) => (
+                        <tr key={occ.id}>
+                          <td className="py-1 px-2 font-bold font-mono-tabular">
+                            {formatCurrencyBRL(occ.precoUnitario)}
+                          </td>
+                          <td className="py-1 px-2">
+                            {occ.localizacao}
+                            {formatChecklistPoligonal(occ.poligonal)
+                              ? ` · ${formatChecklistPoligonal(occ.poligonal)}`
+                              : ""}
+                          </td>
+                          <td className="py-1 px-2 font-semibold">{occ.numeroSelo}</td>
+                          <td className="py-1 px-2">{occ.codigoSinapi || "—"}</td>
+                          <td className="py-1 px-2 text-right font-mono-tabular">
+                            {formatDecimal(occ.qtdOriginal, 3)}
+                          </td>
+                          <td className="py-1 px-2 text-right font-mono-tabular">
+                            {occ.valorFinal !== null ? formatCurrencyBRL(occ.valorFinal) : "—"}
+                          </td>
+                          <td className="py-1 px-2">{occ.proprietario || "—"}</td>
+                          <td className="py-1 px-2">{occ.arquivoOrigem || occ.origemLabel}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {isDesktop && activeSubTab === "teto" && orcamentoResumo && !priceStudyPrintPayload && (
           <div className="space-y-4">
             <div className="border-b-2 border-rose-700 pb-3 flex items-end justify-between">
               <div>
