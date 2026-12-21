@@ -58,7 +58,10 @@ import {
   saveSharedBudgetCeilingToSupabase,
   useUniversalBudgetCeiling,
 } from "../utils/budgetCeiling";
-import { loadMoradoresCpfRegistry } from "../services/moradoresCpfSync";
+import {
+  cleanupStaleMoradoresCpfDuplicates,
+  loadMoradoresCpfRegistry,
+} from "../services/moradoresCpfSync";
 import {
   createBudgetAuditLookupIndex,
   extractBudgetAuditLogOwners,
@@ -158,6 +161,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [error, setError] = useState("");
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [cleaningDuplicateCpfs, setCleaningDuplicateCpfs] = useState(false);
 
   // Filtros recolhíveis no celular para liberar visão imediata dos KPIs
   const [filtersExpanded, setFiltersExpanded] = useState(false);
@@ -573,6 +577,108 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     }
     return urls;
   }, [allMoradoresCpfCache, allServicosCache, budgetAuditIndex, orcamentoResumo, selosAtivos]);
+
+  const staleOwnerCleanupTargets = useMemo(() => {
+    const targets: Array<{
+      auditKey: string;
+      numeroSelo: string;
+      localizacao: string;
+      keep: MoradorCpfItem;
+      removeItems: MoradorCpfItem[];
+    }> = [];
+    if (!orcamentoResumo || !budgetAuditIndex || allMoradoresCpfCache.length === 0) return targets;
+
+    for (const item of orcamentoResumo.todosAuditados) {
+      const auditServices = (item.servicoIds || [])
+        .map((id) => budgetAuditIndex.serviceById.get(id))
+        .filter((service): service is ServicoSeloItem => Boolean(service));
+      const serviceOwners = Array.from(
+        new Set(
+          [
+            ...auditServices.map((s) => normalizeArea(String(s.proprietario || ""))),
+            normalizeArea(String(item.proprietario || "")),
+          ].filter(Boolean),
+        ),
+      );
+      if (serviceOwners.length !== 1) continue;
+
+      const auditOwners = matchBudgetAuditOwners(
+        item,
+        auditServices,
+        selosAtivos,
+        allMoradoresCpfCache,
+        budgetAuditIndex,
+      );
+      if (auditOwners.length <= 1) continue;
+
+      const matching = auditOwners.filter(
+        (owner) => normalizeArea(owner.proprietario) === serviceOwners[0],
+      );
+      const nonMatching = auditOwners.filter(
+        (owner) => normalizeArea(owner.proprietario) !== serviceOwners[0],
+      );
+      if (matching.length >= 1 && nonMatching.length >= 1) {
+        const keep =
+          matching.sort(
+            (a, b) =>
+              String(b.pdf_url || "").length - String(a.pdf_url || "").length ||
+              String(b.cpf_digits || "").length - String(a.cpf_digits || "").length,
+          )[0];
+        targets.push({
+          auditKey: item.key,
+          numeroSelo: item.numeroSelo,
+          localizacao: item.localizacao,
+          keep,
+          removeItems: nonMatching,
+        });
+      }
+    }
+    return targets;
+  }, [allMoradoresCpfCache, budgetAuditIndex, orcamentoResumo, selosAtivos]);
+
+  const staleOwnerCleanupByKey = useMemo(() => {
+    const map = new Map<string, (typeof staleOwnerCleanupTargets)[number]>();
+    for (const t of staleOwnerCleanupTargets) map.set(t.auditKey, t);
+    return map;
+  }, [staleOwnerCleanupTargets]);
+
+  const handleCleanupDuplicateCpfs = useCallback(
+    async (targetsToClean: typeof staleOwnerCleanupTargets) => {
+      if (targetsToClean.length === 0 || cleaningDuplicateCpfs) return;
+      setCleaningDuplicateCpfs(true);
+      setError("");
+      setPdfFeedback(null);
+      try {
+        const supabase = isOnline ? getSupabaseClient() : null;
+        const res = await cleanupStaleMoradoresCpfDuplicates({
+          supabase,
+          groups: targetsToClean.map((t) => ({ keep: t.keep, removeItems: t.removeItems })),
+        });
+        if (res.error) {
+          setError(`Não foi possível limpar CPFs duplicados: ${res.error}`);
+          return;
+        }
+        const deletedSet = new Set(res.deletedIds);
+        const updatedMap = new Map(res.updatedKeepItems.map((u) => [u.id, u]));
+        setAllMoradoresCpfCache((prev) =>
+          prev
+            .filter((row) => !deletedSet.has(row.id))
+            .map((row) => updatedMap.get(row.id) || row),
+        );
+        setPdfFeedback(
+          `${res.deletedIds.length} registro(s) duplicado(s) de CPF removido(s) mantendo o titular correto dos serviços.`,
+        );
+        window.setTimeout(() => setPdfFeedback(null), 6000);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Falha ao limpar CPFs duplicados.",
+        );
+      } finally {
+        setCleaningDuplicateCpfs(false);
+      }
+    },
+    [cleaningDuplicateCpfs, isOnline],
+  );
 
   const filterOrcamentoList = useCallback(
     (mode: TetoListFilter) => {
@@ -2806,6 +2912,32 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 </div>
               )}
 
+              {canManageDeletes && staleOwnerCleanupTargets.length > 0 && (
+                <div className="rounded-xl border border-rose-200 bg-rose-50/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs text-rose-950">
+                  <div>
+                    <p className="font-bold">
+                      {staleOwnerCleanupTargets.length}{" "}
+                      {staleOwnerCleanupTargets.length === 1
+                        ? "selo possui CPF antigo duplicado no cadastro"
+                        : "selos possuem CPFs antigos duplicados no cadastro"}
+                    </p>
+                    <p className="text-rose-800 text-[11px]">
+                      Os serviços pertencem a um único titular, mas há registros antigos extras em <strong>moradores_cpf</strong>. Clique para remover apenas as sobras (links de PDF são preservados).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cleaningDuplicateCpfs}
+                    onClick={() => void handleCleanupDuplicateCpfs(staleOwnerCleanupTargets)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white text-xs font-bold shrink-0"
+                  >
+                    {cleaningDuplicateCpfs
+                      ? "Limpando..."
+                      : `Limpar CPFs duplicados (${staleOwnerCleanupTargets.length})`}
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
                   <button
@@ -3017,6 +3149,19 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 <div className={`mt-1 text-[10px] font-semibold ${ownerStatusClass}`}>
                                   {ownerMatchStatus}
                                 </div>
+                                {canManageDeletes && staleOwnerCleanupByKey.has(item.key) && (
+                                  <button
+                                    type="button"
+                                    disabled={cleaningDuplicateCpfs}
+                                    onClick={() => {
+                                      const target = staleOwnerCleanupByKey.get(item.key);
+                                      if (target) void handleCleanupDuplicateCpfs([target]);
+                                    }}
+                                    className="mt-1.5 inline-flex items-center px-2 py-0.5 rounded-md border border-rose-300 bg-rose-50 hover:bg-rose-100 disabled:opacity-60 text-[10px] font-bold text-rose-800"
+                                  >
+                                    Manter só {staleOwnerCleanupByKey.get(item.key)?.keep.proprietario.split(/\s+/).slice(0, 2).join(" ")}
+                                  </button>
+                                )}
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}

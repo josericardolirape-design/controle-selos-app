@@ -470,6 +470,94 @@ export async function syncMoradoresCpfRegistry(params: {
     }
   }
 
+  // Limpa automaticamente registros antigos de moradores_cpf com chave_unica divergente
+  // que pertencem ao mesmo selo_id (quando o lote atual traz exatamente 1 titular/chave para esse selo)
+  try {
+    const incomingBySeloId = new Map<string, MoradorCpfItem[]>();
+    for (const item of normalizedItems) {
+      if (!item.selo_id) continue;
+      const list = incomingBySeloId.get(item.selo_id) || [];
+      list.push(item);
+      incomingBySeloId.set(item.selo_id, list);
+    }
+
+    const unambiguousKeepBySeloId = new Map<string, MoradorCpfItem>();
+    for (const [seloId, list] of incomingBySeloId.entries()) {
+      const uniqueKeysForSeal = new Set(list.map((i) => i.chave_unica));
+      if (uniqueKeysForSeal.size === 1) {
+        unambiguousKeepBySeloId.set(seloId, list[0]);
+      }
+    }
+
+    if (unambiguousKeepBySeloId.size > 0) {
+      const localAfter = await db.moradores_cpf.toArray().catch(() => []);
+      const staleCandidatesByKey = new Map<string, { keep: MoradorCpfItem; stale: MoradorCpfItem }>();
+
+      const inspectRow = (row: MoradorCpfItem) => {
+        if (!row.selo_id) return;
+        const keep = unambiguousKeepBySeloId.get(row.selo_id);
+        if (!keep) return;
+        if (row.chave_unica === keep.chave_unica || row.id === keep.id) return;
+        const kSeal = normalizeSeal(keep.numero_selo);
+        const rSeal = normalizeSeal(row.numero_selo);
+        if (kSeal && rSeal && kSeal !== rSeal) return;
+        const kPoly = extractPolyCore(keep.poligonal) || normalizeText(keep.poligonal);
+        const rPoly = extractPolyCore(row.poligonal) || normalizeText(row.poligonal);
+        if (kPoly && rPoly && kPoly !== rPoly) return;
+        if (!locationsAliasMatch(row.localizacao, keep.localizacao)) return;
+        staleCandidatesByKey.set(row.id, { keep, stale: row });
+      };
+
+      for (const row of localAfter) inspectRow(row);
+
+      if (supabase) {
+        const seloIds = Array.from(unambiguousKeepBySeloId.keys());
+        for (let start = 0; start < seloIds.length; start += 200) {
+          const idChunk = seloIds.slice(start, start + 200);
+          const { data: sameSealRows } = await supabase
+            .from("moradores_cpf")
+            .select("id, selo_id, localizacao, poligonal, numero_selo, proprietario, cpf, cpf_digits, chave_unica, pdf_titulo, pdf_titulo_base, pdf_url, origem")
+            .in("selo_id", idChunk);
+          for (const raw of Array.isArray(sameSealRows) ? sameSealRows : []) {
+            inspectRow({
+              id: String(raw.id),
+              selo_id: raw.selo_id ? String(raw.selo_id) : null,
+              localizacao: String(raw.localizacao || ""),
+              poligonal: String(raw.poligonal || ""),
+              numero_selo: String(raw.numero_selo || ""),
+              proprietario: String(raw.proprietario || ""),
+              cpf: String(raw.cpf || ""),
+              cpf_digits: String(raw.cpf_digits || ""),
+              chave_unica: String(raw.chave_unica || ""),
+              pdf_titulo: raw.pdf_titulo ? String(raw.pdf_titulo) : undefined,
+              pdf_titulo_base: raw.pdf_titulo_base ? String(raw.pdf_titulo_base) : undefined,
+              pdf_url: raw.pdf_url ? String(raw.pdf_url) : undefined,
+              origem: raw.origem ? String(raw.origem) : undefined,
+            });
+          }
+        }
+      }
+
+      if (staleCandidatesByKey.size > 0) {
+        const grouped = new Map<string, { keep: MoradorCpfItem; removeItems: MoradorCpfItem[] }>();
+        for (const { keep, stale } of staleCandidatesByKey.values()) {
+          const existingGroup = grouped.get(keep.id);
+          if (existingGroup) {
+            existingGroup.removeItems.push(stale);
+          } else {
+            grouped.set(keep.id, { keep, removeItems: [stale] });
+          }
+        }
+        await cleanupStaleMoradoresCpfDuplicates({
+          supabase,
+          groups: Array.from(grouped.values()),
+        });
+      }
+    }
+  } catch {
+    // Limpeza automática é best-effort e não impede o resultado do upsert principal
+  }
+
   return {
     totalPrepared: normalizedItems.length,
     withCpfCount,
@@ -485,6 +573,98 @@ export async function syncMoradoresCpfRegistry(params: {
         }
       : {}),
   };
+}
+
+export async function cleanupStaleMoradoresCpfDuplicates(params: {
+  supabase: SupabaseClient | null;
+  groups: Array<{ keep: MoradorCpfItem; removeItems: MoradorCpfItem[] }>;
+}): Promise<{
+  deletedIds: string[];
+  updatedKeepItems: MoradorCpfItem[];
+  error?: string;
+}> {
+  const { supabase, groups } = params;
+  const idsToDelete = new Set<string>();
+  const updatedKeepItems: MoradorCpfItem[] = [];
+
+  for (const { keep, removeItems } of groups) {
+    if (!keep.id || removeItems.length === 0) continue;
+    let pdfTitulo = (keep.pdf_titulo || "").trim();
+    let pdfTituloBase = (keep.pdf_titulo_base || "").trim();
+    let pdfUrl = (keep.pdf_url || "").trim();
+    let changedKeep = false;
+
+    for (const stale of removeItems) {
+      if (!stale.id || stale.id === keep.id) continue;
+      idsToDelete.add(stale.id);
+      if (!pdfUrl && (stale.pdf_url || "").trim()) {
+        pdfUrl = String(stale.pdf_url).trim();
+        changedKeep = true;
+      }
+      if (!pdfTitulo && (stale.pdf_titulo || "").trim()) {
+        pdfTitulo = String(stale.pdf_titulo).trim();
+        changedKeep = true;
+      }
+      if (!pdfTituloBase && (stale.pdf_titulo_base || "").trim()) {
+        pdfTituloBase = String(stale.pdf_titulo_base).trim();
+        changedKeep = true;
+      }
+    }
+
+    if (changedKeep) {
+      const updatedKeep: MoradorCpfItem = {
+        ...keep,
+        pdf_titulo: pdfTitulo,
+        pdf_titulo_base: pdfTituloBase,
+        pdf_url: pdfUrl,
+        updated_at: new Date().toISOString(),
+      };
+      updatedKeepItems.push(updatedKeep);
+    }
+  }
+
+  const deletedIds = Array.from(idsToDelete);
+  if (deletedIds.length === 0) {
+    return { deletedIds: [], updatedKeepItems: [] };
+  }
+
+  let remoteError: string | undefined;
+
+  if (supabase) {
+    for (const updated of updatedKeepItems) {
+      await supabase
+        .from("moradores_cpf")
+        .update({
+          pdf_titulo: updated.pdf_titulo || "",
+          pdf_titulo_base: updated.pdf_titulo_base || "",
+          pdf_url: updated.pdf_url || "",
+        })
+        .eq("id", updated.id);
+    }
+
+    for (let start = 0; start < deletedIds.length; start += 200) {
+      const chunk = deletedIds.slice(start, start + 200);
+      const { error } = await supabase
+        .from("moradores_cpf")
+        .delete()
+        .in("id", chunk);
+      if (error) {
+        remoteError = formatSupabaseWriteWarning(error.message, error.code);
+        break;
+      }
+    }
+  }
+
+  if (remoteError) {
+    return { deletedIds: [], updatedKeepItems: [], error: remoteError };
+  }
+
+  if (updatedKeepItems.length > 0) {
+    await db.moradores_cpf.bulkPut(updatedKeepItems.map(toMoradorCpfRecord)).catch(() => {});
+  }
+  await db.moradores_cpf.bulkDelete(deletedIds).catch(() => {});
+
+  return { deletedIds, updatedKeepItems };
 }
 
 /**
