@@ -131,7 +131,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [cpfSyncResult, setCpfSyncResult] = useState<MoradoresCpfSyncResult | null>(null);
   const [copiedCpfSql, setCopiedCpfSql] = useState(false);
   const [showCpfSqlPreview, setShowCpfSqlPreview] = useState(false);
-  const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(true);
+  const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(false);
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   useEffect(() => {
@@ -298,7 +298,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
       }
 
-      if (enrichedMoradores.length > 0) {
+      if (autoSyncOnDrop && enrichedMoradores.length > 0) {
         setProgressPct(76);
         setProgressText(
           `Salvando ${enrichedMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com OS...`,
@@ -311,7 +311,6 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           pendingCpfRes = autoCpfRes;
           if (autoCpfRes.remoteSavedCount > 0) {
             shouldRefreshApp = true;
-            finishedAutoSync = true;
           }
         } catch (err) {
           pendingCpfRes = {
@@ -365,7 +364,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             } else {
               finishedAutoSync = true;
             }
-            if (autoSyncRes.replacedLegacyCount > 0) {
+            if (autoSyncRes.replacedLegacyCount > 0 || (isAdmin && substituirExcelAnterior)) {
               forceFullPull = true;
             }
             if (
@@ -523,17 +522,42 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setSyncError(null);
     setPhase("syncing");
     setProgressPct(0);
-    setProgressText(`Enviando 0 de ${novosRows.length} novos serviços para o Supabase...`);
+    setProgressText(`Preparando envio de ${novosRows.length} serviços para o Supabase...`);
 
     try {
+      let effectiveExistingSources = existingSources;
+      let rowsToSend = novosRows;
+
+      if (syncResult && isAdmin && (priorizarExcel || substituirExcelAnterior)) {
+        setProgressText("Atualizando registros ativos no Supabase antes de substituir...");
+        const refreshed = await loadExistingActiveFingerprints(supabase);
+        effectiveExistingSources = refreshed.sources;
+        setExistingSources(refreshed.sources);
+        const reclassified = classifyBatchDuplicates(rawParsedRows, refreshed.sources, {
+          ignoreLegacySheetRows: isAdmin && priorizarExcel,
+          replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
+          knownAreaNames: areas.map((a) => a.nome),
+        });
+        rowsToSend = reclassified.novos;
+      }
+
+      if (rowsToSend.length === 0) {
+        setPhase("ready");
+        setProgressPct(100);
+        setProgressText("");
+        return;
+      }
+
+      setProgressText(`Enviando 0 de ${rowsToSend.length} serviços para o Supabase...`);
+
       const res = await syncVerifiedExcelRowsToSupabase({
         supabase,
-        rows: novosRows,
+        rows: rowsToSend,
         responsavel,
         selosReferencia,
         replaceLegacySheetRowsForUploadedSeals: isAdmin && priorizarExcel,
         replaceExistingExcelRowsForUploadedSeals: isAdmin && substituirExcelAnterior,
-        existingSourcesSnapshot: existingSources,
+        existingSourcesSnapshot: effectiveExistingSources,
         onProgress: ({ sent, total }) => {
           const pct = Math.min(95, Math.round((sent / Math.max(1, total)) * 95));
           setProgressPct(pct);
@@ -563,7 +587,11 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setProgressText("");
       await Promise.all([
         refreshStorageCapacity(),
-        Promise.resolve(onBatchSyncComplete?.(res.replacedLegacyCount > 0)),
+        Promise.resolve(
+          onBatchSyncComplete?.(
+            res.replacedLegacyCount > 0 || (isAdmin && substituirExcelAnterior),
+          ),
+        ),
       ]);
     } catch (err) {
       setSyncError(
@@ -900,7 +928,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                 className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
-                Sincronizar automaticamente serviços novos e CPFs ao carregar
+                Sincronizar automaticamente serviços novos e CPFs ao carregar (desmarcado para revisar antes)
               </span>
             </label>
 
@@ -917,6 +945,45 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </label>
           </div>
         </div>
+
+        {/* Opções de substituição visíveis antes do envio de arquivos */}
+        {filesProcessed === 0 && (
+          <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-3 space-y-2">
+            <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={isAdmin && priorizarExcel}
+                onChange={(e) => setPriorizarExcel(isAdmin && e.target.checked)}
+                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
+                className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+              />
+              <span>
+                <strong className="text-[#5b21b6]">Prioridade do Excel (Admin):</strong> substituir
+                automaticamente quaisquer itens antigos vindos da Planilha Google nos selos deste
+                envio, preservando adições/supressões já lançadas em campo.
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={isAdmin && substituirExcelAnterior}
+                onChange={(e) => setSubstituirExcelAnterior(isAdmin && e.target.checked)}
+                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
+                className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+              />
+              <span>
+                Substituir também itens de <strong>Excel enviados anteriormente</strong> para estes
+                mesmos selos (grava e valida os novos antes de remover os antigos).
+              </span>
+            </label>
+            {!isAdmin && (
+              <p className="text-[11px] text-amber-800 font-medium">
+                Substituição/exclusão de registros anteriores exige perfil de administrador no Supabase.
+              </p>
+            )}
+          </div>
+        )}
 
         {(phase === "parsing" || phase === "verifying" || phase === "syncing") && (
           <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3.5 space-y-2">
@@ -1112,8 +1179,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <input
                 type="checkbox"
                 checked={isAdmin && priorizarExcel}
-                onChange={(e) => setPriorizarExcel(isAdmin && e.target.checked)}
-                disabled={!isAdmin || phase === "syncing" || phase === "done"}
+                onChange={(e) => {
+                  const checked = isAdmin && e.target.checked;
+                  setPriorizarExcel(checked);
+                  if (phase === "done") setPhase("ready");
+                }}
+                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
                 className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
@@ -1127,8 +1198,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <input
                 type="checkbox"
                 checked={isAdmin && substituirExcelAnterior}
-                onChange={(e) => setSubstituirExcelAnterior(isAdmin && e.target.checked)}
-                disabled={!isAdmin || phase === "syncing" || phase === "done"}
+                onChange={(e) => {
+                  const checked = isAdmin && e.target.checked;
+                  setSubstituirExcelAnterior(checked);
+                  if (phase === "done") setPhase("ready");
+                }}
+                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
                 className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
@@ -1220,7 +1295,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                     ? "Sincronizando..."
                     : phase === "done"
                       ? "Sincronizado no Supabase"
-                      : `Sincronizar ${novosRows.length.toLocaleString("pt-BR")} novos no Supabase`}
+                      : isAdmin && substituirExcelAnterior
+                        ? `Substituir e sincronizar ${novosRows.length.toLocaleString("pt-BR")} no Supabase`
+                        : `Sincronizar ${novosRows.length.toLocaleString("pt-BR")} novos no Supabase`}
                 </span>
               </button>
             </div>
