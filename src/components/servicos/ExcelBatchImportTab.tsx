@@ -134,6 +134,22 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [autoSyncOnDrop, setAutoSyncOnDrop] = useState(false);
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
+  const priorizarExcelRef = useRef(isAdmin);
+  const substituirExcelAnteriorRef = useRef(false);
+  const autoSyncOnDropRef = useRef(false);
+
+  useEffect(() => {
+    priorizarExcelRef.current = isAdmin && priorizarExcel;
+  }, [isAdmin, priorizarExcel]);
+
+  useEffect(() => {
+    substituirExcelAnteriorRef.current = isAdmin && substituirExcelAnterior;
+  }, [isAdmin, substituirExcelAnterior]);
+
+  useEffect(() => {
+    autoSyncOnDropRef.current = autoSyncOnDrop;
+  }, [autoSyncOnDrop]);
+
   useEffect(() => {
     if (!isAdmin) {
       setPriorizarExcel(false);
@@ -298,7 +314,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         if (k && !visitDateByChave.has(k)) visitDateByChave.set(k, iso);
       }
 
-      if (autoSyncOnDrop && enrichedMoradores.length > 0) {
+      if (autoSyncOnDropRef.current && enrichedMoradores.length > 0) {
         setProgressPct(76);
         setProgressText(
           `Salvando ${enrichedMoradores.length.toLocaleString("pt-BR")} morador(es) e CPF para cruzamento com OS...`,
@@ -328,10 +344,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
         }
       }
 
-      if (autoSyncOnDrop) {
+      if (autoSyncOnDropRef.current) {
+        const usePriorizarExcel = isAdmin && priorizarExcelRef.current;
+        const useSubstituirExcel = isAdmin && substituirExcelAnteriorRef.current;
         const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
-          ignoreLegacySheetRows: isAdmin && priorizarExcel,
-          replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
+          ignoreLegacySheetRows: usePriorizarExcel,
+          replaceExistingExcelOnUploadedSeals: useSubstituirExcel,
           knownAreaNames: areas.map((a) => a.nome),
         });
 
@@ -347,8 +365,8 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               rows: classified.novos,
               responsavel,
               selosReferencia: effectiveSelosRef,
-              replaceLegacySheetRowsForUploadedSeals: isAdmin && priorizarExcel,
-              replaceExistingExcelRowsForUploadedSeals: isAdmin && substituirExcelAnterior,
+              replaceLegacySheetRowsForUploadedSeals: usePriorizarExcel,
+              replaceExistingExcelRowsForUploadedSeals: useSubstituirExcel,
               existingSourcesSnapshot: existing.sources,
               onProgress: ({ sent, total }) => {
                 const pct = 81 + Math.round((sent / Math.max(1, total)) * 15);
@@ -364,7 +382,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             } else {
               finishedAutoSync = true;
             }
-            if (autoSyncRes.replacedLegacyCount > 0 || (isAdmin && substituirExcelAnterior)) {
+            if (autoSyncRes.replacedLegacyCount > 0 || useSubstituirExcel) {
               forceFullPull = true;
             }
             if (
@@ -399,15 +417,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     },
     [
       areas,
-      autoSyncOnDrop,
       isAdmin,
       isOnline,
       onBatchSyncComplete,
-      priorizarExcel,
       refreshStorageCapacity,
       responsavel,
       selosReferencia,
-      substituirExcelAnterior,
       supabase,
     ],
   );
@@ -923,8 +938,12 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
               <input
                 type="checkbox"
                 checked={autoSyncOnDrop}
-                disabled={phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                onChange={(e) => setAutoSyncOnDrop(e.target.checked)}
+                disabled={phase === "syncing"}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  autoSyncOnDropRef.current = checked;
+                  setAutoSyncOnDrop(checked);
+                }}
                 className="rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
               />
               <span>
@@ -946,44 +965,52 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
           </div>
         </div>
 
-        {/* Opções de substituição visíveis antes do envio de arquivos */}
-        {filesProcessed === 0 && (
-          <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-3 space-y-2">
-            <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isAdmin && priorizarExcel}
-                onChange={(e) => setPriorizarExcel(isAdmin && e.target.checked)}
-                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
-              />
-              <span>
-                <strong className="text-[#5b21b6]">Prioridade do Excel (Admin):</strong> substituir
-                automaticamente quaisquer itens antigos vindos da Planilha Google nos selos deste
-                envio, preservando adições/supressões já lançadas em campo.
-              </span>
-            </label>
+        {/* Opções de substituição sempre visíveis e clicáveis no Passo 1 (exceto durante envio ativo) */}
+        <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-3 space-y-2">
+          <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={isAdmin && priorizarExcel}
+              onChange={(e) => {
+                const checked = isAdmin && e.target.checked;
+                priorizarExcelRef.current = checked;
+                setPriorizarExcel(checked);
+                if (phase === "done") setPhase("ready");
+              }}
+              disabled={!isAdmin || phase === "syncing"}
+              className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+            />
+            <span>
+              <strong className="text-[#5b21b6]">Prioridade do Excel (Admin):</strong> substituir
+              automaticamente quaisquer itens antigos vindos da Planilha Google nos selos deste
+              envio, preservando adições/supressões já lançadas em campo.
+            </span>
+          </label>
 
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isAdmin && substituirExcelAnterior}
-                onChange={(e) => setSubstituirExcelAnterior(isAdmin && e.target.checked)}
-                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
-              />
-              <span>
-                Substituir também itens de <strong>Excel enviados anteriormente</strong> para estes
-                mesmos selos (grava e valida os novos antes de remover os antigos).
-              </span>
-            </label>
-            {!isAdmin && (
-              <p className="text-[11px] text-amber-800 font-medium">
-                Substituição/exclusão de registros anteriores exige perfil de administrador no Supabase.
-              </p>
-            )}
-          </div>
-        )}
+          <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={isAdmin && substituirExcelAnterior}
+              onChange={(e) => {
+                const checked = isAdmin && e.target.checked;
+                substituirExcelAnteriorRef.current = checked;
+                setSubstituirExcelAnterior(checked);
+                if (phase === "done") setPhase("ready");
+              }}
+              disabled={!isAdmin || phase === "syncing"}
+              className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
+            />
+            <span>
+              Substituir também itens de <strong>Excel enviados anteriormente</strong> para estes
+              mesmos selos (grava e valida os novos antes de remover os antigos).
+            </span>
+          </label>
+          {!isAdmin && (
+            <p className="text-[11px] text-amber-800 font-medium">
+              Substituição/exclusão de registros anteriores exige perfil de administrador no Supabase.
+            </p>
+          )}
+        </div>
 
         {(phase === "parsing" || phase === "verifying" || phase === "syncing") && (
           <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3.5 space-y-2">
@@ -1173,49 +1200,16 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
             </div>
           </div>
 
-          {/* Regra de Prioridade do Administrador (Excel > Planilha Google) */}
-          <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-3 space-y-2">
-            <label className="flex items-start gap-2.5 text-xs text-slate-900 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isAdmin && priorizarExcel}
-                onChange={(e) => {
-                  const checked = isAdmin && e.target.checked;
-                  setPriorizarExcel(checked);
-                  if (phase === "done") setPhase("ready");
-                }}
-                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                className="mt-0.5 rounded border-violet-300 text-[#5b21b6] focus:ring-[#5b21b6]"
-              />
-              <span>
-                <strong className="text-[#5b21b6]">Prioridade do Excel (Admin):</strong> substituir
-                automaticamente quaisquer itens antigos vindos da Planilha Google nos selos deste
-                envio, preservando adições/supressões já lançadas em campo.
-              </span>
-            </label>
-
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={isAdmin && substituirExcelAnterior}
-                onChange={(e) => {
-                  const checked = isAdmin && e.target.checked;
-                  setSubstituirExcelAnterior(checked);
-                  if (phase === "done") setPhase("ready");
-                }}
-                disabled={!isAdmin || phase === "parsing" || phase === "verifying" || phase === "syncing"}
-                className="mt-0.5 rounded border-slate-300 text-[#5b21b6] focus:ring-[#5b21b6]"
-              />
-              <span>
-                Substituir também itens de <strong>Excel enviados anteriormente</strong> para estes
-                mesmos selos (grava e valida os novos antes de remover os antigos).
-              </span>
-            </label>
-            {!isAdmin && (
-              <p className="text-[11px] text-amber-800 font-medium">
-                Substituição/exclusão de registros anteriores exige perfil de administrador no Supabase.
-              </p>
-            )}
+          {/* Resumo do modo de substituição selecionado no Passo 1 */}
+          <div className="rounded-xl border border-violet-200 bg-violet-50/70 px-3.5 py-2.5 text-xs text-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Modo selecionado acima:</strong>{" "}
+              {isAdmin && substituirExcelAnterior
+                ? "Substituir Excel anterior e Planilha Google nos selos deste lote"
+                : isAdmin && priorizarExcel
+                  ? "Somente novos + substituir Planilha Google antiga"
+                  : "Enviar somente serviços novos (sem substituir anteriores)"}
+            </span>
           </div>
 
           {totalDuplicados > 0 && (
