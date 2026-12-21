@@ -3022,7 +3022,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
             </div>
             {/* Cobertura por Área */}
             {uploadedAuditReport.byArea.length > 0 && (
-              <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <div className="overflow-x-auto app-scrollbar rounded-xl border border-slate-200">
                 <table className="w-full text-left text-[11px]">
                   <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200">
                     <tr>

@@ -676,9 +676,9 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
               </div>
 
               {/* Tabela Multi-Selos com Fórmula + Expansão Analítica */}
-              <div className="overflow-x-auto rounded-xl border border-slate-200">
+              <div className="overflow-auto max-h-[72vh] app-scrollbar rounded-xl border border-slate-200">
                 <table className="w-full text-left border-collapse text-xs">
-                  <thead>
+                  <thead className="sticky top-0 z-10">
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
                       <th className="py-2.5 px-3 font-bold">Selo</th>
                       <th className="py-2.5 px-3 font-bold">Localização · Poligonal</th>
@@ -769,7 +769,7 @@ export const ServicosReportTab: React.FC<ServicosReportTabProps> = ({
                           {isExpanded && (
                             <tr className="bg-slate-50/90 print:hidden">
                               <td colSpan={9} className="p-3">
-                                <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+                                <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto app-scrollbar">
                                   <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-bold text-slate-700">
                                     <span>
                                       Composição Analítica Original — Selo {s.numeroSelo} ({s.itens.length} itens)

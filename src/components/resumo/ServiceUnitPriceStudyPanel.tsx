@@ -748,7 +748,7 @@ export const ServiceUnitPriceStudyPanel: React.FC<ServiceUnitPriceStudyPanelProp
                           </div>
                         </div>
 
-                        <div className="overflow-x-auto">
+                        <div className="overflow-x-auto app-scrollbar">
                           <table className="w-full text-left border-collapse text-xs">
                             <thead>
                               <tr className="border-b border-slate-200 text-[10px] font-bold uppercase tracking-wider text-slate-500 bg-slate-50/40">

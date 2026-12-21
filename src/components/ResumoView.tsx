@@ -1498,7 +1498,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     Nenhum registro encontrado neste período.
                   </p>
                 ) : (
-                  <div className="overflow-x-auto -mx-4 sm:mx-0">
+                  <div className="overflow-x-auto app-scrollbar -mx-4 sm:mx-0">
                     <table className="w-full text-left border-collapse min-w-[540px]">
                       <thead>
                         <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
@@ -2017,7 +2017,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   Nenhuma área encontrada para o filtro selecionado.
                 </p>
               ) : (
-                <div className="overflow-x-auto">
+                <div className="overflow-x-auto app-scrollbar">
                   <table className="w-full text-left border-collapse min-w-[740px]">
                     <thead>
                       <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
@@ -2869,9 +2869,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                       de CPFs para habilitar o cruzamento nesta auditoria.
                     </div>
                   )}
-                  <div className="overflow-x-auto">
+                  <div className="overflow-auto max-h-[70vh] app-scrollbar rounded-xl border border-slate-100">
                     <table className="w-full text-left border-collapse min-w-[820px]">
-                      <thead>
+                      <thead className="sticky top-0 z-10 bg-white shadow-[0_1px_0_rgba(226,232,240,1)]">
                         <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
                           <th className="py-2.5 px-3">Selo</th>
                           <th className="py-2.5 px-3">Localização / Poligonal</th>

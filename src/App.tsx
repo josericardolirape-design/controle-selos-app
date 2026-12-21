@@ -652,26 +652,26 @@ export default function App() {
 
   return (
     <>
-    <div className={`min-h-dvh flex flex-col overflow-x-clip ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
+    <div className={`min-h-dvh flex flex-col ${currentTabTheme.pageBg} text-slate-900 transition-colors duration-200`}>
       {/* Top Bar */}
       <header className={`sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md ${currentTabTheme.headerBorder} print:hidden`}>
-        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto h-full px-3 sm:px-5 flex items-center justify-between gap-2 lg:gap-3 overflow-x-auto app-scrollbar">
           <button
             type="button"
             onClick={() => switchTab("checklist")}
-            className="text-sm sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
+            className="text-sm lg:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 flex items-center gap-2"
           >
             <span className={`w-7 h-7 rounded-lg ${currentTabTheme.dotBg} text-white flex items-center justify-center transition-colors`}>
               <CheckSquare className="w-4 h-4" />
             </span>
-            <span className="truncate max-w-[140px] sm:max-w-none">Checklist de Obras</span>
+            <span className="truncate max-w-[140px] lg:max-w-none">Checklist de Obras</span>
           </button>
 
-          <nav aria-label="Abas principais" className="hidden md:flex items-center gap-1.5 text-sm">
+          <nav aria-label="Abas principais" className="hidden md:flex items-center gap-1 lg:gap-1.5 text-xs lg:text-sm shrink-0">
             <button
               type="button"
               onClick={() => switchTab("checklist")}
-              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
+              className={`whitespace-nowrap shrink-0 px-2.5 lg:px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "checklist"
                   ? TAB_THEMES.checklist.desktopActive
                   : TAB_THEMES.checklist.desktopInactive
@@ -683,7 +683,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => switchTab("resumo")}
-              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
+              className={`whitespace-nowrap shrink-0 px-2.5 lg:px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "resumo"
                   ? TAB_THEMES.resumo.desktopActive
                   : TAB_THEMES.resumo.desktopInactive
@@ -695,7 +695,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => switchTab("servicos_selos")}
-              className={`whitespace-nowrap shrink-0 px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
+              className={`whitespace-nowrap shrink-0 px-2.5 lg:px-3 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 ${
                 activeTab === "servicos_selos"
                   ? TAB_THEMES.servicos_selos.desktopActive
                   : TAB_THEMES.servicos_selos.desktopInactive
@@ -861,7 +861,7 @@ export default function App() {
       )}
 
       {/* Conteúdo Principal */}
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-5 pb-24 md:pb-10 print:p-0 print:max-w-none">
+      <main className="flex-1 w-full min-w-0 max-w-6xl mx-auto px-3 sm:px-5 lg:px-6 pt-5 pb-24 md:pb-10 print:p-0 print:max-w-none">
         {visitedTabs.checklist && (
           <div className={activeTab === "checklist" ? "block" : "hidden print:hidden"}>
             <ChecklistView
@@ -1047,7 +1047,7 @@ export default function App() {
 
     </div>
 
-    {/* Navegação Inferior Fixa no Celular (fora do wrapper overflow-x-clip para nunca desaparecer) */}
+    {/* Navegação Inferior Fixa no Celular */}
     <nav
       aria-label="Navegação principal"
       className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white border-t border-slate-200 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] pb-safe print:hidden"

@@ -2542,7 +2542,7 @@ export const ServicosSelosView: React.FC<ServicosSelosViewProps> = ({
                         {formatCurrencyBRL(Math.abs(orc.impactoLiquidoTotal))}
                       </span>
                     </div>
-                    <div className="overflow-x-auto">
+                    <div className="overflow-x-auto app-scrollbar">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
                           <tr className="border-b border-slate-200 text-[10px] font-bold uppercase text-slate-500">
