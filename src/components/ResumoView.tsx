@@ -3332,6 +3332,126 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                     {formatCurrencyBRL(item.valorDuplicadoIgnorado ?? 0)}
                                   </div>
                                 )}
+                                {(() => {
+                                  const originGroups = new Map<
+                                    string,
+                                    {
+                                      key: string;
+                                      kind: "planilha" | "excel" | "app";
+                                      label: string;
+                                      items: ServicoSeloItem[];
+                                      total: number;
+                                    }
+                                  >();
+                                  for (const srv of auditServices) {
+                                    const orig = getServicoOrigemInfo(srv);
+                                    const groupKey =
+                                      orig.kind === "planilha"
+                                        ? "planilha-google"
+                                        : orig.kind === "app"
+                                          ? "incluido-app"
+                                          : `excel::${orig.label}`;
+                                    const groupLabel =
+                                      orig.kind === "planilha"
+                                        ? "Planilha Google"
+                                        : orig.kind === "app"
+                                          ? "Incluído no app"
+                                          : orig.label;
+                                    let grp = originGroups.get(groupKey);
+                                    if (!grp) {
+                                      grp = {
+                                        key: groupKey,
+                                        kind: orig.kind,
+                                        label: groupLabel,
+                                        items: [],
+                                        total: 0,
+                                      };
+                                      originGroups.set(groupKey, grp);
+                                    }
+                                    grp.items.push(srv);
+                                    const vf = getItemValorFinal(srv);
+                                    if (vf !== null) {
+                                      grp.total = Math.round((grp.total + vf) * 100) / 100;
+                                    }
+                                  }
+                                  const removableOrigins = Array.from(originGroups.values()).filter(
+                                    (g) => g.kind !== "app",
+                                  );
+                                  if (removableOrigins.length <= 1) return null;
+                                  return (
+                                    <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2 text-left space-y-1.5 font-normal">
+                                      <div className="text-[10px] font-bold text-amber-900">
+                                        {removableOrigins.length} origens misturadas neste selo:
+                                      </div>
+                                      {Array.from(originGroups.values()).map((grp) => {
+                                        const confirmKey = `origin::${grp.key}`;
+                                        const isConfirming =
+                                          confirmRemoveServiceOwner?.auditKey === item.key &&
+                                          confirmRemoveServiceOwner?.ownerNorm === confirmKey;
+                                        const isRemoving =
+                                          removingServiceOwnerKey === `${item.key}::${confirmKey}`;
+                                        return (
+                                          <div
+                                            key={grp.key}
+                                            className="rounded border border-amber-100 bg-white px-2 py-1 text-[10px] space-y-0.5"
+                                          >
+                                            <div className="font-semibold text-slate-900 break-all">
+                                              {grp.label}
+                                            </div>
+                                            <div className="text-slate-600 font-mono-tabular">
+                                              {grp.items.length} itens · {formatCurrencyBRL(grp.total)}
+                                            </div>
+                                            {canManageDeletes && grp.kind !== "app" && (
+                                              <div className="pt-0.5 flex flex-wrap items-center gap-1.5">
+                                                {isConfirming ? (
+                                                  <>
+                                                    <button
+                                                      type="button"
+                                                      disabled={isRemoving}
+                                                      onClick={() =>
+                                                        void handleRemoveServiceOwnerItems(
+                                                          item.key,
+                                                          confirmKey,
+                                                          grp.label,
+                                                          grp.items,
+                                                        )
+                                                      }
+                                                      className="px-1.5 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-bold disabled:opacity-60"
+                                                    >
+                                                      {isRemoving ? "Removendo..." : `Confirmar excluir ${grp.items.length}`}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      disabled={isRemoving}
+                                                      onClick={() => setConfirmRemoveServiceOwner(null)}
+                                                      className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-600"
+                                                    >
+                                                      Cancelar
+                                                    </button>
+                                                  </>
+                                                ) : (
+                                                  <button
+                                                    type="button"
+                                                    disabled={Boolean(removingServiceOwnerKey)}
+                                                    onClick={() =>
+                                                      setConfirmRemoveServiceOwner({
+                                                        auditKey: item.key,
+                                                        ownerNorm: confirmKey,
+                                                      })
+                                                    }
+                                                    className="text-rose-700 hover:text-rose-900 font-bold underline"
+                                                  >
+                                                    Remover estes {grp.items.length} itens
+                                                  </button>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="py-3 px-3 text-right font-mono-tabular">
                                 {item.isAcima ? (

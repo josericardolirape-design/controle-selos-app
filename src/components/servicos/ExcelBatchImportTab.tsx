@@ -20,7 +20,8 @@ import {
   UserCheck,
 } from "lucide-react";
 import { getSupabaseClient } from "../../lib/supabaseClient";
-import { formatCurrencyBRL } from "../../services/checklistClient";
+import { formatCurrencyBRL, normalizeSeal, normalizeText } from "../../services/checklistClient";
+import { extractPolyCore } from "../../utils/acompanhamentoSelosBatch";
 import {
   type BatchSyncExecutionResult,
   loadExistingActiveFingerprints,
@@ -48,8 +49,30 @@ import {
   buildServicosSelosWorkbookBytes,
   classifyBatchDuplicates,
   formatNumberBR,
+  locationsAliasMatch,
   parseExcelFilesBatch,
 } from "../../utils/excelServicosBatch";
+
+function resolveUploadedSeloIds(
+  rows: ExcelParsedServicoRow[],
+  selosReferencia: SeloItem[],
+): Set<string> | undefined {
+  if (selosReferencia.length === 0) return undefined;
+  const ids = new Set<string>();
+  for (const r of rows) {
+    const targetSelo = normalizeSeal(r.seloConcatenado);
+    if (!targetSelo) continue;
+    const targetPoly = extractPolyCore(r.poligonalTratada) || normalizeText(r.poligonalTratada);
+    const match = selosReferencia.find((s) => {
+      if (normalizeSeal(s.numero_selo) !== targetSelo) return false;
+      const sPoly = extractPolyCore(s.poligonal) || normalizeText(s.poligonal);
+      if (targetPoly && sPoly && targetPoly !== sPoly) return false;
+      return locationsAliasMatch(r.localizacaoTratada, s.localizacao);
+    });
+    if (match?.id) ids.add(match.id);
+  }
+  return ids;
+}
 
 const AcompanhamentoSelosImportTab = lazy(() =>
   import("./AcompanhamentoSelosImportTab").then((m) => ({
@@ -113,7 +136,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [rawParsedRows, setRawParsedRows] = useState<ExcelParsedServicoRow[]>([]);
   const [existingSources, setExistingSources] = useState<ExistingServicoFingerprintSource[]>([]);
   const [priorizarExcel, setPriorizarExcel] = useState(isAdmin);
-  const [substituirExcelAnterior, setSubstituirExcelAnterior] = useState(false);
+  const [substituirExcelAnterior, setSubstituirExcelAnterior] = useState(isAdmin);
 
   const [allRows, setAllRows] = useState<ExcelParsedServicoRow[]>([]);
   const [novosRows, setNovosRows] = useState<ExcelParsedServicoRow[]>([]);
@@ -135,7 +158,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [createdChecklistSelosCount, setCreatedChecklistSelosCount] = useState<number>(0);
 
   const priorizarExcelRef = useRef(isAdmin);
-  const substituirExcelAnteriorRef = useRef(false);
+  const substituirExcelAnteriorRef = useRef(isAdmin);
   const autoSyncOnDropRef = useRef(false);
 
   useEffect(() => {
@@ -165,10 +188,15 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setDupLoteRows([]);
       return;
     }
+    const uploadedSeloIds =
+      isAdmin && substituirExcelAnterior
+        ? resolveUploadedSeloIds(rawParsedRows, selosReferencia)
+        : undefined;
     const classified = classifyBatchDuplicates(rawParsedRows, existingSources, {
       ignoreLegacySheetRows: isAdmin && priorizarExcel,
       replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
       knownAreaNames: areas.map((a) => a.nome),
+      uploadedSeloIds,
     });
     setAllRows(classified.rows);
     setNovosRows(classified.novos);
@@ -176,7 +204,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setDupLoteRows(classified.duplicadosLote);
     setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
     setPreviewPage(1);
-  }, [areas, existingSources, isAdmin, priorizarExcel, rawParsedRows, substituirExcelAnterior]);
+  }, [areas, existingSources, isAdmin, priorizarExcel, rawParsedRows, selosReferencia, substituirExcelAnterior]);
 
   const [rnl2BusyState, setRnl2BusyState] = useState<{ busy: boolean; label?: string }>({
     busy: false,
@@ -532,7 +560,9 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setSyncError("Conecte-se à internet para sincronizar os novos serviços no Supabase.");
       return;
     }
-    if (novosRows.length === 0) return;
+    if (novosRows.length === 0 && !(isAdmin && (priorizarExcel || substituirExcelAnterior) && rawParsedRows.length > 0)) {
+      return;
+    }
 
     setSyncError(null);
     setPhase("syncing");
@@ -543,15 +573,19 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       let effectiveExistingSources = existingSources;
       let rowsToSend = novosRows;
 
-      if (syncResult && isAdmin && (priorizarExcel || substituirExcelAnterior)) {
+      if (isAdmin && (priorizarExcel || substituirExcelAnterior) && (syncResult || rowsToSend.length === 0)) {
         setProgressText("Atualizando registros ativos no Supabase antes de substituir...");
         const refreshed = await loadExistingActiveFingerprints(supabase);
         effectiveExistingSources = refreshed.sources;
         setExistingSources(refreshed.sources);
+        const uploadedSeloIds = substituirExcelAnterior
+          ? resolveUploadedSeloIds(rawParsedRows, selosReferencia)
+          : undefined;
         const reclassified = classifyBatchDuplicates(rawParsedRows, refreshed.sources, {
           ignoreLegacySheetRows: isAdmin && priorizarExcel,
           replaceExistingExcelOnUploadedSeals: isAdmin && substituirExcelAnterior,
           knownAreaNames: areas.map((a) => a.nome),
+          uploadedSeloIds,
         });
         rowsToSend = reclassified.novos;
       }

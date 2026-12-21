@@ -95,6 +95,8 @@ export interface ClassifyBatchOptions {
   replaceExistingExcelOnUploadedSeals?: boolean;
   /** Lista de áreas oficiais cadastradas para unificar aliases (ex.: "Alto da bica" -> "Alto da bica - Passarinho"). */
   knownAreaNames?: string[];
+  /** IDs de selos correspondentes aos arquivos enviados (paridade com syncVerifiedExcelRowsToSupabase). */
+  uploadedSeloIds?: Set<string>;
 }
 
 export function normalizeLocationFuzzyRoman(locNorm: string): string {
@@ -958,6 +960,7 @@ export function classifyBatchDuplicates(
   const ignoreLegacy = Boolean(options?.ignoreLegacySheetRows);
   const replacePrevExcelOnSameSeals = Boolean(options?.replaceExistingExcelOnUploadedSeals);
   const knownAreaNames = options?.knownAreaNames;
+  const uploadedSeloIds = options?.uploadedSeloIds;
 
   const uploadedSealKeys = new Set<string>();
   const uploadedSealSpecs: Array<{ seloNorm: string; polyCore: string; loc: string }> = [];
@@ -1000,6 +1003,9 @@ export function classifyBatchDuplicates(
       continue;
     }
     if (replacePrevExcelOnSameSeals && !isLegacySheetSource(row) && !isAppAddedSource(row)) {
+      if (row.selo_id && uploadedSeloIds?.has(String(row.selo_id))) {
+        continue;
+      }
       const seloMerged =
         String(row.selo_concatenado || "").trim() ||
         `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
