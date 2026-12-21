@@ -80,6 +80,8 @@ import { groupSealsByLocationAlpha } from "../utils/resumoData";
 import { computeDurationDays } from "../utils/sealListFilter";
 import { getConstrutoraTheme } from "../utils/construtoraTheme";
 import { formatChecklistPoligonal } from "../utils/checklistDisplay";
+import { getServicoOrigemInfo } from "../utils/servicosFinancials";
+import { getItemValorFinal } from "../utils/servicosGroup";
 import { ServiceUnitPriceStudyPanel } from "./resumo/ServiceUnitPriceStudyPanel";
 import {
   formatPriceDerivacaoLabel,
@@ -162,6 +164,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [pdfFeedback, setPdfFeedback] = useState<string | null>(null);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [cleaningDuplicateCpfs, setCleaningDuplicateCpfs] = useState(false);
+  const [confirmRemoveServiceOwner, setConfirmRemoveServiceOwner] = useState<{
+    auditKey: string;
+    ownerNorm: string;
+  } | null>(null);
+  const [removingServiceOwnerKey, setRemovingServiceOwnerKey] = useState<string | null>(null);
 
   // Filtros recolhíveis no celular para liberar visão imediata dos KPIs
   const [filtersExpanded, setFiltersExpanded] = useState(false);
@@ -678,6 +685,43 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       }
     },
     [cleaningDuplicateCpfs, isOnline],
+  );
+
+  const handleRemoveServiceOwnerItems = useCallback(
+    async (auditKey: string, ownerNorm: string, ownerLabel: string, itemsToDelete: ServicoSeloItem[]) => {
+      if (itemsToDelete.length === 0 || removingServiceOwnerKey) return;
+      const opKey = `${auditKey}::${ownerNorm}`;
+      setRemovingServiceOwnerKey(opKey);
+      setError("");
+      setPdfFeedback(null);
+      try {
+        const supabase = isOnline ? getSupabaseClient() : null;
+        const res = await deleteOrphanServicos({ supabase, items: itemsToDelete }, db);
+        if (res.failedCount > 0) {
+          setError(
+            res.errors[0] ||
+              "Não foi possível remover os serviços deste titular no Supabase (verifique se você é administrador).",
+          );
+          return;
+        }
+        const removedIds = new Set(
+          itemsToDelete.map((i) => i.id).filter((id): id is string => Boolean(id)),
+        );
+        setAllServicosCache((prev) => prev.filter((s) => !s.id || !removedIds.has(s.id)));
+        setConfirmRemoveServiceOwner(null);
+        setPdfFeedback(
+          `${res.deletedCount} item(ns) de "${ownerLabel}" removido(s). Totais e divergência do selo recalculados.`,
+        );
+        window.setTimeout(() => setPdfFeedback(null), 6000);
+      } catch (err) {
+        setError(
+          err instanceof Error ? err.message : "Falha ao remover serviços do titular duplicado.",
+        );
+      } finally {
+        setRemovingServiceOwnerKey(null);
+      }
+    },
+    [isOnline, removingServiceOwnerKey],
   );
 
   const filterOrcamentoList = useCallback(
@@ -3162,6 +3206,116 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                     Manter só {staleOwnerCleanupByKey.get(item.key)?.keep.proprietario.split(/\s+/).slice(0, 2).join(" ")}
                                   </button>
                                 )}
+                                {serviceOwners.length > 1 && (() => {
+                                  const groups = new Map<
+                                    string,
+                                    {
+                                      ownerNorm: string;
+                                      label: string;
+                                      items: ServicoSeloItem[];
+                                      total: number;
+                                      files: Set<string>;
+                                    }
+                                  >();
+                                  for (const srv of auditServices) {
+                                    const label = String(srv.proprietario || "").trim() || "Sem titular";
+                                    const ownerNorm = normalizeArea(label);
+                                    let grp = groups.get(ownerNorm);
+                                    if (!grp) {
+                                      grp = {
+                                        ownerNorm,
+                                        label,
+                                        items: [],
+                                        total: 0,
+                                        files: new Set<string>(),
+                                      };
+                                      groups.set(ownerNorm, grp);
+                                    }
+                                    grp.items.push(srv);
+                                    const vf = getItemValorFinal(srv);
+                                    if (vf !== null) grp.total = Math.round((grp.total + vf) * 100) / 100;
+                                    const orig = getServicoOrigemInfo(srv);
+                                    if (orig.label) grp.files.add(orig.label);
+                                  }
+                                  if (groups.size <= 1) return null;
+                                  return (
+                                    <div className="mt-1.5 rounded-lg border border-rose-200 bg-rose-50/60 p-2 space-y-1.5">
+                                      <div className="text-[10px] font-bold text-rose-900">
+                                        {groups.size} titulares misturados nos serviços:
+                                      </div>
+                                      {Array.from(groups.values()).map((grp) => {
+                                        const isConfirming =
+                                          confirmRemoveServiceOwner?.auditKey === item.key &&
+                                          confirmRemoveServiceOwner?.ownerNorm === grp.ownerNorm;
+                                        const isRemoving =
+                                          removingServiceOwnerKey === `${item.key}::${grp.ownerNorm}`;
+                                        return (
+                                          <div
+                                            key={grp.ownerNorm}
+                                            className="rounded border border-rose-100 bg-white px-2 py-1 text-[10px] space-y-0.5"
+                                          >
+                                            <div className="font-semibold text-slate-900">
+                                              {grp.label}
+                                            </div>
+                                            <div className="text-slate-600 font-mono-tabular">
+                                              {grp.items.length} itens · {formatCurrencyBRL(grp.total)}
+                                            </div>
+                                            {grp.files.size > 0 && (
+                                              <div className="text-[9px] text-slate-400 break-all">
+                                                {Array.from(grp.files).slice(0, 2).join(" | ")}
+                                              </div>
+                                            )}
+                                            {canManageDeletes && (
+                                              <div className="pt-0.5 flex flex-wrap items-center gap-1.5">
+                                                {isConfirming ? (
+                                                  <>
+                                                    <button
+                                                      type="button"
+                                                      disabled={isRemoving}
+                                                      onClick={() =>
+                                                        void handleRemoveServiceOwnerItems(
+                                                          item.key,
+                                                          grp.ownerNorm,
+                                                          grp.label,
+                                                          grp.items,
+                                                        )
+                                                      }
+                                                      className="px-1.5 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white font-bold disabled:opacity-60"
+                                                    >
+                                                      {isRemoving ? "Removendo..." : `Confirmar excluir ${grp.items.length}`}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      disabled={isRemoving}
+                                                      onClick={() => setConfirmRemoveServiceOwner(null)}
+                                                      className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-600"
+                                                    >
+                                                      Cancelar
+                                                    </button>
+                                                  </>
+                                                ) : (
+                                                  <button
+                                                    type="button"
+                                                    disabled={Boolean(removingServiceOwnerKey)}
+                                                    onClick={() =>
+                                                      setConfirmRemoveServiceOwner({
+                                                        auditKey: item.key,
+                                                        ownerNorm: grp.ownerNorm,
+                                                      })
+                                                    }
+                                                    className="text-rose-700 hover:text-rose-900 font-bold underline"
+                                                  >
+                                                    Remover estes {grp.items.length} itens
+                                                  </button>
+                                                )}
+                                              </div>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                })()}
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
