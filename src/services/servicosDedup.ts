@@ -104,19 +104,27 @@ export async function loadAndAuditDuplicates(params: {
       let pageNumber = 0;
       let includeImportHash = true;
       let includeCodigoSinapi = true;
+      let includePrecoUnitario = true;
       const rawServicos: Record<string, unknown>[] = [];
       while (pageNumber < maxPages) {
-        const cols = includeImportHash
-          ? includeCodigoSinapi
-            ? "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, import_hash, version, updated_at"
-            : "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, import_hash, version, updated_at"
-          : "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, version, updated_at";
+        const baseCols =
+          "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro";
+        const extraCols: string[] = [];
+        if (includeImportHash) extraCols.push("laudo, item_numero");
+        if (includeImportHash && includeCodigoSinapi) extraCols.push("codigo_sinapi");
+        if (includePrecoUnitario) extraCols.push("preco_unitario");
+        if (includeImportHash) extraCols.push("import_hash");
+        const cols = [baseCols, ...extraCols, "version, updated_at"].join(", ");
         const { data, error } = await params.supabase
           .from("servicos_selos")
           .select(cols)
           .order("id", { ascending: true })
           .range(from, from + pageSize - 1);
         if (error) {
+          if (includePrecoUnitario && /preco_unitario/i.test(error.message)) {
+            includePrecoUnitario = false;
+            continue;
+          }
           if (includeCodigoSinapi && /codigo_sinapi/i.test(error.message)) {
             includeCodigoSinapi = false;
             continue;

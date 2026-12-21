@@ -117,29 +117,70 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
     expect(String(composition["M6"]?.v)).toContain("linha(s) idêntica(s) ignorada(s)");
   });
 
-  it("keeps distinct items when laudo, itemNumero, or codigoSinapi differ even with identical amounts", () => {
+  it("applies strict tricotomia (descrição + quantidade + unitário) even when laudo, itemNumero, codigoSinapi, or proprietario differ", () => {
     const summary = summarize([
       service({
         id: "sinapi-a",
+        proprietario: "Titular A",
         laudo: "100",
         itemNumero: "1.1",
         codigoSinapi: "88489",
       }),
       service({
         id: "sinapi-b",
+        proprietario: "Titular B",
         laudo: "100",
         itemNumero: "1.2",
         codigoSinapi: "99999",
       }),
     ]);
 
-    expect(summary.itens).toHaveLength(2);
-    expect(summary.duplicatasIgnoradas).toBe(0);
-    expect(summary.valorOriginalTotal).toBe(200);
+    expect(summary.itens).toHaveLength(1);
+    expect(summary.duplicatasIgnoradas).toBe(1);
+    expect(summary.valorDuplicadoIgnorado).toBe(100);
+    expect(summary.valorOriginalTotal).toBe(100);
 
     const audit = auditSeloOrigemAndDuplicates(summary);
     expect(audit.duplicateExtraCount).toBe(0);
     expect(audit.exactDuplicateExtraCount).toBe(0);
+  });
+
+  it("keeps manual app-added additions and suppressions separate even when matching the same tricotomia", () => {
+    const summary = summarize([
+      service({
+        id: "excel-orig-1",
+        precoUnitario: 20,
+        supressao: 1,
+        logRegistro: "[18/12/2026] Admin: Importado via Excel (servicos.xlsx) | Adição: 0; Supressão: 1",
+      }),
+      service({
+        id: "excel-dup-2",
+        precoUnitario: 20,
+        laudo: "OUTRO",
+        itemNumero: "9.9",
+        codigoSinapi: "11111",
+        logRegistro: "[19/12/2026] Admin: Importado via Excel (outro.xlsx)",
+      }),
+      service({
+        id: "app-manual-add",
+        proprietarioColuna: "APP",
+        colP: { coluna: "P", titulo: "Qtd", valor: "0", valorFormatado: "0" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "0", valorFormatado: "0" },
+        colW: undefined,
+        valorFinal: null,
+        precoUnitario: 20,
+        adicao: 2,
+        supressao: 0,
+        logRegistro: "[20/12/2026] Fiscal: Serviço incluído no app | Adição: 2",
+      }),
+    ]);
+
+    expect(summary.itens).toHaveLength(2);
+    expect(summary.duplicatasIgnoradas).toBe(1);
+    expect(summary.valorOriginalTotal).toBe(100);
+    expect(summary.valorAdicoesTotal).toBe(40);
+    expect(summary.valorSupressoesTotal).toBe(20);
+    expect(summary.valorFinalCalculadoTotal).toBe(120);
   });
 
   it("does not silently discard conflicting non-zero additions or suppressions via Math.max", () => {

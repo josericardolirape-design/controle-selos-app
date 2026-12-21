@@ -2,7 +2,12 @@ import { normalizeArea, normalizeSeal, normalizeText } from "../services/checkli
 import type { AreaItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
 import { locationsAliasMatch, round2, round3 } from "./excelServicosBatch";
-import { getServicoOrigemInfo, isRowAppAdded } from "./servicosFinancials";
+import {
+  buildServicoTricotomiaKey,
+  getServicoOrigemInfo,
+  isRowAppAdded,
+  resolveSafeUnitPrice,
+} from "./servicosFinancials";
 import {
   createCanonicalSealLookupIndex,
   getItemQtdPrevista,
@@ -54,6 +59,7 @@ export interface ServicosDedupPlan {
   reviewRequiredRowsCount: number;
   googleVsExcelCount: number;
   repeatedBatchCount: number;
+  tricotomiaCount?: number;
   normalizationFixesCount: number;
   deleteIds: string[];
   deleteVersions: Record<string, number>;
@@ -96,16 +102,11 @@ export function findPossibleManualServiceDuplicates(params: {
   });
 }
 
-function extractImportFileTag(log: string | undefined): string {
-  const m = String(log || "").match(/Importado via Excel(?:\s*\(([^)]+)\))?/i);
-  return m?.[1]?.trim().toLowerCase() || "";
-}
-
-function extractExplicitImportOccurrence(importHash: string | null | undefined): number | null {
-  const m = String(importHash || "").trim().match(/#(\d+)$/);
-  if (!m) return null;
-  const parsed = Number(m[1]);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+function hasConflictingMeasure(
+  survVal: number,
+  dupVal: number,
+): boolean {
+  return survVal > 0 && dupVal > 0 && Math.abs(survVal - dupVal) > 0.0005;
 }
 
 function scoreSurvivorPriority(
@@ -272,6 +273,7 @@ export function buildServicosDedupPlan(params: {
   const sealSamples: DedupAffectedSealSummary[] = [];
   let googleVsExcelCount = 0;
   let repeatedBatchCount = 0;
+  let tricotomiaCount = 0;
   let normalizationFixesCount = 0;
 
   for (const bucket of sealBuckets.values()) {
@@ -323,14 +325,21 @@ export function buildServicosDedupPlan(params: {
       const dup = activeStateById.get(dupId);
       if (!surv || !dup) return false;
 
-      const dupHasMeasure = dup.adicao !== 0 || dup.supressao !== 0;
-      const survHasMeasure = surv.adicao !== 0 || surv.supressao !== 0;
-      if (dupHasMeasure && survHasMeasure) return false;
+      if (
+        hasConflictingMeasure(surv.adicao, dup.adicao) ||
+        hasConflictingMeasure(surv.supressao, dup.supressao)
+      ) {
+        return false;
+      }
 
-      if (dupHasMeasure && !survHasMeasure) {
+      if (dup.adicao > 0 && surv.adicao === 0) {
         surv.adicao = dup.adicao;
+        if (dup.dataRegistro && !surv.dataRegistro) surv.dataRegistro = dup.dataRegistro;
+        surv.modified = true;
+      }
+      if (dup.supressao > 0 && surv.supressao === 0) {
         surv.supressao = dup.supressao;
-        if (dup.dataRegistro) surv.dataRegistro = dup.dataRegistro;
+        if (dup.dataRegistro && !surv.dataRegistro) surv.dataRegistro = dup.dataRegistro;
         surv.modified = true;
       }
 
@@ -435,85 +444,61 @@ export function buildServicosDedupPlan(params: {
       }
     }
 
-    // 2. Deduplicação por serviço + ocorrência dentro do mesmo selo (ex.: variações de área/poligonal ou reenvio)
+    // 2. Tricotomia estrita dentro do mesmo selo (somente itens de planilha/Excel;
+    //    adições e supressões manuais feitas no PC/celular são preservadas intactas).
     const remainingRows = bucket.rows.filter(
       (r) => r.id && !sealDeletedIds.has(r.id) && !sealReviewIds.has(r.id),
     );
-    const byServiceKey = new Map<string, DedupCandidateRow[]>();
-    for (const r of remainingRows) {
-      const tuple = buildRowServiceMatchTuple(r);
-      if (!tuple.descNorm) continue;
-      const arr = byServiceKey.get(tuple.serviceKey) || [];
-      arr.push(r);
-      byServiceKey.set(tuple.serviceKey, arr);
-    }
-
+    const byTricotomiaKey = new Map<string, DedupCandidateRow[]>();
     const sealSurvivors: DedupCandidateRow[] = [];
+
     for (const r of remainingRows) {
-      if (!buildRowServiceMatchTuple(r).descNorm) sealSurvivors.push(r);
+      if (isRowAppAdded(r)) {
+        sealSurvivors.push(r);
+        continue;
+      }
+      const descNorm = normalizeArea(r.colO?.valorFormatado || "");
+      if (!descNorm) {
+        sealSurvivors.push(r);
+        continue;
+      }
+      const qtdOriginal = Math.max(0, round3(getItemQtdPrevista(r)));
+      const unitPrice = resolveSafeUnitPrice(r);
+      const tricotomiaKey = buildServicoTricotomiaKey({
+        sealKey: bucket.key,
+        descricao: r.colO?.valorFormatado || "",
+        quantidade: qtdOriginal,
+        unitPrice,
+        valorOriginal: getItemValorFinal(r),
+      });
+      const arr = byTricotomiaKey.get(tricotomiaKey) || [];
+      arr.push(r);
+      byTricotomiaKey.set(tricotomiaKey, arr);
     }
 
-    for (const groupRows of byServiceKey.values()) {
+    for (const groupRows of byTricotomiaKey.values()) {
       if (groupRows.length <= 1) {
         sealSurvivors.push(...groupRows);
         continue;
       }
 
-      // Agrupa por slot de ocorrência dentro de cada lote/origem para não apagar duplicações legítimas do mesmo arquivo
-      const bucketCounters = new Map<string, number>();
-      const rowsBySlot = new Map<number, DedupCandidateRow[]>();
-
-      const sortedInput = [...groupRows].sort((a, b) =>
-        String(a.updated_at || "").localeCompare(String(b.updated_at || "")) ||
-        String(a.id || "").localeCompare(String(b.id || "")),
+      const ordered = [...groupRows].sort((a, b) =>
+        compareCandidatesForSurvivor(a, b, bucket.localizacao, bucket.poligonal),
       );
-
-      for (const r of sortedInput) {
-        const origin = getServicoOrigemInfo(r);
-        const explicitOcc = extractExplicitImportOccurrence(r.importHash);
-        let slot: number;
-        if (explicitOcc !== null) {
-          slot = explicitOcc;
+      const survivor = ordered[0];
+      sealSurvivors.push(survivor);
+      for (let i = 1; i < ordered.length; i += 1) {
+        const dup = ordered[i];
+        if (!dup.id || !survivor.id) continue;
+        if (absorbDuplicateOntoSurvivor(survivor.id, dup.id)) {
+          sealDeletedIds.add(dup.id);
+          deleteIdSet.add(dup.id);
+          deleteVersions[dup.id] = Number(dup.version ?? 1);
+          sealRepeatedBatch += 1;
+          repeatedBatchCount += 1;
+          tricotomiaCount += 1;
         } else {
-          const updatedMs = r.updated_at ? Date.parse(r.updated_at) : NaN;
-          const timeBucket = Number.isFinite(updatedMs) ? Math.floor(updatedMs / 5000) : 0;
-          const batchKey = [
-            origin.kind,
-            normalizeArea(r.localizacaoTratada || ""),
-            normalizeText(r.poligonalTratada || ""),
-            extractImportFileTag(r.logRegistro),
-            String(timeBucket),
-          ].join("::");
-          slot = (bucketCounters.get(batchKey) ?? 0) + 1;
-          bucketCounters.set(batchKey, slot);
-        }
-        const slotList = rowsBySlot.get(slot) || [];
-        slotList.push(r);
-        rowsBySlot.set(slot, slotList);
-      }
-
-      for (const slotRows of rowsBySlot.values()) {
-        if (slotRows.length <= 1) {
-          sealSurvivors.push(...slotRows);
-          continue;
-        }
-        const ordered = [...slotRows].sort((a, b) =>
-          compareCandidatesForSurvivor(a, b, bucket.localizacao, bucket.poligonal),
-        );
-        const survivor = ordered[0];
-        sealSurvivors.push(survivor);
-        for (let i = 1; i < ordered.length; i += 1) {
-          const dup = ordered[i];
-          if (!dup.id || !survivor.id) continue;
-          if (absorbDuplicateOntoSurvivor(survivor.id, dup.id)) {
-            sealDeletedIds.add(dup.id);
-            deleteIdSet.add(dup.id);
-            deleteVersions[dup.id] = Number(dup.version ?? 1);
-            sealRepeatedBatch += 1;
-            repeatedBatchCount += 1;
-          } else {
-            sealReviewIds.add(dup.id);
-          }
+          sealReviewIds.add(dup.id);
         }
       }
     }
@@ -645,6 +630,7 @@ export function buildServicosDedupPlan(params: {
     deleteVersions,
     googleVsExcelCount,
     repeatedBatchCount,
+    tricotomiaCount,
     normalizationFixesCount,
     deleteIds,
     survivorPatches,

@@ -74,6 +74,9 @@ export interface ExistingServicoFingerprintSource {
   col_p_valor?: string | null;
   col_q_titulo?: string | null;
   col_q_valor?: string | null;
+  col_w_valor?: string | null;
+  valor_final?: number | null;
+  preco_unitario?: number | null;
   adicao?: number | null;
   supressao?: number | null;
   data_registro?: string | null;
@@ -549,6 +552,65 @@ function extractQuantityFromExistingSource(row: ExistingServicoFingerprintSource
   return qNum;
 }
 
+function extractUnitPriceFromExistingSource(
+  row: ExistingServicoFingerprintSource,
+): number | null {
+  if (
+    typeof row.preco_unitario === "number" &&
+    Number.isFinite(row.preco_unitario) &&
+    row.preco_unitario > 0
+  ) {
+    return round2(row.preco_unitario);
+  }
+  const qTitle = normalizeArea(row.col_q_titulo || "");
+  const pTitle = normalizeArea(row.col_p_titulo || "");
+  const qIsQuantity = qTitle.includes("quant") || qTitle.includes("qtd");
+  const pIsUnit = pTitle.includes("unid");
+  const qNum = parseFlexibleExcelNumber(row.col_q_valor) ?? parseMoneyValue(row.col_q_valor);
+  const pNum = pIsUnit
+    ? null
+    : (parseFlexibleExcelNumber(row.col_p_valor) ?? parseMoneyValue(row.col_p_valor));
+
+  if (!qIsQuantity && pNum !== null && pNum > 0 && qNum !== null && qNum > 0) {
+    return round2(qNum / pNum);
+  }
+
+  const qtd = extractQuantityFromExistingSource(row);
+  const vfRaw =
+    typeof row.valor_final === "number" && Number.isFinite(row.valor_final)
+      ? row.valor_final
+      : parseFlexibleExcelNumber(row.col_w_valor) ?? parseMoneyValue(row.col_w_valor);
+  if (qtd !== null && qtd > 0 && vfRaw !== null && vfRaw > 0) {
+    return round2(vfRaw / qtd);
+  }
+  return null;
+}
+
+export function buildExcelTricotomiaKey(
+  params: {
+    localizacao: string;
+    poligonal: string;
+    selo: string;
+    servico: string;
+    quantidade: number;
+    precoUnitario: number | null;
+  },
+  knownAreaNames?: string[],
+): string | null {
+  const descNorm = normalizeArea(params.servico);
+  if (!descNorm) return null;
+  if (params.precoUnitario === null || !Number.isFinite(params.precoUnitario) || params.precoUnitario <= 0) {
+    return null;
+  }
+  const sealKey = buildExcelSealMatchKey(
+    params.localizacao,
+    params.poligonal,
+    params.selo,
+    knownAreaNames,
+  );
+  return `${sealKey}|${descNorm}|${round3(params.quantidade).toFixed(3)}|${round2(params.precoUnitario).toFixed(2)}`;
+}
+
 export function extractBaseKeyFromExistingRow(
   row: ExistingServicoFingerprintSource,
   knownAreaNames?: string[],
@@ -924,6 +986,7 @@ export function classifyBatchDuplicates(
   const existingLegacyBaseCounts = new Map<string, number>();
   const existingQtyByKey = new Map<string, number[]>();
   const existingHashes = new Set<string>();
+  const existingTricotomiaKeys = new Set<string>();
 
   const pushQty = (key: string, qty: number | null) => {
     if (qty === null || !Number.isFinite(qty)) return;
@@ -977,6 +1040,25 @@ export function classifyBatchDuplicates(
     const hasItem = normalizeText(String(row.item_numero || "")) !== "";
     const hasSinapi = normalizeText(String(row.codigo_sinapi || "")) !== "";
     const existingQty = extractQuantityFromExistingSource(row);
+    const existingUnitPrice = extractUnitPriceFromExistingSource(row);
+
+    if (!isAppAddedSource(row) && existingQty !== null && existingUnitPrice !== null) {
+      const seloMerged =
+        String(row.selo_concatenado || "").trim() ||
+        `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
+      const triKey = buildExcelTricotomiaKey(
+        {
+          localizacao: String(row.localizacao_tratada || ""),
+          poligonal: String(row.poligonal_tratada || ""),
+          selo: seloMerged,
+          servico: String(row.col_o_valor || ""),
+          quantidade: existingQty,
+          precoUnitario: existingUnitPrice,
+        },
+        knownAreaNames,
+      );
+      if (triKey) existingTricotomiaKeys.add(triKey);
+    }
 
     if (hasLaudo || hasItem || hasSinapi) {
       const identityKey = extractExtendedIdentityKeyFromExistingRow(row, knownAreaNames);
@@ -999,6 +1081,7 @@ export function classifyBatchDuplicates(
 
   // Rastreia chaves já processadas em arquivos anteriores dentro do mesmo lote
   const seenFileLocalByFile = new Set<string>();
+  const seenTricotomiaInBatch = new Set<string>();
   const fileCounterMap = new Map<string, Map<string, number>>();
   const fileNoSinapiCounterMap = new Map<string, Map<string, number>>();
   const fileBaseCounterMap = new Map<string, Map<string, number>>();
@@ -1069,6 +1152,18 @@ export function classifyBatchDuplicates(
     const existingLegacyBaseCount = existingLegacyBaseCounts.get(effectiveBaseKey) ?? 0;
 
     const candidateHash = `${effectiveIdentityKey}#${occInFile}`;
+    const tricotomiaKey = buildExcelTricotomiaKey(
+      {
+        localizacao: row.localizacaoTratada,
+        poligonal: row.poligonalTratada,
+        selo: row.seloConcatenado,
+        servico: row.servico,
+        quantidade: row.quantidade,
+        precoUnitario: row.precoUnitario > 0 ? row.precoUnitario : null,
+      },
+      knownAreaNames,
+    );
+    const matchedByTricotomiaDb = Boolean(tricotomiaKey && existingTricotomiaKeys.has(tricotomiaKey));
     const matchedByIdentity = occInFile <= existingIdentityCount;
     const matchedByNoSinapi = effectiveNoSinapiKey !== "" && occInNoSinapi <= existingNoSinapiCount;
     const matchedByLegacyBase = occInBase <= existingLegacyBaseCount;
@@ -1076,7 +1171,13 @@ export function classifyBatchDuplicates(
       existingHashes.has(candidateHash) ||
       Boolean(row.importHash && existingHashes.has(row.importHash));
 
-    if (matchedByHash || matchedByIdentity || matchedByNoSinapi || matchedByLegacyBase) {
+    if (
+      matchedByTricotomiaDb ||
+      matchedByHash ||
+      matchedByIdentity ||
+      matchedByNoSinapi ||
+      matchedByLegacyBase
+    ) {
       const incomingQty = round3(row.quantidade);
       const qtyPool = matchedByIdentity
         ? existingQtyByKey.get(effectiveIdentityKey)
@@ -1087,8 +1188,9 @@ export function classifyBatchDuplicates(
             : existingQtyByKey.get(effectiveIdentityKey) ||
               existingQtyByKey.get(effectiveBaseKey);
       const differingQty = qtyPool?.find((q) => Math.abs(q - incomingQty) > 0.0005);
-      const duplicateReason =
-        differingQty !== undefined
+      const duplicateReason = matchedByTricotomiaDb
+        ? "Tricotomia já ativa no mesmo selo (descrição, quantidade e valor unitário iguais)."
+        : differingQty !== undefined
           ? `Serviço já ativo com quantidade diferente (${formatNumberBR(differingQty, 3)} vs ${formatNumberBR(incomingQty, 3)}). Ative a substituição de Excel anterior para atualizar sem acumular.`
           : "Já ativo no aplicativo/Supabase";
 
@@ -1105,14 +1207,20 @@ export function classifyBatchDuplicates(
       continue;
     }
 
-    if (seenFileLocalByFile.has(candidateHash)) {
+    if (
+      seenFileLocalByFile.has(candidateHash) ||
+      Boolean(tricotomiaKey && seenTricotomiaInBatch.has(tricotomiaKey))
+    ) {
       const updated: ExcelParsedServicoRow = {
         ...row,
         baseKey: effectiveBaseKey,
         fileOccurrenceIndex: occInFile,
         importHash: candidateHash,
         duplicateStatus: "duplicado_lote",
-        duplicateReason: "Arquivo/serviço repetido neste upload",
+        duplicateReason:
+          tricotomiaKey && seenTricotomiaInBatch.has(tricotomiaKey)
+            ? "Tricotomia duplicada neste envio (mesmo selo, descrição, quantidade e valor unitário)"
+            : "Arquivo/serviço repetido neste upload",
       };
       classified.push(updated);
       duplicadosLote.push(updated);
@@ -1120,6 +1228,7 @@ export function classifyBatchDuplicates(
     }
 
     seenFileLocalByFile.add(candidateHash);
+    if (tricotomiaKey) seenTricotomiaInBatch.add(tricotomiaKey);
     const updated: ExcelParsedServicoRow = {
       ...row,
       baseKey: effectiveBaseKey,

@@ -105,11 +105,13 @@ export async function loadExistingActiveFingerprints(
       let includeImportHash = true;
       let includeExtendedMeta = true;
       let includeCodigoSinapi = true;
+      let includeUnitPriceCols = true;
 
       while (true) {
         const selectParts = [
           "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro",
         ];
+        if (includeUnitPriceCols) selectParts.push("col_w_valor, valor_final, preco_unitario");
         if (includeExtendedMeta) selectParts.push("laudo, item_numero");
         if (includeCodigoSinapi) selectParts.push("codigo_sinapi");
         if (includeImportHash) selectParts.push("import_hash");
@@ -121,6 +123,10 @@ export async function loadExistingActiveFingerprints(
           .range(from, from + pageSize - 1);
 
         if (error) {
+          if (includeUnitPriceCols && /preco_unitario|valor_final|col_w_valor/i.test(error.message)) {
+            includeUnitPriceCols = false;
+            continue;
+          }
           if (includeCodigoSinapi && /codigo_sinapi/i.test(error.message)) {
             includeCodigoSinapi = false;
             continue;
@@ -193,6 +199,9 @@ export async function loadExistingActiveFingerprints(
         col_p_valor: local.colP?.valorFormatado || "",
         col_q_titulo: local.colQ?.titulo || "",
         col_q_valor: local.colQ?.valorFormatado || "",
+        col_w_valor: local.colW?.valorFormatado || "",
+        valor_final: local.valorFinal ?? null,
+        preco_unitario: local.precoUnitario ?? null,
         adicao: local.adicao ?? 0,
         supressao: local.supressao ?? 0,
         data_registro: local.dataRegistro || "",

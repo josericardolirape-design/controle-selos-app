@@ -682,20 +682,33 @@ describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
     expect(blocked.duplicadosBanco).toHaveLength(1);
     expect(blocked.duplicadosBanco[0].duplicateReason).toMatch(/quantidade diferente/i);
 
-    // Dois itens legítimos com a mesma descrição mas itemNumero/SINAPI diferentes permanecem separados
-    const secondDistinctItem: ExcelParsedServicoRow = {
+    // Pela regra de tricotomia (mesmo selo + descrição + quantidade + unitário),
+    // uma das linhas repetidas no lote é descartada mesmo com item/SINAPI diferentes.
+    const secondSameTricotomia: ExcelParsedServicoRow = {
       ...revisedQty12,
       sourceRow: 3,
       itemNumero: "1.2",
       codigoSinapi: "99999",
     };
-    const distinctInBatch = classifyBatchDuplicates([revisedQty12, secondDistinctItem], [], {
-      knownAreaNames: knownAreas,
-    });
-    expect(distinctInBatch.novos).toHaveLength(2);
-    expect(distinctInBatch.duplicadosLote).toHaveLength(0);
+    const sameTricotomiaInBatch = classifyBatchDuplicates(
+      [revisedQty12, secondSameTricotomia],
+      [],
+      { knownAreaNames: knownAreas },
+    );
+    expect(sameTricotomiaInBatch.novos).toHaveLength(1);
+    expect(sameTricotomiaInBatch.duplicadosLote).toHaveLength(1);
 
-    // buildServicosDedupPlan também preserva itens com laudo/item diferentes
+    // Quando quantidade ou valor unitário mudam, ambos os itens são mantidos
+    const distinctQtyInBatch = classifyBatchDuplicates(
+      [revisedQty12, { ...secondSameTricotomia, quantidade: 15, valorTotal: 1500, saldo: 15, valorFinal: 1500 }],
+      [],
+      { knownAreaNames: knownAreas },
+    );
+    expect(distinctQtyInBatch.novos).toHaveLength(2);
+    expect(distinctQtyInBatch.duplicadosLote).toHaveLength(0);
+
+    // buildServicosDedupPlan aplica tricotomia e descarta 1 duplicado de planilha,
+    // preservando adições/supressões manuais feitas no app (PC/celular).
     const dedupPlan = buildServicosDedupPlan({
       servicos: [
         makeServicoRow({
@@ -714,11 +727,22 @@ describe("Auditoria e plano de deduplicação (buildServicosDedupPlan)", () => {
           itemNumero: "1.2",
           codigoSinapi: "99999",
         }),
+        makeServicoRow({
+          id: "app-manual-1",
+          proprietarioColuna: "APP",
+          desc: "Pintura acrílica",
+          qtd: 0,
+          valorFinal: null,
+          adicao: 2,
+          logRegistro: "20/12/2026 | Fiscal | Serviço incluído no app | Adição: 2",
+        }),
       ],
       areas,
       selosReferencia: selos,
     });
-    expect(dedupPlan.duplicateRowsToDelete).toBe(0);
+    expect(dedupPlan.duplicateRowsToDelete).toBe(1);
+    expect(dedupPlan.tricotomiaCount).toBe(1);
+    expect(dedupPlan.deleteIds).not.toContain("app-manual-1");
   });
 
   it("não exclui registros antigos quando o upsert falha durante a substituição Excel e reutiliza o ID no mesmo hash", async () => {

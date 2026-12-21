@@ -651,6 +651,22 @@ export interface ConsolidatedSeloServiceRow {
   valueIgnored: number;
 }
 
+export function buildServicoTricotomiaKey(params: {
+  sealKey: string;
+  descricao: string;
+  quantidade: number;
+  unitPrice: number | null;
+  valorOriginal?: number | null;
+}): string {
+  const descNorm = normalizeArea(params.descricao);
+  const qtdFixed = round3(params.quantidade).toFixed(3);
+  const unitFixed =
+    params.unitPrice !== null && Number.isFinite(params.unitPrice)
+      ? round2(params.unitPrice).toFixed(2)
+      : `no-unit:${round2(Number(params.valorOriginal ?? 0)).toFixed(2)}`;
+  return `${params.sealKey}\u0001${descNorm}\u0001${qtdFixed}\u0001${unitFixed}`;
+}
+
 function findDuplicateServiceRows(
   servicos: ServicoSeloItem[],
   sealIndex: ReturnType<typeof createCanonicalSealLookupIndex>,
@@ -661,50 +677,38 @@ function findDuplicateServiceRows(
     row: ServicoSeloItem;
     fin: RowFinancialBreakdown;
     sealKey: string;
-    tipoNorm: string;
     description: string;
-    unitNorm: string;
-    qtdRounded: string;
-    unitPriceKey: string;
-    valOrigRounded: string;
+    tricotomiaKey: string;
   };
-  const groups = new Map<string, IndexedEntry[]>();
-  const evaluated: IndexedEntry[] = [];
+  const tricotomiaGroups = new Map<string, IndexedEntry[]>();
 
   servicos.forEach((row, index) => {
+    // Adições e supressões manuais feitas no app (PC/celular) são tratamentos
+    // distintos e nunca são descartadas pela regra de tricotomia do Excel/Sheets.
     if (row._conflict || isRowAppAdded(row)) return;
     const description = normalizeArea(row.colO?.valorFormatado || "");
     if (!description) return;
 
     const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
     const sealKey = resolveCanonicalServicoSeal(row, sealIndex).key;
-    const tipoNorm = normalizeArea(row.colM?.valorFormatado || "");
-    const unitNorm = normalizeArea(fin.unidadeLabel);
-    const qtdRounded = String(round3(fin.qtdOriginal));
-    const unitPriceKey = fin.unitPrice === null ? "" : String(round4(fin.unitPrice));
-    const valOrigRounded = String(round2(fin.valorOriginal));
-    const identitySuffix = buildServicoIdentitySuffix({
-      laudo: row.laudo,
-      itemNumero: row.itemNumero,
-      codigoSinapi: row.codigoSinapi,
+    const tricotomiaKey = buildServicoTricotomiaKey({
+      sealKey,
+      descricao: row.colO?.valorFormatado || "",
+      quantidade: fin.qtdOriginal,
+      unitPrice: fin.unitPrice,
+      valorOriginal: fin.valorOriginal,
     });
     const entry: IndexedEntry = {
       index,
       row,
       fin,
       sealKey,
-      tipoNorm,
       description,
-      unitNorm,
-      qtdRounded,
-      unitPriceKey,
-      valOrigRounded,
+      tricotomiaKey,
     };
-    evaluated.push(entry);
-    const key = `${sealKey}\u0001${normalizeArea(row.proprietario || "")}\u0001${tipoNorm}\u0001${description}\u0001${identitySuffix}\u0001${unitNorm}\u0001${qtdRounded}\u0001${unitPriceKey}\u0001${valOrigRounded}`;
-    const group = groups.get(key);
+    const group = tricotomiaGroups.get(tricotomiaKey);
     if (group) group.push(entry);
-    else groups.set(key, [entry]);
+    else tricotomiaGroups.set(tricotomiaKey, [entry]);
   });
 
   const duplicateIndexes = new Set<number>();
@@ -720,7 +724,6 @@ function findDuplicateServiceRows(
 
   const consolidateCluster = (
     cluster: Array<{ index: number; row: ServicoSeloItem; fin: RowFinancialBreakdown }>,
-    preferPopulatedMetadata: boolean,
   ) => {
     if (cluster.length < 2) return;
 
@@ -730,20 +733,16 @@ function findDuplicateServiceRows(
       const aEdited = a.fin.adicao > 0 || a.fin.supressao > 0;
       const bEdited = b.fin.adicao > 0 || b.fin.supressao > 0;
       if (aEdited !== bEdited) return aEdited ? -1 : 1;
-      if (preferPopulatedMetadata) {
-        const aHasMeta = hasAnyIdentityMetadata(a.row);
-        const bHasMeta = hasAnyIdentityMetadata(b.row);
-        if (aHasMeta !== bHasMeta) return aHasMeta ? -1 : 1;
-      }
+      const aHasMeta = hasAnyIdentityMetadata(a.row);
+      const bHasMeta = hasAnyIdentityMetadata(b.row);
+      if (aHasMeta !== bHasMeta) return aHasMeta ? -1 : 1;
       if (Boolean(a.row._pending) !== Boolean(b.row._pending)) {
         return a.row._pending ? -1 : 1;
       }
       const aOrigin = getServicoOrigemInfo(a.row).kind;
       const bOrigin = getServicoOrigemInfo(b.row).kind;
       if (aOrigin !== bOrigin) {
-        const rank = preferPopulatedMetadata
-          ? { excel: 0, planilha: 1, app: 2 }
-          : { planilha: 0, excel: 1, app: 2 };
+        const rank = { excel: 0, planilha: 1, app: 2 };
         return rank[aOrigin] - rank[bOrigin];
       }
       const timestampDiff = latestExcelTimestamp(b.row) - latestExcelTimestamp(a.row);
@@ -764,8 +763,8 @@ function findDuplicateServiceRows(
         candidate.fin.supressao > 0 &&
         mergedSupressao > 0 &&
         Math.abs(candidate.fin.supressao - mergedSupressao) > 0.0005;
-      // Não descarta edições independentes conflitantes com Math.max:
-      // linhas com adições ou supressões não-zero divergentes permanecem separadas para revisão.
+      // Não descarta medições manuais divergentes: linhas com adições ou
+      // supressões não-zero diferentes permanecem separadas para revisão.
       if (adicaoConflict || supressaoConflict) {
         continue;
       }
@@ -813,56 +812,11 @@ function findDuplicateServiceRows(
     absorbed.forEach(({ index }) => duplicateIndexes.add(index));
   };
 
-  // Passagem 1: correspondência estrita (inclui proprietário e laudo/item/SINAPI).
-  for (const group of groups.values()) {
-    consolidateCluster(group, false);
-  }
-
-  // Passagem 2: concilia linhas legadas sem metadados (ex.: Planilha Google antiga ou Excel pré-SINAPI)
-  // reutilizando os campos já calculados na Passagem 1 (sem recomputar milhares de regexes).
-  const crossOriginBuckets = new Map<string, IndexedEntry[]>();
-  for (const entry of evaluated) {
-    if (duplicateIndexes.has(entry.index)) continue;
-    const updatedRow = consolidatedRows.get(entry.index);
-    const effective =
-      updatedRow && updatedRow !== entry.row
-        ? {
-            ...entry,
-            row: updatedRow,
-            fin: computeRowFinancialBreakdown(updatedRow, catalogoUnitPriceMap),
-          }
-        : entry;
-    const looseKey = `${effective.sealKey}\u0001${effective.tipoNorm}\u0001${effective.description}\u0001${effective.unitNorm}\u0001${effective.qtdRounded}\u0001${effective.unitPriceKey}\u0001${effective.valOrigRounded}`;
-    const list = crossOriginBuckets.get(looseKey);
-    if (list) list.push(effective);
-    else crossOriginBuckets.set(looseKey, [effective]);
-  }
-
-  for (const bucket of crossOriginBuckets.values()) {
-    if (bucket.length < 2) continue;
-    const populated = bucket.filter((entry) => hasAnyIdentityMetadata(entry.row));
-    const blank = bucket.filter((entry) => !hasAnyIdentityMetadata(entry.row));
-    // Só concilia automaticamente quando há linhas sem metadados e linhas com metadados preenchidos
-    // (ou origens mistas planilha × excel), preservando linhas distintas com metadados próprios.
-    if (populated.length > 0 && blank.length > 0) {
-      const pairCount = Math.min(populated.length, blank.length);
-      for (let i = 0; i < pairCount; i += 1) {
-        consolidateCluster([populated[i], blank[i]], true);
-      }
-      continue;
-    }
-    const planilhaRows = bucket.filter(
-      (entry) => getServicoOrigemInfo(entry.row).kind === "planilha",
-    );
-    const excelRows = bucket.filter(
-      (entry) => getServicoOrigemInfo(entry.row).kind === "excel",
-    );
-    if (planilhaRows.length > 0 && excelRows.length > 0) {
-      const pairCount = Math.min(planilhaRows.length, excelRows.length);
-      for (let i = 0; i < pairCount; i += 1) {
-        consolidateCluster([excelRows[i], planilhaRows[i]], true);
-      }
-    }
+  // Tricotomia estrita dentro do mesmo selo:
+  // mesma descrição + mesma quantidade + mesmo valor unitário (ignorando
+  // diferenças de proprietário, laudo, item, SINAPI, tipo, unidade ou arquivo).
+  for (const group of tricotomiaGroups.values()) {
+    consolidateCluster(group);
   }
 
   return { duplicateIndexes, duplicateInfoByIndex, consolidatedRows };
