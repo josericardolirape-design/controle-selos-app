@@ -592,13 +592,7 @@ export function computeRowFinancialBreakdown(
   let valorFinalCalculado: number;
   if (isUneditedExcelImport && vf !== null) {
     valorFinalCalculado = vf;
-  } else if (
-    !isAppAdded &&
-    adicao === 0 &&
-    supressao === 0 &&
-    vf !== null &&
-    (qIsQuantity || Math.abs(vf - valorOriginal) < 0.05)
-  ) {
+  } else if (!isAppAdded && adicao === 0 && supressao === 0 && vf !== null) {
     valorFinalCalculado = vf;
   } else if (unitPrice !== null && unitPrice > 0) {
     valorFinalCalculado = Math.max(0, round2(valorOriginal + valorAdicao - valorSupressao));

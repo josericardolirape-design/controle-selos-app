@@ -3055,7 +3055,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                           <th className="py-2.5 px-3">Selo</th>
                           <th className="py-2.5 px-3">Localização / Poligonal</th>
                           <th className="py-2.5 px-3">Titular / CPF</th>
-                          <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
+                          <th className="py-2.5 px-3 text-right">Valor final (composição)</th>
                           <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
                           <th className="py-2.5 px-3 text-right">% do teto</th>
                           {onInspectSeloServicos && (
@@ -3322,6 +3322,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
+                                {item.divergenciaColW && item.valorColWTotal !== undefined && (
+                                  <div className="mt-1 text-[10px] font-medium leading-tight text-slate-500">
+                                    Planilha (Col. W): {formatCurrencyBRL(item.valorColWTotal)}
+                                  </div>
+                                )}
                                 {item.origensMixtas && item.origensResumo && (
                                   <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
                                     {item.origensResumo}

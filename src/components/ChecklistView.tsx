@@ -2170,7 +2170,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                     </span>
                                     {orcAudit && (
                                       <span
-                                        title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
+                                        title={`Valor final (composição): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
                                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
                                           orcAudit.isAcima
                                             ? "border-rose-200 bg-rose-50 text-rose-800"
@@ -2451,7 +2451,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                                     </span>
                                     {orcAudit && (
                                       <span
-                                        title={`Valor final (Col. W): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
+                                        title={`Valor final (composição): ${formatCurrencyBRL(orcAudit.valorFinalTotal)} · Teto: ${formatCurrencyBRL(orcAudit.teto)}`}
                                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-bold ${
                                           orcAudit.isAcima
                                             ? "border-rose-200 bg-rose-50 text-rose-800"
@@ -2867,7 +2867,7 @@ export const ChecklistView: React.FC<ChecklistViewProps> = ({
                         : "Conforme (dentro do teto orçamentário)"}
                     </div>
                     <div className="font-mono-tabular text-[11px] opacity-90">
-                      Valor final (Col. W): {formatCurrencyBRL(modalAudit.valorFinalTotal)} · Teto:{" "}
+                      Valor final (composição): {formatCurrencyBRL(modalAudit.valorFinalTotal)} · Teto:{" "}
                       {formatCurrencyBRL(budgetCeiling)}
                     </div>
                   </div>

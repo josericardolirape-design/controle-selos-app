@@ -187,4 +187,57 @@ describe("budget ceiling audit accuracy", () => {
     expect(at15000.saldoLiquido).toBe(-1000);
     expect(at15000.projetoEstourou).toBe(true);
   });
+
+  it("matches analytical composition total across Checklist/Teto even with manual additions, suppressions and app-added rows", async () => {
+    const { buildSelosFinancialSummaries } = await import("../utils/servicosFinancials");
+    const servicos: ServicoSeloItem[] = [
+      {
+        ...service("orig-1", "REBOCO", 1000),
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+        precoUnitario: 100,
+        adicao: 2, // +200
+        supressao: 0,
+        logRegistro: "[18/12/2026] Admin: Importado via Excel (OS.xlsx)\n20/12/2026 10:00 | User | Adição: 2 | Supressão: 0",
+      },
+      {
+        ...service("orig-2", "PINTURA", 500),
+        colQ: { coluna: "Q", titulo: "Quantidade", valor: 5, valorFormatado: "5" },
+        precoUnitario: 100,
+        adicao: 0,
+        supressao: 1, // -100
+        logRegistro: "[18/12/2026] Admin: Importado via Excel (OS.xlsx)\n20/12/2026 10:05 | User | Adição: 0 | Supressão: 1",
+      },
+      {
+        ...service("app-extra", "PINTURA", 0),
+        proprietarioColuna: "APP",
+        colP: { coluna: "P", titulo: "Qtd", valor: "0", valorFormatado: "0" },
+        colQ: { coluna: "Q", titulo: "Total", valor: "0", valorFormatado: "0" },
+        colW: undefined,
+        valorFinal: null,
+        precoUnitario: undefined,
+        adicao: 3, // usa unitário R$ 100 do mesmo selo => +300
+        supressao: 0,
+        logRegistro: "21/12/2026 09:00 | User | Serviço incluído no app | Adição: 3 | Supressão: 0",
+      },
+    ];
+
+    const tetoResumo = computeSelosOrcamentoResumo({
+      servicos,
+      selos: [seal],
+      areas: [area],
+    });
+    const composicao = buildSelosFinancialSummaries({
+      servicos,
+      selosReferencia: [seal],
+      areas: [area],
+    });
+
+    expect(tetoResumo.todosAuditados).toHaveLength(1);
+    expect(composicao).toHaveLength(1);
+    // Original 1500 + adição 200 - supressão 100 + item APP 300 = 1900 (Col. W bruta ainda estava 1500)
+    expect(composicao[0].valorFinalCalculadoTotal).toBe(1900);
+    expect(tetoResumo.todosAuditados[0].valorFinalTotal).toBe(1900);
+    expect(tetoResumo.todosAuditados[0].valorColWTotal).toBe(1500);
+    expect(tetoResumo.todosAuditados[0].divergenciaColW).toBe(true);
+  });
 });

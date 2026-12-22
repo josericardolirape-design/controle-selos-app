@@ -13,9 +13,13 @@ import type {
 } from "../types/checklist";
 import { resolveAreaByLocationName } from "./areaResolution";
 import {
+  type CatalogoUnitPriceMap,
+  buildCatalogoUnitPriceMap,
   computeRowFinancialBreakdown,
   consolidateSeloServiceRows,
   getServicoOrigemInfo,
+  isRowAppAdded,
+  resolveSafeUnitPrice,
 } from "./servicosFinancials";
 
 export { resolveAreaByLocationName } from "./areaResolution";
@@ -63,6 +67,8 @@ export interface SeloOrcamentoAuditado {
   duplicatasIgnoradas?: number;
   valorDuplicadoIgnorado?: number;
   valorCalculadoTotal?: number;
+  valorColWTotal?: number;
+  divergenciaColW?: boolean;
   planilhaCount?: number;
   excelCount?: number;
   qtdArquivosExcel?: number;
@@ -106,6 +112,7 @@ export function computeSelosOrcamentoResumo(params: {
   construtora?: string;
   localizacao?: string;
   teto?: number;
+  catalogoUnitPriceMap?: CatalogoUnitPriceMap;
 }): SelosOrcamentoResumo {
   const tetoValor =
     typeof params.teto === "number" && Number.isFinite(params.teto) && params.teto > 0
@@ -179,6 +186,8 @@ export function computeSelosOrcamentoResumo(params: {
       status: "em_andamento" | "finalizado" | null;
       valorFinalTotal: number;
       valorCalculadoTotal: number;
+      valorColWTotal: number;
+      hasValorColW: boolean;
       hasValorFinal: boolean;
       qtdItens: number;
       duplicatasIgnoradas: number;
@@ -190,11 +199,27 @@ export function computeSelosOrcamentoResumo(params: {
     }
   >();
 
+  const effectiveCatalogoMap =
+    params.catalogoUnitPriceMap ?? buildCatalogoUnitPriceMap([], params.servicos);
+
   const consolidatedServices = consolidateSeloServiceRows({
     servicos: params.servicos,
     areas: params.areas,
     selosReferencia: params.selos,
+    catalogoUnitPriceMap: effectiveCatalogoMap,
   });
+
+  type ResolvedConsolidatedEntry = {
+    consolidated: (typeof consolidatedServices)[number];
+    key: string;
+    resolvedLoc: string;
+    polyRaw: string;
+    seloRaw: string;
+    comp: string;
+    matchedSelo: SeloItem | null;
+  };
+  const resolvedEntries: ResolvedConsolidatedEntry[] = [];
+  const sameSealUnitMaps = new Map<string, CatalogoUnitPriceMap>();
 
   for (const consolidated of consolidatedServices) {
     const { item } = consolidated;
@@ -283,6 +308,42 @@ export function computeSelosOrcamentoResumo(params: {
     if (targetLoc && resolvedLocKey !== targetLoc) continue;
 
     const key = `${resolvedLocKey}::${canonicalPolyCore}::${canonicalSealKey}`;
+    resolvedEntries.push({
+      consolidated,
+      key,
+      resolvedLoc,
+      polyRaw,
+      seloRaw,
+      comp,
+      matchedSelo,
+    });
+
+    if (!isRowAppAdded(item)) {
+      const descNorm = normalizeArea(item.colO?.valorFormatado || "");
+      if (descNorm) {
+        const ownUnit = resolveSafeUnitPrice(item);
+        if (ownUnit !== null && ownUnit > 0) {
+          let sealMap = sameSealUnitMaps.get(key);
+          if (!sealMap) {
+            sealMap = { byPair: new Map(), byDesc: new Map() };
+            sameSealUnitMaps.set(key, sealMap);
+          }
+          const tipoNorm = normalizeArea(item.colM?.valorFormatado || "");
+          if (tipoNorm && !sealMap.byPair.has(`${tipoNorm}::${descNorm}`)) {
+            sealMap.byPair.set(`${tipoNorm}::${descNorm}`, ownUnit);
+          }
+          if (!sealMap.byDesc.has(descNorm)) {
+            sealMap.byDesc.set(descNorm, ownUnit);
+          }
+        }
+      }
+    }
+  }
+
+  for (const resolvedEntry of resolvedEntries) {
+    const { consolidated, key, resolvedLoc, polyRaw, seloRaw, comp, matchedSelo } = resolvedEntry;
+    const { item } = consolidated;
+
     let entry = groups.get(key);
     if (!entry) {
       entry = {
@@ -295,6 +356,8 @@ export function computeSelosOrcamentoResumo(params: {
         status: matchedSelo?.status ?? null,
         valorFinalTotal: 0,
         valorCalculadoTotal: 0,
+        valorColWTotal: 0,
+        hasValorColW: false,
         hasValorFinal: false,
         qtdItens: 0,
         duplicatasIgnoradas: 0,
@@ -339,13 +402,21 @@ export function computeSelosOrcamentoResumo(params: {
     entry.valorDuplicadoIgnorado =
       Math.round((entry.valorDuplicadoIgnorado + consolidated.valueIgnored) * 100) / 100;
     const val = getServicoValorFinal(item);
-    const fin = computeRowFinancialBreakdown(item);
+    const fin = computeRowFinancialBreakdown(
+      item,
+      effectiveCatalogoMap,
+      sameSealUnitMaps.get(key),
+    );
     entry.valorCalculadoTotal =
       Math.round((entry.valorCalculadoTotal + fin.valorFinalCalculado) * 100) / 100;
     if (val !== null) {
-      entry.valorFinalTotal = Math.round((entry.valorFinalTotal + val) * 100) / 100;
+      entry.valorColWTotal = Math.round((entry.valorColWTotal + val) * 100) / 100;
+      entry.hasValorColW = true;
+      entry.hasValorFinal = true;
+    } else if (fin.valorOriginal > 0 || fin.valorFinalCalculado > 0) {
       entry.hasValorFinal = true;
     }
+    entry.valorFinalTotal = entry.valorCalculadoTotal;
   }
 
   let totalAuditados = 0;
@@ -384,6 +455,8 @@ export function computeSelosOrcamentoResumo(params: {
       : mixedMultipleExcels
         ? `Mistura: ${qtdArquivosExcel} arquivos Excel no mesmo selo`
         : undefined;
+    const divergenciaColW =
+      g.hasValorColW && Math.abs(g.valorColWTotal - g.valorFinalTotal) >= 0.05;
 
     const auditItem: SeloOrcamentoAuditado = {
       key: g.key,
@@ -402,6 +475,8 @@ export function computeSelosOrcamentoResumo(params: {
       duplicatasIgnoradas: g.duplicatasIgnoradas,
       valorDuplicadoIgnorado: g.valorDuplicadoIgnorado,
       valorCalculadoTotal: g.valorCalculadoTotal,
+      ...(g.hasValorColW ? { valorColWTotal: g.valorColWTotal } : {}),
+      divergenciaColW,
       planilhaCount: g.planilhaCount,
       excelCount: g.excelCount,
       qtdArquivosExcel,
