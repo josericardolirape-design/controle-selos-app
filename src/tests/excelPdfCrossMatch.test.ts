@@ -176,6 +176,57 @@ describe("Apps Script v2.15 e diagnóstico real de gravação e RNL2 no Google D
     expect(OPTIMIZED_APPS_SCRIPT_CODE).toContain("rootFolder.createFile");
   });
 
+  it("não sobrescreve a coluna 'Data visita' ao resolver colunas de escrita em serviços selos", async () => {
+    const { OPTIMIZED_APPS_SCRIPT_CODE } = await import("../data/optimizedAppsScript");
+    const factory = new Function(
+      `${OPTIMIZED_APPS_SCRIPT_CODE}; return { resolveServicosSelosColumns_ };`,
+    ) as () => {
+      resolveServicosSelosColumns_: (headers: string[]) => {
+        adicaoIdx: number;
+        supressaoIdx: number;
+        dataIdx: number;
+        logIdx: number;
+      };
+    };
+    const { resolveServicosSelosColumns_ } = factory();
+
+    const headersSemDataRegistro = [
+      "Laudo",
+      "Data visita",
+      "Titular",
+      "CPF",
+      "Município",
+      "Núcleo",
+      "Poligonal",
+      "Setor",
+      "Quadra",
+      "Unidade",
+      "Lote",
+      "Item",
+      "Tipo de serviço",
+      "Código SINAPI",
+      "Serviço",
+      "Unidade medida",
+      "Quantidade",
+      "Preço unitário",
+      "Valor total",
+      "Adição ",
+      "Supressão",
+      "Saldo ",
+      "Valor final ",
+      "Log alteração",
+    ];
+    const cols = resolveServicosSelosColumns_(headersSemDataRegistro);
+    expect(cols.dataIdx).toBe(-1);
+    expect(cols.adicaoIdx).toBe(19);
+    expect(cols.supressaoIdx).toBe(20);
+    expect(cols.logIdx).toBe(23);
+
+    const headersComDataRegistro = [...headersSemDataRegistro, "Data registro"];
+    const colsComRegistro = resolveServicosSelosColumns_(headersComDataRegistro);
+    expect(colsComRegistro.dataIdx).toBe(24);
+  });
+
   it("não retorna falso positivo quando a implantação (ex.: 2.13) responde apenas leitura em list-pdfs sem /api/selos/test-drive", async () => {
     const { testGasDriveAccess } = await import("../services/checklistClient");
     const originalFetch = globalThis.fetch;

@@ -2323,8 +2323,23 @@ function resolveServicosSelosColumns_(headers) {
     (h) => h.includes("supressao") || h.includes("suprimir") || h.includes("glosa") || h.includes("reducao"),
   ]);
   const dataIdx = findCol([
-    (h) => h === "data registro" || h === "data alteracao" || h === "data lancamento" || h === "data",
-    (h) => h.includes("data") && !h.includes("inicio") && !h.includes("fim"),
+    (h) =>
+      h === "data registro" ||
+      h === "data do registro" ||
+      h === "data alteracao" ||
+      h === "data da alteracao" ||
+      h === "data lancamento" ||
+      h === "data do lancamento" ||
+      h === "data atualizacao" ||
+      h === "data da atualizacao" ||
+      h === "data",
+    (h) =>
+      h.includes("data") &&
+      (h.includes("registro") ||
+        h.includes("alteracao") ||
+        h.includes("lancamento") ||
+        h.includes("atualizacao") ||
+        h.includes("modificacao")),
   ]);
   const logIdx = findCol([
     (h) => h === "log" || h === "log alteracao" || h === "log registro" || h === "responsavel",
