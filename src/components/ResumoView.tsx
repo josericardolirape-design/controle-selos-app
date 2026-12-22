@@ -228,24 +228,27 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     setSavingCeiling(true);
     setCeilingFeedback(null);
     try {
-      const client = getSupabaseClient();
-      if (client && isOnline) {
-        const remote = await saveSharedBudgetCeilingToSupabase(client, saved);
-        if (remote.ok) {
-          setCeilingFeedback({
-            type: "success",
-            text: `Teto universal atualizado para ${formatCurrencyBRL(saved)} em todo o aplicativo e salvo no Supabase.`,
-          });
-        } else {
-          setCeilingFeedback({
-            type: "warning",
-            text: `Teto aplicado em todo este dispositivo (${formatCurrencyBRL(saved)}). Para gravar no Supabase para todos os usuários, é necessário estar logado como administrador.`,
-          });
-        }
+      const client = isOnline ? getSupabaseClient() : null;
+      const remote = await saveSharedBudgetCeilingToSupabase(client, saved);
+      if (remote.ok) {
+        setCeilingFeedback({
+          type: "success",
+          text: `Teto universal atualizado para ${formatCurrencyBRL(saved)} em todo o aplicativo e salvo no Supabase.`,
+        });
+      } else if (remote.reason === "forbidden") {
+        setCeilingFeedback({
+          type: "warning",
+          text: `Teto aplicado apenas neste dispositivo (${formatCurrencyBRL(saved)}). Somente administradores podem alterar o teto compartilhado no Supabase.`,
+        });
+      } else if (remote.reason === "offline") {
+        setCeilingFeedback({
+          type: "warning",
+          text: `Teto salvo localmente (${formatCurrencyBRL(saved)}) e colocado na fila pendente. Ele será enviado ao Supabase automaticamente na próxima sincronização.`,
+        });
       } else {
         setCeilingFeedback({
           type: "warning",
-          text: `Teto atualizado localmente para ${formatCurrencyBRL(saved)}. Será sincronizado ao conectar como administrador.`,
+          text: `Teto salvo localmente (${formatCurrencyBRL(saved)}) e mantido como pendente para reenvio automático ao Supabase${remote.errorMessage ? ` (${remote.errorMessage})` : ""}.`,
         });
       }
     } finally {

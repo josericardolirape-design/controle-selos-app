@@ -248,6 +248,8 @@ export interface SyncOutboxItem {
   status: SyncOpStatus;
   error_message?: string;
   error_code?: string;
+  supabase_applied?: boolean;
+  mirror_snapshot?: Record<string, unknown> | null;
 }
 
 export interface QueuedOperation {

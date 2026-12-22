@@ -1946,14 +1946,16 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                     </span>
                     <span
                       className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                        item.status === "conflito"
-                          ? "bg-amber-50 border-amber-200 text-amber-800"
-                          : item.status === "erro"
-                            ? "bg-red-50 border-red-200 text-red-800"
-                            : "bg-slate-50 border-slate-200 text-slate-600"
+                        item.supabase_applied
+                          ? "bg-amber-50 border-amber-300 text-amber-900"
+                          : item.status === "conflito"
+                            ? "bg-amber-50 border-amber-200 text-amber-800"
+                            : item.status === "erro"
+                              ? "bg-red-50 border-red-200 text-red-800"
+                              : "bg-slate-50 border-slate-200 text-slate-600"
                       }`}
                     >
-                      {item.status}
+                      {item.supabase_applied ? "Supabase OK · Pendente Sheets" : item.status}
                     </span>
                   </div>
                   <div className="text-xs text-slate-500 font-mono-tabular">

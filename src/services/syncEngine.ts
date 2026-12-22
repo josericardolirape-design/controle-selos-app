@@ -43,6 +43,8 @@ import type {
 import { formatCanonicalSealNumber } from "../utils/sealCanonical";
 import {
   BUDGET_CEILING_CONFIG_KEY,
+  flushPendingBudgetCeilingToSupabase,
+  getPendingBudgetCeiling,
   parseBudgetCeilingValue,
   setUniversalBudgetCeiling,
 } from "../utils/budgetCeiling";
@@ -444,7 +446,7 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
                   budgetCeiling = parseBudgetCeilingValue(row.value);
                 }
               }
-              if (budgetCeiling !== null) {
+              if (budgetCeiling !== null && getPendingBudgetCeiling() === null) {
                 setUniversalBudgetCeiling(budgetCeiling);
               }
               return { gasUrl, regionMapsJson, budgetCeiling };
@@ -531,6 +533,11 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
     },
 
     async flushPendingConfig(targetDb: ChecklistDexieDB) {
+      try {
+        await flushPendingBudgetCeilingToSupabase(client);
+      } catch {
+        // mantém teto pendente para tentar novamente no próximo sync
+      }
       try {
         await flushPendingRegionMapsToSupabase({
           supabase: client,
@@ -922,7 +929,9 @@ export class OfflineFirstSyncEngine {
 
   async applyPulledData(payload: RemotePullPayload): Promise<void> {
     const remainingOps = await this.targetDb.fila_operacoes.toArray();
-    const protectedEntityIds = new Set(remainingOps.map((op) => op.entity_id));
+    const protectedEntityIds = new Set(
+      remainingOps.filter((op) => !op.supabase_applied).map((op) => op.entity_id),
+    );
 
     await this.targetDb.transaction(
       "rw",
@@ -1195,6 +1204,37 @@ export class OfflineFirstSyncEngine {
         this.emit();
 
         try {
+          if (op.supabase_applied) {
+            const snapshot = (op.mirror_snapshot || {}) as Record<string, unknown>;
+            const resumedRes: SyncRpcResponse = {
+              ok: true,
+              status: "applied",
+              deduplicated: false,
+              entity_type: snapshot.entity_type ? String(snapshot.entity_type) : undefined,
+              entity_id: snapshot.entity_id ? String(snapshot.entity_id) : op.entity_id,
+              version: typeof snapshot.version === "number" ? snapshot.version : undefined,
+              selo: (snapshot.selo as Record<string, unknown> | undefined) ?? undefined,
+              vistoria: (snapshot.vistoria as Record<string, unknown> | undefined) ?? undefined,
+              servico_selo:
+                (snapshot.servico_selo as Record<string, unknown> | undefined) ?? undefined,
+            };
+            const mirrorRes = await this.mirrorServicoToGoogleSheets(op, resumedRes, transport);
+            if (mirrorRes.ok) {
+              await this.targetDb.fila_operacoes.delete(op.client_op_id);
+            } else {
+              const backoffMs = Math.min(300_000, 3_000 * Math.pow(2, op.attempts));
+              await this.targetDb.fila_operacoes.update(op.client_op_id, {
+                status: "erro",
+                next_retry_at: Date.now() + backoffMs,
+                error_message:
+                  mirrorRes.message ||
+                  "Gravado no Supabase, mas o espelhamento no Google Sheets falhou.",
+                error_code: mirrorRes.code || "sheets_mirror_failed",
+              });
+            }
+            continue;
+          }
+
           const res = await transport.applyOperation({
             client_op_id: op.client_op_id,
             op_type: op.op_type,
@@ -1221,8 +1261,29 @@ export class OfflineFirstSyncEngine {
             }
           } else {
             await this.reconcileServerEntity(op, res);
-            await this.mirrorServicoToGoogleSheets(op, res, transport);
-            await this.targetDb.fila_operacoes.delete(op.client_op_id);
+            const mirrorRes = await this.mirrorServicoToGoogleSheets(op, res, transport);
+            if (mirrorRes.ok) {
+              await this.targetDb.fila_operacoes.delete(op.client_op_id);
+            } else {
+              const backoffMs = Math.min(300_000, 3_000 * Math.pow(2, op.attempts));
+              await this.targetDb.fila_operacoes.update(op.client_op_id, {
+                supabase_applied: true,
+                mirror_snapshot: {
+                  entity_type: res.entity_type,
+                  entity_id: res.entity_id,
+                  version: res.version,
+                  ...(res.selo ? { selo: res.selo } : {}),
+                  ...(res.vistoria ? { vistoria: res.vistoria } : {}),
+                  ...(res.servico_selo ? { servico_selo: res.servico_selo } : {}),
+                },
+                status: "erro",
+                next_retry_at: Date.now() + backoffMs,
+                error_message:
+                  mirrorRes.message ||
+                  "Gravado no Supabase, mas o espelhamento no Google Sheets falhou.",
+                error_code: mirrorRes.code || "sheets_mirror_failed",
+              });
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Erro ao enviar operação.";
@@ -1290,16 +1351,17 @@ export class OfflineFirstSyncEngine {
     op: SyncOutboxItem,
     res: SyncRpcResponse,
     transport: SyncTransport,
-  ): Promise<void> {
+  ): Promise<{ ok: boolean; message?: string; code?: string }> {
     if (!res.ok || res.status !== "applied" || res.deduplicated || !this.getGasUrl) {
-      return;
+      return { ok: true };
     }
 
     const gasUrl = (this.getGasUrl() || "").trim();
     if (!gasUrl || !isValidGasUrl(gasUrl)) {
-      this.sheetsMirrorWarning =
-        "Gravado no Supabase, mas o link /exec do Google Sheets não está configurado para atualização automática.";
-      return;
+      const msg =
+        "Gravado no Supabase, mas o link /exec do Google Sheets não está configurado ou é inválido para atualização automática.";
+      this.sheetsMirrorWarning = msg;
+      return { ok: false, message: msg, code: "gas_url_invalid" };
     }
 
     if (op.op_type === "criar_cadastro" || op.op_type === "editar_cadastro") {
@@ -1337,14 +1399,20 @@ export class OfflineFirstSyncEngine {
           );
         }
         this.sheetsMirrorWarning = null;
+        return { ok: true };
       } catch (mirrorErr) {
-        const msg =
+        const rawMsg =
           mirrorErr instanceof Error
             ? mirrorErr.message
             : "Não foi possível atualizar o cadastro no Google Sheets.";
-        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+        const msg = `Salvo no Supabase, mas o Google Sheets retornou: ${rawMsg}`;
+        this.sheetsMirrorWarning = msg;
+        return {
+          ok: false,
+          message: msg,
+          code: mirrorErr instanceof GasApiError ? mirrorErr.code : "sheets_mirror_failed",
+        };
       }
-      return;
     }
 
     if (op.op_type === "registrar_vistoria") {
@@ -1353,7 +1421,7 @@ export class OfflineFirstSyncEngine {
       const vistData = String(res.vistoria?.data_visitoria || op.payload.data_visitoria || "").trim();
       const vistEfetivo = Number(res.vistoria?.efetivo ?? op.payload.efetivo ?? 0);
       if (!vistLoc || !vistPoly || !vistData || !Number.isFinite(vistEfetivo) || vistEfetivo <= 0) {
-        return;
+        return { ok: true };
       }
       try {
         try {
@@ -1383,14 +1451,20 @@ export class OfflineFirstSyncEngine {
           }
         }
         this.sheetsMirrorWarning = null;
+        return { ok: true };
       } catch (mirrorErr) {
-        const msg =
+        const rawMsg =
           mirrorErr instanceof Error
             ? mirrorErr.message
             : "Não foi possível espelhar a vistoria no Google Sheets.";
-        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+        const msg = `Salvo no Supabase, mas o Google Sheets retornou: ${rawMsg}`;
+        this.sheetsMirrorWarning = msg;
+        return {
+          ok: false,
+          message: msg,
+          code: mirrorErr instanceof GasApiError ? mirrorErr.code : "sheets_mirror_failed",
+        };
       }
-      return;
     }
 
     if (op.op_type === "criar_selo" || op.op_type === "atualizar_selo") {
@@ -1503,41 +1577,53 @@ export class OfflineFirstSyncEngine {
           await transport.updateSeloLegacyId?.(serverId, sheetSeloId);
         }
         this.sheetsMirrorWarning = null;
+        return { ok: true };
       } catch (mirrorErr) {
-        const msg =
+        const rawMsg =
           mirrorErr instanceof Error
             ? mirrorErr.message
             : "Não foi possível espelhar o selo no Google Sheets.";
-        this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+        const msg = `Salvo no Supabase, mas o Google Sheets retornou: ${rawMsg}`;
+        this.sheetsMirrorWarning = msg;
+        return {
+          ok: false,
+          message: msg,
+          code: mirrorErr instanceof GasApiError ? mirrorErr.code : "sheets_mirror_failed",
+        };
       }
-      return;
     }
 
     if (op.op_type === "excluir_selo") {
       const sheetSeloId = String(op.payload.legacy_id || "").trim();
-      if (!sheetSeloId) return;
+      if (!sheetSeloId) return { ok: true };
       try {
         await this.mirrorDeleteSeloFn(sheetSeloId, gasUrl);
         this.sheetsMirrorWarning = null;
+        return { ok: true };
       } catch (mirrorErr) {
         if (mirrorErr instanceof GasApiError && mirrorErr.code === "not_found") {
           this.sheetsMirrorWarning = null;
-          return;
+          return { ok: true };
         }
-        const msg =
+        const rawMsg =
           mirrorErr instanceof Error
             ? mirrorErr.message
             : "Não foi possível excluir o selo no Google Sheets.";
-        this.sheetsMirrorWarning = `Excluído no Supabase, mas o Google Sheets retornou: ${msg}`;
+        const msg = `Excluído no Supabase, mas o Google Sheets retornou: ${rawMsg}`;
+        this.sheetsMirrorWarning = msg;
+        return {
+          ok: false,
+          message: msg,
+          code: mirrorErr instanceof GasApiError ? mirrorErr.code : "sheets_mirror_failed",
+        };
       }
-      return;
     }
 
     if (op.op_type !== "criar_servico_selo" && op.op_type !== "atualizar_servico_selo") {
-      return;
+      return { ok: true };
     }
     if (!res.servico_selo) {
-      return;
+      return { ok: true };
     }
 
     const rawServer = res.servico_selo;
@@ -1583,12 +1669,19 @@ export class OfflineFirstSyncEngine {
         );
       }
       this.sheetsMirrorWarning = null;
+      return { ok: true };
     } catch (mirrorErr) {
-      const msg =
+      const rawMsg =
         mirrorErr instanceof Error
           ? mirrorErr.message
           : "Não foi possível atualizar o Google Sheets automaticamente.";
-      this.sheetsMirrorWarning = `Salvo no Supabase, mas o Google Sheets retornou: ${msg}`;
+      const msg = `Salvo no Supabase, mas o Google Sheets retornou: ${rawMsg}`;
+      this.sheetsMirrorWarning = msg;
+      return {
+        ok: false,
+        message: msg,
+        code: mirrorErr instanceof GasApiError ? mirrorErr.code : "sheets_mirror_failed",
+      };
     }
   }
 }
