@@ -15,6 +15,7 @@ import {
   extractDocumentFilenameMetadataFromLog,
   parseDocumentFilenameMetadata,
 } from "./documentFilenameParser";
+import { locationsAliasMatch } from "./excelServicosBatch";
 import { formatCpfDigits } from "./pdfFirstPageReader";
 import {
   type CatalogoUnitPriceMap,
@@ -50,6 +51,17 @@ export type CpfUnifiedConflictCode =
   | "multiplos_selos_mesmo_cpf"
   | "multiplos_cpfs_mesmo_selo";
 
+export type CpfUnifiedSealSource = "cadastro" | "excel";
+
+export interface CpfUnifiedSealOccurrence {
+  sealKey: string;
+  seloId: string | null;
+  numeroSelo: string;
+  localizacao: string;
+  poligonal: string;
+  sources: CpfUnifiedSealSource[];
+}
+
 export interface CpfUnifiedRecord {
   cpfDigits: string;
   cpfFormatted: string;
@@ -65,6 +77,7 @@ export interface CpfUnifiedRecord {
   pdfMatchConfirmed: boolean;
   origem: CpfUnifiedOrigin;
   conflitos: CpfUnifiedConflictCode[];
+  sealOccurrences: CpfUnifiedSealOccurrence[];
   servicoIds: string[];
   servicos: ServicoSeloItem[];
   qtdItensOriginais: number;
@@ -119,14 +132,23 @@ export function buildCpfUnifiedRegistry(params: {
 
   const seloById = new Map<string, SeloItem>();
   const seloByComposite = new Map<string, SeloItem>();
+  const polysByLocSeal = new Map<string, Set<string>>();
   for (const selo of params.selos) {
     if (selo.deleted_at) continue;
     if (selo.id) seloById.set(selo.id, selo);
-    const locKey = normalizeArea(selo.localizacao);
+    const area =
+      (selo.area_id ? areaById.get(selo.area_id) : undefined) ||
+      resolveAreaByLocationName(selo.localizacao, areas, areaByKey);
+    const locKey = normalizeArea(area?.nome || selo.localizacao);
     const pKey = polyKey(selo.poligonal);
     const sKey = normalizeSeal(selo.numero_selo);
     if (locKey && sKey) {
       seloByComposite.set(`${locKey}::${pKey}::${sKey}`, selo);
+      if (pKey) {
+        const set = polysByLocSeal.get(`${locKey}::${sKey}`) || new Set<string>();
+        set.add(pKey);
+        polysByLocSeal.set(`${locKey}::${sKey}`, set);
+      }
     }
   }
 
@@ -148,6 +170,102 @@ export function buildCpfUnifiedRegistry(params: {
     return `${locKey}::${pKey}::${sKey}`;
   };
 
+  type SealObservation = {
+    sealKey: string;
+    locKey: string;
+    pKey: string;
+    sKey: string;
+    seloId: string | null;
+    numeroSelo: string;
+    localizacao: string;
+    poligonal: string;
+    sources: Set<CpfUnifiedSealSource>;
+    rawKeys: Set<string>;
+  };
+
+  const splitSealKey = (key: string): { locKey: string; pKey: string; sKey: string } => {
+    const [locKey = "", pKey = "", sKey = ""] = key.split("::");
+    return { locKey, pKey, sKey };
+  };
+
+  const areSealObservationsEquivalent = (a: SealObservation, b: SealObservation): boolean => {
+    const aValidId = a.seloId && seloById.has(a.seloId) ? a.seloId : null;
+    const bValidId = b.seloId && seloById.has(b.seloId) ? b.seloId : null;
+    if (aValidId && bValidId && aValidId !== bValidId) return false;
+    if (aValidId && bValidId && aValidId === bValidId) return true;
+    if (!a.sKey || !b.sKey || a.sKey !== b.sKey) return false;
+    if (!a.locKey || !b.locKey) return false;
+
+    const sameLoc =
+      a.locKey === b.locKey ||
+      Boolean(
+        a.localizacao &&
+          b.localizacao &&
+          locationsAliasMatch(a.localizacao, b.localizacao),
+      );
+    if (!sameLoc) return false;
+
+    if (a.pKey && b.pKey) {
+      return a.pKey === b.pKey;
+    }
+
+    // Se uma das origens veio sem poligonal, só colapsa se não houver mais de uma poligonal
+    // cadastrada para aquele mesmo par localização + selo.
+    const refLocKey = a.pKey ? a.locKey : b.locKey;
+    const polysA = polysByLocSeal.get(`${refLocKey}::${a.sKey}`);
+    const polysB = polysByLocSeal.get(`${a.locKey}::${a.sKey}`);
+    if ((polysA && polysA.size > 1) || (polysB && polysB.size > 1)) {
+      return false;
+    }
+    return true;
+  };
+
+  const collapseSealObservations = (obsMap: Map<string, SealObservation>): SealObservation[] => {
+    const ranked = Array.from(obsMap.values()).sort((a, b) => {
+      const aScore =
+        (a.seloId && seloById.has(a.seloId) ? 100 : 0) +
+        (a.pKey ? 20 : 0) +
+        (a.locKey ? 10 : 0) +
+        (a.sources.has("cadastro") ? 5 : 0);
+      const bScore =
+        (b.seloId && seloById.has(b.seloId) ? 100 : 0) +
+        (b.pKey ? 20 : 0) +
+        (b.locKey ? 10 : 0) +
+        (b.sources.has("cadastro") ? 5 : 0);
+      return bScore - aScore;
+    });
+
+    const clusters: SealObservation[] = [];
+    for (const obs of ranked) {
+      const target = clusters.find((c) => areSealObservationsEquivalent(c, obs));
+      if (!target) {
+        clusters.push({
+          ...obs,
+          sources: new Set(obs.sources),
+          rawKeys: new Set(obs.rawKeys),
+        });
+      } else {
+        for (const src of obs.sources) target.sources.add(src);
+        for (const rk of obs.rawKeys) target.rawKeys.add(rk);
+        if ((!target.seloId || !seloById.has(target.seloId)) && obs.seloId && seloById.has(obs.seloId)) {
+          target.seloId = obs.seloId;
+        }
+        if (!target.pKey && obs.pKey) {
+          target.pKey = obs.pKey;
+          target.poligonal = obs.poligonal;
+        }
+        if (!target.localizacao && obs.localizacao) {
+          target.localizacao = obs.localizacao;
+          target.locKey = obs.locKey;
+        }
+        if (!target.numeroSelo && obs.numeroSelo) {
+          target.numeroSelo = obs.numeroSelo;
+        }
+      }
+    }
+    return clusters;
+  };
+
   type MutableEntry = {
     cpfDigits: string;
     proprietario: string;
@@ -163,6 +281,7 @@ export function buildCpfUnifiedRegistry(params: {
     hasExcelServices: boolean;
     hasPdf: boolean;
     sealKeys: Set<string>;
+    sealObservations: Map<string, SealObservation>;
     conflitos: Set<CpfUnifiedConflictCode>;
     consolidatedItems: Array<{
       item: ServicoSeloItem;
@@ -190,12 +309,53 @@ export function buildCpfUnifiedRegistry(params: {
         hasExcelServices: false,
         hasPdf: false,
         sealKeys: new Set<string>(),
+        sealObservations: new Map<string, SealObservation>(),
         conflitos: new Set<CpfUnifiedConflictCode>(),
         consolidatedItems: [],
       };
       entriesByCpf.set(cpfDigits, entry);
     }
     return entry;
+  };
+
+  const recordSealObservation = (
+    entry: MutableEntry,
+    sealKey: string,
+    source: CpfUnifiedSealSource,
+    details: {
+      seloId: string | null;
+      numeroSelo: string;
+      localizacao: string;
+      poligonal: string;
+    },
+  ) => {
+    if (!sealKey) return;
+    entry.sealKeys.add(sealKey);
+    const existing = entry.sealObservations.get(sealKey);
+    if (existing) {
+      existing.sources.add(source);
+      existing.rawKeys.add(sealKey);
+      if ((!existing.seloId || !seloById.has(existing.seloId)) && details.seloId && seloById.has(details.seloId)) {
+        existing.seloId = details.seloId;
+      }
+      if (!existing.localizacao && details.localizacao) existing.localizacao = details.localizacao;
+      if (!existing.poligonal && details.poligonal) existing.poligonal = details.poligonal;
+      if (!existing.numeroSelo && details.numeroSelo) existing.numeroSelo = details.numeroSelo;
+      return;
+    }
+    const { locKey, pKey, sKey } = splitSealKey(sealKey);
+    entry.sealObservations.set(sealKey, {
+      sealKey,
+      locKey,
+      pKey,
+      sKey,
+      seloId: details.seloId,
+      numeroSelo: details.numeroSelo,
+      localizacao: details.localizacao,
+      poligonal: details.poligonal,
+      sources: new Set<CpfUnifiedSealSource>([source]),
+      rawKeys: new Set<string>([sealKey]),
+    });
   };
 
   const cpfsBySealKey = new Map<string, Set<string>>();
@@ -231,14 +391,19 @@ export function buildCpfUnifiedRegistry(params: {
       morador.poligonal,
       morador.numero_selo,
     );
-    if (sKey) {
-      entry.sealKeys.add(sKey);
-      registerCpfOnSeal(cpfDigits, sKey, morador.selo_id);
-    }
-
     const matchedSelo =
       (morador.selo_id ? seloById.get(morador.selo_id) : undefined) ||
       (sKey ? seloByComposite.get(sKey) : undefined);
+
+    if (sKey) {
+      recordSealObservation(entry, sKey, "cadastro", {
+        seloId: matchedSelo?.id ?? morador.selo_id ?? null,
+        numeroSelo: String(matchedSelo?.numero_selo || morador.numero_selo || "").trim(),
+        localizacao: String(matchedSelo?.localizacao || morador.localizacao || "").trim(),
+        poligonal: String(matchedSelo?.poligonal || morador.poligonal || "").trim(),
+      });
+      registerCpfOnSeal(cpfDigits, sKey, matchedSelo?.id ?? morador.selo_id);
+    }
 
     if (!entry.seloId && matchedSelo?.id) entry.seloId = matchedSelo.id;
     if (!entry.numeroSelo && (matchedSelo?.numero_selo || morador.numero_selo)) {
@@ -345,8 +510,16 @@ export function buildCpfUnifiedRegistry(params: {
       rawSeal,
     );
     if (sKey) {
-      entry.sealKeys.add(sKey);
-      registerCpfOnSeal(serviceCpf, sKey, item.selo_id);
+      const matchedItemSelo =
+        (item.selo_id ? seloById.get(item.selo_id) : undefined) ||
+        seloByComposite.get(sKey);
+      recordSealObservation(entry, sKey, "excel", {
+        seloId: matchedItemSelo?.id ?? item.selo_id ?? null,
+        numeroSelo: String(matchedItemSelo?.numero_selo || rawSeal || "").trim(),
+        localizacao: String(matchedItemSelo?.localizacao || item.localizacaoTratada || "").trim(),
+        poligonal: String(matchedItemSelo?.poligonal || item.poligonalTratada || "").trim(),
+      });
+      registerCpfOnSeal(serviceCpf, sKey, matchedItemSelo?.id ?? item.selo_id);
     }
 
     if (!entry.seloId && item.selo_id && seloById.has(item.selo_id)) {
@@ -396,9 +569,18 @@ export function buildCpfUnifiedRegistry(params: {
   let conflictsCount = 0;
 
   for (const entry of entriesByCpf.values()) {
-    if (entry.sealKeys.size > 1) {
+    const collapsedSeals = collapseSealObservations(entry.sealObservations);
+    if (collapsedSeals.length > 1) {
       entry.conflitos.add("multiplos_selos_mesmo_cpf");
     }
+    const sealOccurrences: CpfUnifiedSealOccurrence[] = collapsedSeals.map((obs) => ({
+      sealKey: obs.sealKey,
+      seloId: obs.seloId,
+      numeroSelo: obs.numeroSelo,
+      localizacao: obs.localizacao,
+      poligonal: obs.poligonal,
+      sources: Array.from(obs.sources),
+    }));
     for (const sKey of entry.sealKeys) {
       const owners = cpfsBySealKey.get(sKey);
       if (owners && owners.size > 1) {
@@ -502,6 +684,7 @@ export function buildCpfUnifiedRegistry(params: {
       pdfMatchConfirmed: entry.pdfMatchConfirmed,
       origem,
       conflitos: conflitosList,
+      sealOccurrences,
       servicoIds,
       servicos,
       qtdItensOriginais,

@@ -300,4 +300,76 @@ describe("buildCpfUnifiedRegistry — cadastro único por CPF (Excel + PDF + adi
     expect(rec?.conflitos).toContain("pdf_cpf_divergente");
     expect(registry.conflictsCount).toBe(1);
   });
+
+  it("não gera falso conflito multiplos_selos_mesmo_cpf quando só falta poligonal no Excel ou o nome da área varia", () => {
+    const moradoresCpf: MoradorCpfItem[] = [
+      {
+        id: "mor-ana",
+        selo_id: null,
+        localizacao: "Rua Avenca / Alto José do Pinho e Mangabeira",
+        poligonal: "1",
+        numero_selo: "E2",
+        proprietario: "Ana Carolina",
+        cpf: "154.219.354-00",
+        cpf_digits: "15421935400",
+        chave_unica: "mor-ana",
+        pdf_titulo: "",
+        pdf_url: "",
+      },
+    ];
+    const servicos: ServicoSeloItem[] = [
+      makeServico({
+        id: "srv-ana",
+        selo_id: null,
+        localizacaoTratada: "Rua Avenca- Alto José Pinho",
+        poligonalTratada: "",
+        seloConcatenado: "E2",
+        colunaI: "E",
+        colunaJ: "2",
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QE_U02_LE_15421935400_Ana_Carolina.xlsx)",
+      }),
+    ];
+
+    const registry = buildCpfUnifiedRegistry({ servicos, moradoresCpf, selos, areas });
+    const rec = registry.byCpf.get("15421935400");
+    expect(rec?.conflitos).not.toContain("multiplos_selos_mesmo_cpf");
+    expect(rec?.sealOccurrences).toHaveLength(1);
+    expect(rec?.sealOccurrences[0].sources).toEqual(expect.arrayContaining(["cadastro", "excel"]));
+  });
+
+  it("mantém conflito multiplos_selos_mesmo_cpf quando o CPF realmente aparece em duas áreas distintas (Primavera vs Primavera 2)", () => {
+    const moradoresCpf: MoradorCpfItem[] = [
+      {
+        id: "mor-real-conflict",
+        selo_id: "selo-primavera-p3-a10",
+        localizacao: "Primavera",
+        poligonal: "3",
+        numero_selo: "A10",
+        proprietario: "Pessoa Conflito",
+        cpf: "717.507.114-00",
+        cpf_digits: "71750711400",
+        chave_unica: "mor-real-conflict",
+      },
+    ];
+    const servicos: ServicoSeloItem[] = [
+      makeServico({
+        id: "srv-real-conflict",
+        selo_id: "selo-primavera2-p4-a10",
+        localizacaoTratada: "Primavera 2",
+        poligonalTratada: "4",
+        seloConcatenado: "A10",
+        colunaI: "A",
+        colunaJ: "10",
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QA_U10_LE_71750711400_Pessoa_Conflito.xlsx)",
+      }),
+    ];
+
+    const registry = buildCpfUnifiedRegistry({ servicos, moradoresCpf, selos, areas });
+    const rec = registry.byCpf.get("71750711400");
+    expect(rec?.conflitos).toContain("multiplos_selos_mesmo_cpf");
+    expect(rec?.sealOccurrences).toHaveLength(2);
+  });
 });
+

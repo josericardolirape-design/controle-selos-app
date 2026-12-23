@@ -236,4 +236,39 @@ describe("buildCpfUnifiedAuditPlan — auditoria única CPF (Excel + PDF)", () =
     expect(plan.duplicateExcelVersionGroups[0].keptColWTotal).toBe(14726.07);
     expect(plan.servicosExcelDuplicadosToDelete.map((s) => s.id)).toEqual(["srv-ana-zero"]);
   });
+
+  it("detalha exatamente quais selos e origens colidem em multiplos_selos_mesmo_cpf e conta as origens dos CPFs", () => {
+    const moradoresCpf: MoradorCpfItem[] = [
+      {
+        id: "mor-dup-selo",
+        selo_id: "selo-p1-a10",
+        localizacao: "Primavera",
+        poligonal: "3",
+        numero_selo: "A10",
+        proprietario: "Pessoa Dupla",
+        cpf: "717.507.114-00",
+        cpf_digits: "71750711400",
+        chave_unica: "chave-dupla",
+      },
+    ];
+    const servicos: ServicoSeloItem[] = [
+      makeServico({
+        id: "srv-dup-selo",
+        selo_id: "selo-p2-a10",
+        localizacaoTratada: "Primavera 2",
+        poligonalTratada: "4",
+        seloConcatenado: "A10",
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QA_U10_LE_71750711400_Pessoa_Dupla.xlsx)",
+      }),
+    ];
+
+    const plan = buildCpfUnifiedAuditPlan({ servicos, moradoresCpf, selos, areas });
+    expect(plan.totalConflitosMultiplosSelos).toBe(1);
+    expect(plan.totalExcelComCadastro).toBe(1);
+    const issue = plan.issues.find((i) => i.code === "multiplos_selos_mesmo_cpf");
+    expect(issue?.message).toContain("Primavera · Pol. 3 · Selo A10 (cadastro)");
+    expect(issue?.message).toContain("Primavera 2 · Pol. 4 · Selo A10 (Excel)");
+  });
 });
+

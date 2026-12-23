@@ -3149,7 +3149,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                         <strong className="text-emerald-800">
                           {cpfAuditPlan.totalConfirmadosExcelPdf} Excel + PDF confirmado(s)
                         </strong>{" "}
-                        · Nenhum serviço ou adição/supressão manual será excluído.
+                        · {cpfAuditPlan.totalExcelComCadastro} Excel + cadastro (sem CPF no PDF) ·{" "}
+                        {cpfAuditPlan.totalExcelLogOnly} só no nome do Excel ·{" "}
+                        {cpfAuditPlan.totalPdfOnly} só cadastro/PDF · Nenhum serviço ou
+                        adição/supressão manual será excluído.
                       </p>
                     </div>
                     <button
@@ -3256,13 +3259,13 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                       <p className="font-bold">
                         {cpfAuditPlan.issues.length} ponto(s) para conferência manual:
                       </p>
-                      <ul className="list-disc pl-4 space-y-0.5 max-h-28 overflow-y-auto">
-                        {cpfAuditPlan.issues.slice(0, 15).map((issue, idx) => (
+                      <ul className="list-disc pl-4 space-y-0.5 max-h-48 overflow-y-auto">
+                        {cpfAuditPlan.issues.slice(0, 50).map((issue, idx) => (
                           <li key={`${issue.code}-${issue.seloLabel}-${idx}`}>{issue.message}</li>
                         ))}
-                        {cpfAuditPlan.issues.length > 15 && (
+                        {cpfAuditPlan.issues.length > 50 && (
                           <li className="font-semibold">
-                            ... e mais {cpfAuditPlan.issues.length - 15} ponto(s).
+                            ... e mais {cpfAuditPlan.issues.length - 50} ponto(s).
                           </li>
                         )}
                       </ul>

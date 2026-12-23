@@ -82,6 +82,11 @@ export interface DuplicateExcelVersionGroup {
 export interface CpfUnifiedAuditPlan {
   totalCpfs: number;
   totalConfirmadosExcelPdf: number;
+  totalExcelComCadastro: number;
+  totalExcelLogOnly: number;
+  totalPdfOnly: number;
+  totalConflitosMultiplosSelos: number;
+  totalConflitosMultiplosCpfs: number;
   moradoresToUpdate: MoradorCpfItem[];
   moradorActions: MoradorPdfRepairAction[];
   duplicateGroupsToClean: Array<{
@@ -556,19 +561,32 @@ export function buildCpfUnifiedAuditPlan(params: {
   // 7) Registra conflitos que exigem decisão manual
   for (const rec of registry.records) {
     if (rec.conflitos.includes("multiplos_cpfs_mesmo_selo")) {
+      const seloLabel = formatSeloLabel(rec.localizacao, rec.poligonal, rec.numeroSelo);
       issues.push({
         code: "multiplos_cpfs_mesmo_selo",
-        seloLabel: formatSeloLabel(rec.localizacao, rec.poligonal, rec.numeroSelo),
+        seloLabel,
         cpfDigits: rec.cpfDigits,
-        message: `${formatSeloLabel(rec.localizacao, rec.poligonal, rec.numeroSelo)} possui serviços de mais de um CPF misturados.`,
+        message: `${seloLabel} possui serviços misturados envolvendo o CPF ${rec.cpfFormatted}.`,
       });
     }
     if (rec.conflitos.includes("multiplos_selos_mesmo_cpf")) {
+      const seloLabel = formatSeloLabel(rec.localizacao, rec.poligonal, rec.numeroSelo);
+      const sealDescriptions = (rec.sealOccurrences || []).map((occ) => {
+        const label = formatSeloLabel(occ.localizacao, occ.poligonal, occ.numeroSelo);
+        const sourceLabel = occ.sources
+          .map((s) => (s === "cadastro" ? "cadastro" : "Excel"))
+          .join("+");
+        return sourceLabel ? `${label} (${sourceLabel})` : label;
+      });
+      const detail =
+        sealDescriptions.length > 1
+          ? `: ${sealDescriptions.join(" vs ")}`
+          : "";
       issues.push({
         code: "multiplos_selos_mesmo_cpf",
-        seloLabel: formatSeloLabel(rec.localizacao, rec.poligonal, rec.numeroSelo),
+        seloLabel,
         cpfDigits: rec.cpfDigits,
-        message: `CPF ${rec.cpfFormatted} aparece em mais de um selo.`,
+        message: `CPF ${rec.cpfFormatted} aparece em ${Math.max(2, sealDescriptions.length)} selos${detail}.`,
       });
     }
   }
@@ -605,11 +623,30 @@ export function buildCpfUnifiedAuditPlan(params: {
     totalServicosReligados +
     totalSelosPdfLimpos;
 
+  const totalExcelComCadastro = registry.records.filter(
+    (r) => r.origem === "excel_com_cadastro",
+  ).length;
+  const totalExcelLogOnly = registry.records.filter(
+    (r) => r.origem === "excel_log_only",
+  ).length;
+  const totalPdfOnly = registry.records.filter((r) => r.origem === "pdf_only").length;
+  const totalConflitosMultiplosSelos = issues.filter(
+    (i) => i.code === "multiplos_selos_mesmo_cpf",
+  ).length;
+  const totalConflitosMultiplosCpfs = issues.filter(
+    (i) => i.code === "multiplos_cpfs_mesmo_selo",
+  ).length;
+
   return {
     totalCpfs: registry.records.length,
     totalConfirmadosExcelPdf: registry.records.filter(
       (r) => r.origem === "excel_pdf" && r.pdfMatchConfirmed,
     ).length,
+    totalExcelComCadastro,
+    totalExcelLogOnly,
+    totalPdfOnly,
+    totalConflitosMultiplosSelos,
+    totalConflitosMultiplosCpfs,
     moradoresToUpdate,
     moradorActions,
     duplicateGroupsToClean,
