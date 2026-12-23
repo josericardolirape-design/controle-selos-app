@@ -47,6 +47,7 @@ import {
   linkExistingDrivePdfsToSelosBatch,
   optimizeSeloPdfUrlsBatch,
   unlinkSeloPdfUrl,
+  unlinkSeloPdfUrlsBatch,
 } from "../../services/pdfBatchUpload";
 import type { AreaItem, MoradorCpfItem, SeloItem } from "../../types/checklist";
 import {
@@ -238,6 +239,12 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   const [auditSearch, setAuditSearch] = useState("");
   const [auditBusyId, setAuditBusyId] = useState<string | null>(null);
   const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
+  const [confirmBulkUnlink, setConfirmBulkUnlink] = useState(false);
+  const [bulkUnlinkBusy, setBulkUnlinkBusy] = useState(false);
+  const [bulkUnlinkProgress, setBulkUnlinkProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [optimizingLinksBusy, setOptimizingLinksBusy] = useState(false);
   const [exportingAudit, setExportingAudit] = useState(false);
   const [auditMessage, setAuditMessage] = useState<{
@@ -849,9 +856,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       auditUploadedSealPdfs({
         selos: activeSelos,
         servicos: servicosSnapshot,
+        moradoresCpf: moradoresSnapshot,
         batchResults: matches.length > 0 ? matches : undefined,
       }),
-    [activeSelos, matches, servicosSnapshot],
+    [activeSelos, matches, moradoresSnapshot, servicosSnapshot],
   );
 
   const filteredAuditItems = useMemo(() => {
@@ -890,6 +898,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       );
     });
   }, [auditAreaFilter, auditFilter, auditSearch, uploadedAuditReport.items]);
+
+  useEffect(() => {
+    setConfirmBulkUnlink(false);
+  }, [auditFilter, auditAreaFilter, auditSearch]);
 
   const handleExportDivergenceExcel = async () => {
     if (matches.length === 0 || exportingDivergences) return;
@@ -963,7 +975,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
   };
 
   const handleUnlinkConflictingPdf = async (selo: SeloItem) => {
-    if (auditBusyId) return;
+    if (auditBusyId || bulkUnlinkBusy) return;
     if (!isOnline) {
       setAuditMessage({
         type: "erro",
@@ -976,8 +988,16 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
     setAuditMessage(null);
     try {
       const supabase = getSupabaseClient();
-      await unlinkSeloPdfUrl({ selo, supabase });
+      const res = await unlinkSeloPdfUrl({
+        selo,
+        supabase,
+        moradoresCpf: moradoresSnapshot,
+      });
       setConfirmUnlinkId(null);
+      if (res.clearedMoradoresCount > 0) {
+        const refreshed = await loadMoradoresCpfRegistry({ supabase, preferRemote: true });
+        setMoradoresSnapshot(refreshed.items);
+      }
       await onRefreshData();
       setAuditMessage({
         type: "ok",
@@ -990,6 +1010,64 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
       });
     } finally {
       setAuditBusyId(null);
+    }
+  };
+
+  const handleBulkUnlinkFiltered = async () => {
+    if (bulkUnlinkBusy || auditBusyId) return;
+    if (!isOnline) {
+      setAuditMessage({
+        type: "erro",
+        text: "Conecte-se à internet para desvincular os PDFs em lote no Supabase.",
+      });
+      return;
+    }
+
+    const targets = filteredAuditItems.map((i) => i.selo);
+    if (targets.length === 0) return;
+
+    setBulkUnlinkBusy(true);
+    setBulkUnlinkProgress({ done: 0, total: targets.length });
+    setAuditMessage(null);
+    try {
+      const supabase = getSupabaseClient();
+      const result = await unlinkSeloPdfUrlsBatch({
+        selos: targets,
+        supabase,
+        moradoresCpf: moradoresSnapshot,
+        clearAllMoradoresOnSeal: true,
+        concurrency: 6,
+        onProgress: (done, total) => setBulkUnlinkProgress({ done, total }),
+      });
+      setConfirmBulkUnlink(false);
+      if (result.clearedMoradoresCount > 0) {
+        const refreshed = await loadMoradoresCpfRegistry({ supabase, preferRemote: true });
+        setMoradoresSnapshot(refreshed.items);
+      }
+      await onRefreshData();
+      if (result.errors.length > 0) {
+        setAuditMessage({
+          type: "erro",
+          text: `${result.unlinkedSelosCount} PDF(s) desvinculado(s), mas ${result.errors.length} falharam (ex.: Selo ${result.errors[0].numeroSelo}: ${result.errors[0].message}).`,
+        });
+      } else {
+        const moradorInfo =
+          result.clearedMoradoresCount > 0
+            ? ` e ${result.clearedMoradoresCount} vínculo(s) antigo(s) em moradores_cpf limpo(s)`
+            : "";
+        setAuditMessage({
+          type: "ok",
+          text: `${result.unlinkedSelosCount} PDF(s) desvinculado(s)${moradorInfo}. Nenhum serviço, valor ou cadastro foi apagado — agora você pode reenviar os PDFs corretos.`,
+        });
+      }
+    } catch (err) {
+      setAuditMessage({
+        type: "erro",
+        text: err instanceof Error ? err.message : "Erro ao desvincular PDFs em lote.",
+      });
+    } finally {
+      setBulkUnlinkBusy(false);
+      setBulkUnlinkProgress(null);
     }
   };
 
@@ -3148,6 +3226,41 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                     </button>
                   )}
                 </div>
+                {filteredAuditItems.length > 0 && (
+                  confirmBulkUnlink ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!isOnline || bulkUnlinkBusy}
+                        onClick={() => void handleBulkUnlinkFiltered()}
+                        className="min-h-[34px] px-3 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-[11px] font-bold whitespace-nowrap"
+                      >
+                        {bulkUnlinkBusy && bulkUnlinkProgress
+                          ? `Desvinculando ${bulkUnlinkProgress.done}/${bulkUnlinkProgress.total}...`
+                          : `Confirmar desvincular ${filteredAuditItems.length}`}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bulkUnlinkBusy}
+                        onClick={() => setConfirmBulkUnlink(false)}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white text-slate-700 text-[11px] font-semibold"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={!isOnline || bulkUnlinkBusy || Boolean(auditBusyId)}
+                      onClick={() => setConfirmBulkUnlink(true)}
+                      className="min-h-[34px] px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-900 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      title="Remove apenas o vínculo de PDF dos selos exibidos no filtro atual para permitir reenvio limpo"
+                    >
+                      <Unlink className="w-3.5 h-3.5" />
+                      <span>Desvincular filtrados ({filteredAuditItems.length})</span>
+                    </button>
+                  )
+                )}
               </div>
             </div>
 

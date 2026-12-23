@@ -6,6 +6,7 @@ import {
 import type { SeloItem, ServicoSeloItem } from "../types/checklist";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
 import {
+  type MoradorCpfSource,
   type PdfBatchMatchResult,
   type PdfCodeDivergenceCategory,
   type ServicoTitularSource,
@@ -641,10 +642,14 @@ const SEVERITY_ORDER: Record<UploadedPdfAuditItem["severity"], number> = {
 export function auditUploadedSealPdfs(params: {
   selos: SeloItem[];
   servicos: ServicoTitularSource[];
+  moradoresCpf?: MoradorCpfSource[];
   batchResults?: PdfBatchMatchResult[];
 }): UploadedPdfAuditReport {
   const activeSelos = params.selos.filter((s) => !s.deleted_at);
-  const titularIndex = buildSeloTitularIndex(params.servicos || []);
+  const titularIndex = buildSeloTitularIndex(
+    params.servicos || [],
+    params.moradoresCpf || [],
+  );
 
   // Agrupa selos que compartilham o mesmo arquivo (por Drive ID ou URL normalizada)
   const urlKeyToSelos = new Map<string, SeloItem[]>();
@@ -777,7 +782,7 @@ export function auditUploadedSealPdfs(params: {
       issueKind = "sem_titular_para_conferencia";
       severity = "atencao";
       detail =
-        "Este selo possui PDF, mas não tem proprietário cadastrado em servicos_selos nesta área/poligonal para validar a titularidade.";
+        "Este selo possui PDF, mas não tem proprietário cadastrado em servicos_selos nem em moradores_cpf nesta área/poligonal para validar a titularidade.";
       totalSemTitular += 1;
       coverage.semTitular += 1;
     } else {

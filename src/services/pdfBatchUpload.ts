@@ -1,6 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { db } from "../db/dexieDb";
-import type { SeloItem } from "../types/checklist";
+import type { MoradorCpfItem, SeloItem } from "../types/checklist";
 import {
   buildExcelSealMatchKey,
   locationsAliasMatch,
@@ -376,15 +376,23 @@ export async function executeSequentialPdfBatchUpload(params: {
   };
 }
 
+function normalizePdfUrlKey(url: string | null | undefined): string {
+  return String(url || "").trim().toLowerCase().replace(/\/+$/, "");
+}
+
 /**
  * Remove o vínculo `laudo_pdf_url` de um selo no Supabase e no cache local Dexie
- * (usado na Auditoria dos PDFs já enviados para limpar atribuições duplicadas ou erradas).
+ * e, opcionalmente, limpa `pdf_url`/`pdf_titulo` correspondentes em `moradores_cpf`
+ * para o mesmo selo (evitando sobras órfãs após desvincular).
  */
 export async function unlinkSeloPdfUrl(params: {
   selo: SeloItem;
   supabase: SupabaseClient | null;
-}): Promise<void> {
-  const { selo, supabase } = params;
+  moradoresCpf?: MoradorCpfItem[];
+  clearAllMoradoresOnSeal?: boolean;
+}): Promise<{ clearedMoradoresCount: number }> {
+  const { selo, supabase, moradoresCpf = [], clearAllMoradoresOnSeal = false } = params;
+  const previousUrlNorm = normalizePdfUrlKey(selo.laudo_pdf_url);
   let updatedVersion = (selo.version ?? 1) + 1;
   let updatedAt = new Date().toISOString();
 
@@ -410,6 +418,121 @@ export async function unlinkSeloPdfUrl(params: {
     version: updatedVersion,
     updated_at: updatedAt,
   });
+
+  const moradoresToClear = moradoresCpf.filter((m) => {
+    if (!m.id || m.selo_id !== selo.id) return false;
+    const hasPdfData = Boolean(
+      (m.pdf_url || "").trim() ||
+        (m.pdf_titulo || "").trim() ||
+        (m.pdf_titulo_base || "").trim(),
+    );
+    if (!hasPdfData) return false;
+    if (clearAllMoradoresOnSeal) return true;
+    if (!previousUrlNorm) return false;
+    return normalizePdfUrlKey(m.pdf_url) === previousUrlNorm;
+  });
+
+  let clearedMoradoresCount = 0;
+  for (const m of moradoresToClear) {
+    if (supabase) {
+      const { error } = await supabase
+        .from("moradores_cpf")
+        .update({
+          pdf_url: "",
+          pdf_titulo: "",
+          pdf_titulo_base: "",
+        })
+        .eq("id", m.id);
+      if (error) {
+        console.warn(`Aviso ao limpar PDF em moradores_cpf (${m.id}): ${error.message}`);
+      }
+    }
+    await db.moradores_cpf
+      .update(m.id, {
+        pdf_url: "",
+        pdf_titulo: "",
+        pdf_titulo_base: "",
+        updated_at: updatedAt,
+      })
+      .catch(() => {});
+    clearedMoradoresCount += 1;
+  }
+
+  return { clearedMoradoresCount };
+}
+
+export interface BatchUnlinkPdfResult {
+  unlinkedSelosCount: number;
+  clearedMoradoresCount: number;
+  errors: Array<{ seloId: string; numeroSelo: string; message: string }>;
+}
+
+/**
+ * Desvincula PDFs em lote de uma lista de selos (com concorrência controlada)
+ * no Supabase e no cache local Dexie, preparando o app para reenvio limpo.
+ * Nunca apaga selos, serviços, adições/supressões ou cadastros de moradores.
+ */
+export async function unlinkSeloPdfUrlsBatch(params: {
+  selos: SeloItem[];
+  supabase: SupabaseClient | null;
+  moradoresCpf?: MoradorCpfItem[];
+  clearAllMoradoresOnSeal?: boolean;
+  concurrency?: number;
+  onProgress?: (done: number, total: number, currentSelo: SeloItem) => void;
+}): Promise<BatchUnlinkPdfResult> {
+  const {
+    selos,
+    supabase,
+    moradoresCpf = [],
+    clearAllMoradoresOnSeal = false,
+    concurrency = 6,
+    onProgress,
+  } = params;
+
+  const uniqueSelos = Array.from(
+    new Map(selos.filter((s) => Boolean(s?.id)).map((s) => [s.id, s])).values(),
+  );
+  const total = uniqueSelos.length;
+  let unlinkedSelosCount = 0;
+  let clearedMoradoresCount = 0;
+  const errors: Array<{ seloId: string; numeroSelo: string; message: string }> = [];
+
+  if (total === 0) {
+    return { unlinkedSelosCount, clearedMoradoresCount, errors };
+  }
+
+  let nextIndex = 0;
+  let completed = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, total));
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < total) {
+      const currentIdx = nextIndex++;
+      const selo = uniqueSelos[currentIdx];
+      try {
+        const res = await unlinkSeloPdfUrl({
+          selo,
+          supabase,
+          moradoresCpf,
+          clearAllMoradoresOnSeal,
+        });
+        unlinkedSelosCount += 1;
+        clearedMoradoresCount += res.clearedMoradoresCount;
+      } catch (err) {
+        errors.push({
+          seloId: selo.id,
+          numeroSelo: selo.numero_selo,
+          message: err instanceof Error ? err.message : "Erro ao desvincular PDF.",
+        });
+      } finally {
+        completed += 1;
+        onProgress?.(completed, total, selo);
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  return { unlinkedSelosCount, clearedMoradoresCount, errors };
 }
 
 /**

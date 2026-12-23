@@ -237,4 +237,37 @@ describe("Núcleo + Poligonal informados para o lote", () => {
     });
     expect(res[0].matchedSelo).toBeNull();
   });
+
+  it("auditUploadedSealPdfs reconhece titular vindo de moradores_cpf e evita falso alerta de sem titular", () => {
+    const target = {
+      ...selo("a4-favela", "A4", "Favela de plástico - Corrego Genipapo", "1"),
+      laudo_pdf_url: "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view",
+    };
+
+    const reportWithoutMoradores = auditUploadedSealPdfs({
+      selos: [target],
+      servicos: [],
+    });
+    expect(reportWithoutMoradores.totalSemTitular).toBe(1);
+
+    const reportWithMoradores = auditUploadedSealPdfs({
+      selos: [target],
+      servicos: [],
+      moradoresCpf: [
+        {
+          selo_id: "a4-favela",
+          localizacao: "Favela de plástico - Corrego Genipapo",
+          poligonal: "1",
+          numero_selo: "A4",
+          proprietario: "Maria da Silva",
+          cpf: "123.456.789-01",
+          cpf_digits: "12345678901",
+        },
+      ],
+    });
+    expect(reportWithMoradores.totalSemTitular).toBe(0);
+    expect(reportWithMoradores.totalConformes).toBe(1);
+    expect(reportWithMoradores.items[0].titular).toBe("Maria da Silva");
+  });
 });
+
