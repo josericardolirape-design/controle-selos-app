@@ -71,7 +71,6 @@ import type {
 } from "../types/checklist";
 import { PWAInstallButton } from "./PWAInstallButton";
 import { AppsScriptHelperCard } from "./sync/AppsScriptHelperCard";
-import { ChecklistReviewPanel } from "./ChecklistReviewPanel";
 import { ActionClockBanner } from "./ActionClockBanner";
 
 const ExcelBatchImportTab = lazy(() =>
@@ -1034,20 +1033,23 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
             />
           </summary>
           <div className="space-y-3 p-3 sm:p-4 pt-0">
-        {/* Recuperação e revisão do Checklist */}
+        {/* Recuperação legada do Checklist (selos antigos auto-criados antes da trava) */}
         <details
           open={showChecklistTools}
           onToggle={(event) => setShowChecklistTools(event.currentTarget.open)}
           className="rounded-2xl border border-slate-200 bg-white"
         >
           <summary className="cursor-pointer px-4 py-3.5 text-sm font-bold text-slate-800">
-            Revisão e recuperação do Checklist
+            Ferramentas legadas do Checklist
             <span className="ml-2 text-xs font-normal text-slate-500">
-              Diagnósticos legados (opcional)
+              Apenas para desfazer importações antigas ou restaurar histórico de campo
             </span>
           </summary>
           <div className="space-y-3 p-3 sm:p-4 pt-0">
-            <ChecklistReviewPanel online={syncStatus.online} />
+            <p className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+              A criação automática de selos pelo Excel já está bloqueada e a conferência de valores/vínculos agora é centralizada em{" "}
+              <strong>Resumo → Teto Orçamentário → Auditoria única CPF</strong>. Use as opções abaixo apenas para limpar selos antigos ou recuperar alterações de campo.
+            </p>
             <section
               ref={conflictRecoveryRef}
               className="bg-white rounded-2xl border border-amber-300 p-4 sm:p-5 space-y-3"
@@ -1593,7 +1595,10 @@ export const SyncQueueView: React.FC<SyncQueueViewProps> = ({
                 )}
               </h2>
               <p className="text-xs text-slate-500">
-                Detecta duplicidades entre origens e reenvios. Registros com medições em ambos os candidatos ficam preservados para revisão; a limpeza não os apaga automaticamente.
+                Detecta linhas repetidas entre origens e reenvios. Registros com medições em ambos os candidatos ficam preservados para revisão; a limpeza não os apaga automaticamente.
+              </p>
+              <p className="text-[11px] font-medium text-violet-900 bg-violet-50 border border-violet-200 rounded-lg px-2.5 py-1.5">
+                Para evitar conflito: execute primeiro a <strong>Auditoria única CPF</strong> (em Resumo → Teto Orçamentário) para remover versões duplicadas de Excel ((1), _v2, Col. W zerada) e corrigir vínculos de PDF/CPF. Use esta ferramenta apenas depois, se ainda sobrar linha repetida.
               </p>
             </div>
 
