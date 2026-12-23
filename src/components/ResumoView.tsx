@@ -728,7 +728,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     setPdfFeedback(null);
     try {
       const supabase = isOnline ? getSupabaseClient() : null;
-      const res = await applyCpfUnifiedAuditPlan({ supabase, plan: cpfAuditPlan });
+      const res = await applyCpfUnifiedAuditPlan({
+        supabase,
+        plan: cpfAuditPlan,
+        canDeleteServices: canManageDeletes,
+      });
       if (res.updatedMoradores.length > 0 || res.deletedMoradorIds.length > 0) {
         const deletedSet = new Set(res.deletedMoradorIds);
         const updatedMap = new Map(res.updatedMoradores.map((m) => [m.id, m]));
@@ -738,12 +742,15 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             .map((row) => updatedMap.get(row.id) || row),
         );
       }
-      if (res.relinkedServicosMap.size > 0) {
+      if (res.deletedServicoIds.length > 0 || res.relinkedServicosMap.size > 0) {
+        const deletedServicosSet = new Set(res.deletedServicoIds);
         setAllServicosCache((prev) =>
-          prev.map((srv) => {
-            const nextSeloId = srv.id ? res.relinkedServicosMap.get(srv.id) : undefined;
-            return nextSeloId ? { ...srv, selo_id: nextSeloId } : srv;
-          }),
+          prev
+            .filter((srv) => !srv.id || !deletedServicosSet.has(srv.id))
+            .map((srv) => {
+              const nextSeloId = srv.id ? res.relinkedServicosMap.get(srv.id) : undefined;
+              return nextSeloId ? { ...srv, selo_id: nextSeloId } : srv;
+            }),
         );
       }
       if (res.clearedSeloPdfIds.length > 0) {
@@ -755,6 +762,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       const totalApplied =
         res.updatedMoradores.length +
         res.deletedMoradorIds.length +
+        res.deletedServicoIds.length +
         res.relinkedServicosMap.size +
         res.clearedSeloPdfIds.length;
       if (res.warnings.length > 0) {
@@ -773,7 +781,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     } finally {
       setApplyingCpfAudit(false);
     }
-  }, [applyingCpfAudit, cpfAuditPlan, isOnline]);
+  }, [applyingCpfAudit, canManageDeletes, cpfAuditPlan, isOnline]);
 
   const handleRemoveServiceOwnerItems = useCallback(
     async (auditKey: string, ownerNorm: string, ownerLabel: string, itemsToDelete: ServicoSeloItem[]) => {
@@ -3157,6 +3165,12 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   {cpfAuditPlan.totalAcoes > 0 ? (
                     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white/90 border border-violet-200 px-3 py-2">
                       <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-800">
+                        {cpfAuditPlan.totalPlanilhasExcelDuplicadasRemover > 0 && (
+                          <span className="text-rose-800">
+                            <strong>{cpfAuditPlan.totalPlanilhasExcelDuplicadasRemover}</strong>{" "}
+                            planilha(s) Excel duplicada(s) ({cpfAuditPlan.totalLinhasExcelDuplicadasRemover} linha(s)) a remover
+                          </span>
+                        )}
                         {cpfAuditPlan.totalPdfsDesvinculados > 0 && (
                           <span>
                             <strong>{cpfAuditPlan.totalPdfsDesvinculados}</strong> PDF(s) divergente(s) a desvincular
@@ -3203,6 +3217,37 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     <div className="flex items-center gap-2 text-emerald-800 font-semibold text-[11px]">
                       <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>Nenhum vínculo divergente ou pendente encontrado entre Excel, PDF e CPF.</span>
+                    </div>
+                  )}
+
+                  {cpfAuditPlan.duplicateExcelVersionGroups.length > 0 && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50/90 px-3 py-2 text-[11px] text-rose-950 space-y-1">
+                      <p className="font-bold">
+                        Planilhas Excel com versão duplicada (mantém apenas 1 por CPF, sempre preservando a que tem Col. W real):
+                      </p>
+                      <ul className="list-disc pl-4 space-y-0.5 max-h-36 overflow-y-auto">
+                        {cpfAuditPlan.duplicateExcelVersionGroups.slice(0, 20).map((g, idx) => (
+                          <li key={`${g.seloLabel}-${g.keptFile}-${idx}`}>
+                            <strong>{g.seloLabel}:</strong> mantida{" "}
+                            <span className="font-mono">{g.keptFile}</span> ({g.keptRowCount} itens · Col. W{" "}
+                            {formatCurrencyBRL(g.keptColWTotal)})
+                            {g.keptByColW ? " [preservada por ter Col. W]" : ""} · removida(s){" "}
+                            <span className="font-mono">
+                              {g.removedFiles
+                                .map(
+                                  (f) =>
+                                    `${f.fileName} (${f.rowCount} itens · Col. W ${formatCurrencyBRL(f.colWTotal)})`,
+                                )
+                                .join(", ")}
+                            </span>
+                          </li>
+                        ))}
+                        {cpfAuditPlan.duplicateExcelVersionGroups.length > 20 && (
+                          <li className="font-semibold">
+                            ... e mais {cpfAuditPlan.duplicateExcelVersionGroups.length - 20} grupo(s).
+                          </li>
+                        )}
+                      </ul>
                     </div>
                   )}
 

@@ -4,11 +4,19 @@ import type {
   SeloItem,
   ServicoSeloItem,
 } from "../types/checklist";
+import {
+  normalizeSeal,
+} from "../services/checklistClient";
 import { buildCpfUnifiedRegistry } from "./cpfUnifiedRegistry";
 import {
+  compareExcelFileVariants,
   extractDocumentFilenameMetadataFromLog,
+  extractExcelFileNamesFromLog,
   parseDocumentFilenameMetadata,
+  parseExcelFileVariant,
 } from "./documentFilenameParser";
+import { isRowAppAdded } from "./servicosFinancials";
+import { getItemValorFinal } from "./servicosGroup";
 
 function cleanCpf11(value: string | null | undefined): string {
   const digits = String(value || "").replace(/\D/g, "");
@@ -56,6 +64,21 @@ export interface CpfUnifiedAuditIssue {
   message: string;
 }
 
+export interface DuplicateExcelVersionGroup {
+  seloLabel: string;
+  cpfDigits?: string;
+  keptFile: string;
+  keptRowCount: number;
+  keptColWTotal: number;
+  removedFiles: Array<{
+    fileName: string;
+    rowCount: number;
+    colWTotal: number;
+  }>;
+  keptByColW: boolean;
+  itemsToDelete: ServicoSeloItem[];
+}
+
 export interface CpfUnifiedAuditPlan {
   totalCpfs: number;
   totalConfirmadosExcelPdf: number;
@@ -65,12 +88,16 @@ export interface CpfUnifiedAuditPlan {
     keep: MoradorCpfItem;
     removeItems: MoradorCpfItem[];
   }>;
+  duplicateExcelVersionGroups: DuplicateExcelVersionGroup[];
+  servicosExcelDuplicadosToDelete: ServicoSeloItem[];
   servicosToRelink: ServicoRelinkAction[];
   selosToClearPdfUrl: SeloPdfClearAction[];
   totalPdfsDesvinculados: number;
   totalPdfsRevinculados: number;
   totalCadastrosReligados: number;
   totalDuplicadosCpfRemover: number;
+  totalPlanilhasExcelDuplicadasRemover: number;
+  totalLinhasExcelDuplicadasRemover: number;
   totalServicosReligados: number;
   totalSelosPdfLimpos: number;
   totalAcoes: number;
@@ -311,10 +338,184 @@ export function buildCpfUnifiedAuditPlan(params: {
     }
   }
 
-  // 5) Religar selo_id de serviços com CPF explícito quando apontam para selo vazio/errado
-  const servicosToRelink: ServicoRelinkAction[] = [];
+  // 5) Detecta planilhas Excel duplicadas/versões diferentes no mesmo CPF/arquivo-base
+  //    Regra de segurança: preserva sempre a planilha que possui Col. W real (> 0) sobre
+  //    cópias vazias (R$ 0,00). Quando ambas possuem Col. W, mantém a versão original (0)
+  //    sem sufixo de cópia e remove todas as demais ((1), (2), _v2, Cópia de...).
+  interface ExcelFileBucket {
+    fileName: string;
+    variant: ReturnType<typeof parseExcelFileVariant>;
+    items: ServicoSeloItem[];
+    rowsWithColW: number;
+    colWTotal: number;
+    hasAppEdits: boolean;
+    cpfDigits: string;
+    seloLabel: string;
+    keys: Set<string>;
+  }
+
+  const excelBucketsByFile = new Map<string, ExcelFileBucket>();
   for (const srv of servicos) {
     if (!srv.id) continue;
+    if (isRowAppAdded(srv) || (srv.rowNumber ?? 0) > 0) continue;
+    const names = extractExcelFileNamesFromLog(srv.logRegistro || "");
+    if (names.length === 0) continue;
+    const fileName = names[names.length - 1].replace(/^.*[\\/]/, "").trim();
+    if (!fileName) continue;
+
+    const variant = parseExcelFileVariant(fileName);
+    const meta = extractDocumentFilenameMetadataFromLog(srv.logRegistro || "");
+    const cpfDigits = cleanCpf11(meta?.cpfDigits);
+    const rawSeal = String(
+      srv.seloConcatenado || `${srv.colunaI || ""}${srv.colunaJ || ""}`,
+    ).trim();
+    const sealKey = normalizeSeal(rawSeal);
+    const bucketScope = `${fileName}::${cpfDigits || sealKey || srv.selo_id || "global"}`;
+
+    let bucket = excelBucketsByFile.get(bucketScope);
+    if (!bucket) {
+      const keys = new Set<string>();
+      if (variant.canonicalBaseKey) {
+        keys.add(`base:${variant.canonicalBaseKey}`);
+      }
+      if (cpfDigits && sealKey) {
+        keys.add(`cpf:${cpfDigits}::selo:${sealKey}`);
+      }
+      bucket = {
+        fileName,
+        variant,
+        items: [],
+        rowsWithColW: 0,
+        colWTotal: 0,
+        hasAppEdits: false,
+        cpfDigits,
+        seloLabel: formatSeloLabel(srv.localizacaoTratada, srv.poligonalTratada, rawSeal),
+        keys,
+      };
+      excelBucketsByFile.set(bucketScope, bucket);
+    }
+
+    bucket.items.push(srv);
+    const vf = getItemValorFinal(srv);
+    if (vf !== null && vf > 0) {
+      bucket.rowsWithColW += 1;
+      bucket.colWTotal = Math.round((bucket.colWTotal + vf) * 100) / 100;
+    }
+    if (Number(srv.adicao ?? 0) > 0 || Number(srv.supressao ?? 0) > 0) {
+      bucket.hasAppEdits = true;
+    }
+  }
+
+  const keyToExcelBuckets = new Map<string, ExcelFileBucket[]>();
+  for (const bucket of excelBucketsByFile.values()) {
+    for (const k of bucket.keys) {
+      const list = keyToExcelBuckets.get(k) || [];
+      list.push(bucket);
+      keyToExcelBuckets.set(k, list);
+    }
+  }
+
+  const duplicateExcelVersionGroups: DuplicateExcelVersionGroup[] = [];
+  const servicosExcelDuplicadosToDelete: ServicoSeloItem[] = [];
+  const excelIdsMarkedForDelete = new Set<string>();
+  const visitedBuckets = new Set<ExcelFileBucket>();
+
+  for (const startBucket of excelBucketsByFile.values()) {
+    if (visitedBuckets.has(startBucket)) continue;
+    const component: ExcelFileBucket[] = [];
+    const queue = [startBucket];
+    visitedBuckets.add(startBucket);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      component.push(current);
+      for (const k of current.keys) {
+        for (const neighbor of keyToExcelBuckets.get(k) || []) {
+          if (!visitedBuckets.has(neighbor)) {
+            visitedBuckets.add(neighbor);
+            queue.push(neighbor);
+          }
+        }
+      }
+    }
+
+    const distinctFileNames = new Set(component.map((b) => b.fileName.toLowerCase()));
+    if (distinctFileNames.size <= 1) continue;
+
+    // Mescla buckets com mesmo nome de arquivo exato dentro do componente
+    const mergedByFile = new Map<string, ExcelFileBucket>();
+    for (const b of component) {
+      const key = b.fileName.toLowerCase();
+      const existing = mergedByFile.get(key);
+      if (!existing) {
+        mergedByFile.set(key, {
+          ...b,
+          items: [...b.items],
+          keys: new Set(b.keys),
+        });
+      } else {
+        existing.items.push(...b.items);
+        existing.rowsWithColW += b.rowsWithColW;
+        existing.colWTotal = Math.round((existing.colWTotal + b.colWTotal) * 100) / 100;
+        existing.hasAppEdits = existing.hasAppEdits || b.hasAppEdits;
+      }
+    }
+
+    const candidates = Array.from(mergedByFile.values());
+    // Ordenação:
+    // 1. Primeiro quem tem Col. W real (> 0) — evita apagar os valores reais quando o (0) veio zerado!
+    // 2. Depois quem tem adições/supressões manuais lançadas na própria linha
+    // 3. Por fim versão original (0) sem sufixo de cópia (e maior versão explícita se houver)
+    candidates.sort((a, b) => {
+      const aHasColW = a.rowsWithColW > 0 && a.colWTotal > 0;
+      const bHasColW = b.rowsWithColW > 0 && b.colWTotal > 0;
+      if (aHasColW !== bHasColW) return aHasColW ? -1 : 1;
+
+      if (a.hasAppEdits !== b.hasAppEdits) return a.hasAppEdits ? -1 : 1;
+
+      return compareExcelFileVariants(a.variant, b.variant);
+    });
+
+    const winner = candidates[0];
+    const losers = candidates.slice(1);
+    const itemsToDelete: ServicoSeloItem[] = [];
+    for (const loser of losers) {
+      for (const item of loser.items) {
+        if (item.id && !excelIdsMarkedForDelete.has(item.id)) {
+          excelIdsMarkedForDelete.add(item.id);
+          itemsToDelete.push(item);
+          servicosExcelDuplicadosToDelete.push(item);
+        }
+      }
+    }
+
+    if (itemsToDelete.length > 0) {
+      const winnerByColW =
+        winner.rowsWithColW > 0 &&
+        winner.colWTotal > 0 &&
+        losers.some(
+          (l) => l.rowsWithColW === 0 && compareExcelFileVariants(l.variant, winner.variant) < 0,
+        );
+      duplicateExcelVersionGroups.push({
+        seloLabel: winner.seloLabel,
+        ...(winner.cpfDigits ? { cpfDigits: winner.cpfDigits } : {}),
+        keptFile: winner.fileName,
+        keptRowCount: winner.items.length,
+        keptColWTotal: winner.colWTotal,
+        removedFiles: losers.map((l) => ({
+          fileName: l.fileName,
+          rowCount: l.items.length,
+          colWTotal: l.colWTotal,
+        })),
+        keptByColW: winnerByColW,
+        itemsToDelete,
+      });
+    }
+  }
+
+  // 6) Religar selo_id de serviços com CPF explícito quando apontam para selo vazio/errado
+  const servicosToRelink: ServicoRelinkAction[] = [];
+  for (const srv of servicos) {
+    if (!srv.id || excelIdsMarkedForDelete.has(srv.id)) continue;
     const logMeta = extractDocumentFilenameMetadataFromLog(srv.logRegistro || "");
     const srvCpf = cleanCpf11(logMeta?.cpfDigits);
     if (!srvCpf) continue;
@@ -388,6 +589,11 @@ export function buildCpfUnifiedAuditPlan(params: {
     (acc, g) => acc + g.removeItems.length,
     0,
   );
+  const totalPlanilhasExcelDuplicadasRemover = duplicateExcelVersionGroups.reduce(
+    (acc, g) => acc + g.removedFiles.length,
+    0,
+  );
+  const totalLinhasExcelDuplicadasRemover = servicosExcelDuplicadosToDelete.length;
   const totalServicosReligados = servicosToRelink.length;
   const totalSelosPdfLimpos = selosToClearPdfUrl.length;
   const totalAcoes =
@@ -395,6 +601,7 @@ export function buildCpfUnifiedAuditPlan(params: {
     totalPdfsRevinculados +
     totalCadastrosReligados +
     totalDuplicadosCpfRemover +
+    totalLinhasExcelDuplicadasRemover +
     totalServicosReligados +
     totalSelosPdfLimpos;
 
@@ -406,12 +613,16 @@ export function buildCpfUnifiedAuditPlan(params: {
     moradoresToUpdate,
     moradorActions,
     duplicateGroupsToClean,
+    duplicateExcelVersionGroups,
+    servicosExcelDuplicadosToDelete,
     servicosToRelink,
     selosToClearPdfUrl,
     totalPdfsDesvinculados,
     totalPdfsRevinculados,
     totalCadastrosReligados,
     totalDuplicadosCpfRemover,
+    totalPlanilhasExcelDuplicadasRemover,
+    totalLinhasExcelDuplicadasRemover,
     totalServicosReligados,
     totalSelosPdfLimpos,
     totalAcoes,

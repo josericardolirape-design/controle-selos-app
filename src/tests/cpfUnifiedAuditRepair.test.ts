@@ -50,8 +50,8 @@ function makeServico(overrides: Partial<ServicoSeloItem>): ServicoSeloItem {
     colO: { coluna: "O", titulo: "Serviço", valor: "Pintura", valorFormatado: "Pintura" },
     colP: { coluna: "P", titulo: "Unidade", valor: "M²", valorFormatado: "M²" },
     colQ: { coluna: "Q", titulo: "Quantidade", valor: "10", valorFormatado: "10" },
-    colW: { coluna: "W", titulo: "Valor final", valor: 1000, valorFormatado: "1.000,00" },
-    valorFinal: 1000,
+    colW: overrides.colW ?? { coluna: "W", titulo: "Valor final", valor: 1000, valorFormatado: "1.000,00" },
+    valorFinal: "valorFinal" in overrides ? overrides.valorFinal : 1000,
     precoUnitario: 100,
     adicao: 0,
     adicaoTitulo: "Adição",
@@ -167,5 +167,73 @@ describe("buildCpfUnifiedAuditPlan — auditoria única CPF (Excel + PDF)", () =
     expect(plan.duplicateGroupsToClean[0].keep.id).toBe("mor-com-pdf");
     expect(plan.duplicateGroupsToClean[0].removeItems[0].id).toBe("mor-dup-sem-pdf");
     expect(plan.totalConfirmadosExcelPdf).toBe(0);
+  });
+
+  it("remove versões duplicadas de Excel mantendo a versão (0) quando ambas têm Col. W preenchida", () => {
+    const servicos: ServicoSeloItem[] = [
+      makeServico({
+        id: "srv-m-orig",
+        seloConcatenado: "F2",
+        localizacaoTratada: "Alto da telha - Passarinho",
+        poligonalTratada: "1",
+        valorFinal: 18012.39,
+        colW: { coluna: "W", titulo: "Valor final", valor: 18012.39, valorFormatado: "18.012,39" },
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QF_U02_LE_70571699499_Michelle_Maria_de_Melo.xlsx)",
+      }),
+      makeServico({
+        id: "srv-m-copy1",
+        seloConcatenado: "F2",
+        localizacaoTratada: "Alto da telha - Passarinho",
+        poligonalTratada: "1",
+        valorFinal: 18012.39,
+        colW: { coluna: "W", titulo: "Valor final", valor: 18012.39, valorFormatado: "18.012,39" },
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QF_U02_LE_70571699499_Michelle_Maria_de_Melo (1).xlsx)",
+      }),
+    ];
+
+    const plan = buildCpfUnifiedAuditPlan({ servicos, moradoresCpf: [], selos, areas });
+    expect(plan.totalPlanilhasExcelDuplicadasRemover).toBe(1);
+    expect(plan.totalLinhasExcelDuplicadasRemover).toBe(1);
+    expect(plan.duplicateExcelVersionGroups[0].keptFile).toBe(
+      "QF_U02_LE_70571699499_Michelle_Maria_de_Melo.xlsx",
+    );
+    expect(plan.duplicateExcelVersionGroups[0].keptByColW).toBe(false);
+    expect(plan.servicosExcelDuplicadosToDelete.map((s) => s.id)).toEqual(["srv-m-copy1"]);
+  });
+
+  it("preserva a versão (1) quando a versão (0) veio com Col. W zerada (R$ 0,00) — caso Ana Carolina", () => {
+    const servicos: ServicoSeloItem[] = [
+      makeServico({
+        id: "srv-ana-zero",
+        seloConcatenado: "E2",
+        localizacaoTratada: "Rua Avenca / Alto José do Pinho e Mangabeira",
+        poligonalTratada: "1",
+        valorFinal: null,
+        colW: { coluna: "W", titulo: "Valor final", valor: "", valorFormatado: "" },
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QE_U02_LE_15421935400_Ana_Carolina_de_Franca_da_Silva.xlsx)",
+      }),
+      makeServico({
+        id: "srv-ana-colw",
+        seloConcatenado: "E2",
+        localizacaoTratada: "Rua Avenca / Alto José do Pinho e Mangabeira",
+        poligonalTratada: "1",
+        valorFinal: 14726.07,
+        colW: { coluna: "W", titulo: "Valor final", valor: 14726.07, valorFormatado: "14.726,07" },
+        logRegistro:
+          "[18/12/2026] Admin: Importado via Excel (QE_U02_LE_15421935400_Ana_Carolina_de_Franca_da_Silva (1).xlsx)",
+      }),
+    ];
+
+    const plan = buildCpfUnifiedAuditPlan({ servicos, moradoresCpf: [], selos, areas });
+    expect(plan.totalPlanilhasExcelDuplicadasRemover).toBe(1);
+    expect(plan.duplicateExcelVersionGroups[0].keptFile).toBe(
+      "QE_U02_LE_15421935400_Ana_Carolina_de_Franca_da_Silva (1).xlsx",
+    );
+    expect(plan.duplicateExcelVersionGroups[0].keptByColW).toBe(true);
+    expect(plan.duplicateExcelVersionGroups[0].keptColWTotal).toBe(14726.07);
+    expect(plan.servicosExcelDuplicadosToDelete.map((s) => s.id)).toEqual(["srv-ana-zero"]);
   });
 });
