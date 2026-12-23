@@ -62,6 +62,11 @@ import {
   cleanupStaleMoradoresCpfDuplicates,
   loadMoradoresCpfRegistry,
 } from "../services/moradoresCpfSync";
+import { applyCpfUnifiedAuditPlan } from "../services/cpfUnifiedAuditService";
+import {
+  buildCpfUnifiedAuditPlan,
+  type CpfUnifiedAuditPlan,
+} from "../utils/cpfUnifiedAuditRepair";
 import {
   createBudgetAuditLookupIndex,
   extractBudgetAuditLogOwners,
@@ -171,6 +176,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     ownerNorm: string;
   } | null>(null);
   const [removingServiceOwnerKey, setRemovingServiceOwnerKey] = useState<string | null>(null);
+  const [cpfAuditPlan, setCpfAuditPlan] = useState<CpfUnifiedAuditPlan | null>(null);
+  const [applyingCpfAudit, setApplyingCpfAudit] = useState(false);
 
   // Filtros recolhíveis no celular para liberar visão imediata dos KPIs
   const [filtersExpanded, setFiltersExpanded] = useState(false);
@@ -701,6 +708,72 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     },
     [cleaningDuplicateCpfs, isOnline],
   );
+
+  const handleRunUnifiedCpfAudit = useCallback(() => {
+    setError("");
+    setPdfFeedback(null);
+    const plan = buildCpfUnifiedAuditPlan({
+      servicos: allServicosCache,
+      moradoresCpf: allMoradoresCpfCache,
+      selos: selosAtivos,
+      areas,
+    });
+    setCpfAuditPlan(plan);
+  }, [allMoradoresCpfCache, allServicosCache, areas, selosAtivos]);
+
+  const handleApplyUnifiedCpfAudit = useCallback(async () => {
+    if (!cpfAuditPlan || cpfAuditPlan.totalAcoes === 0 || applyingCpfAudit) return;
+    setApplyingCpfAudit(true);
+    setError("");
+    setPdfFeedback(null);
+    try {
+      const supabase = isOnline ? getSupabaseClient() : null;
+      const res = await applyCpfUnifiedAuditPlan({ supabase, plan: cpfAuditPlan });
+      if (res.updatedMoradores.length > 0 || res.deletedMoradorIds.length > 0) {
+        const deletedSet = new Set(res.deletedMoradorIds);
+        const updatedMap = new Map(res.updatedMoradores.map((m) => [m.id, m]));
+        setAllMoradoresCpfCache((prev) =>
+          prev
+            .filter((row) => !deletedSet.has(row.id))
+            .map((row) => updatedMap.get(row.id) || row),
+        );
+      }
+      if (res.relinkedServicosMap.size > 0) {
+        setAllServicosCache((prev) =>
+          prev.map((srv) => {
+            const nextSeloId = srv.id ? res.relinkedServicosMap.get(srv.id) : undefined;
+            return nextSeloId ? { ...srv, selo_id: nextSeloId } : srv;
+          }),
+        );
+      }
+      if (res.clearedSeloPdfIds.length > 0) {
+        const clearedSet = new Set(res.clearedSeloPdfIds);
+        setAllSelosCache((prev) =>
+          prev.map((s) => (clearedSet.has(s.id) ? { ...s, laudo_pdf_url: "" } : s)),
+        );
+      }
+      const totalApplied =
+        res.updatedMoradores.length +
+        res.deletedMoradorIds.length +
+        res.relinkedServicosMap.size +
+        res.clearedSeloPdfIds.length;
+      if (res.warnings.length > 0) {
+        setError(res.warnings[0]);
+      } else {
+        setPdfFeedback(
+          `Auditoria única CPF aplicada (${totalApplied} ajuste(s)): vínculos de PDF, Excel e CPF atualizados${res.remoteSynced ? " no Supabase." : " localmente."}`,
+        );
+        window.setTimeout(() => setPdfFeedback(null), 7000);
+      }
+      setCpfAuditPlan(null);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Falha ao aplicar a auditoria única de CPF.",
+      );
+    } finally {
+      setApplyingCpfAudit(false);
+    }
+  }, [applyingCpfAudit, cpfAuditPlan, isOnline]);
 
   const handleRemoveServiceOwnerItems = useCallback(
     async (auditKey: string, ownerNorm: string, ownerLabel: string, itemsToDelete: ServicoSeloItem[]) => {
@@ -3044,7 +3117,114 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     className="w-full min-h-[40px] pl-9 pr-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:bg-white focus:border-rose-400 focus:outline-none"
                   />
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleRunUnifiedCpfAudit}
+                  disabled={applyingCpfAudit}
+                  className="min-h-[40px] px-3.5 rounded-xl border border-violet-300 bg-violet-50 hover:bg-violet-100 disabled:opacity-60 text-[#5b21b6] text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${applyingCpfAudit ? "animate-spin" : ""}`} />
+                  <span>Auditoria única CPF</span>
+                </button>
               </div>
+
+              {cpfAuditPlan && (
+                <div className="rounded-xl border border-violet-200 bg-violet-50/75 px-4 py-3 text-xs text-slate-900 space-y-2.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2.5">
+                    <div className="space-y-0.5">
+                      <p className="font-bold text-[#4c1d95]">
+                        Resultado da Auditoria Única CPF (Excel + PDF)
+                      </p>
+                      <p className="text-[11px] text-slate-700">
+                        <strong>{cpfAuditPlan.totalCpfs}</strong> CPF(s) analisado(s) ·{" "}
+                        <strong className="text-emerald-800">
+                          {cpfAuditPlan.totalConfirmadosExcelPdf} Excel + PDF confirmado(s)
+                        </strong>{" "}
+                        · Nenhum serviço ou adição/supressão manual será excluído.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setCpfAuditPlan(null)}
+                      className="text-slate-500 hover:text-slate-800 p-1"
+                      aria-label="Fechar auditoria CPF"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  {cpfAuditPlan.totalAcoes > 0 ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white/90 border border-violet-200 px-3 py-2">
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-800">
+                        {cpfAuditPlan.totalPdfsDesvinculados > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalPdfsDesvinculados}</strong> PDF(s) divergente(s) a desvincular
+                          </span>
+                        )}
+                        {cpfAuditPlan.totalPdfsRevinculados > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalPdfsRevinculados}</strong> PDF(s) ao CPF correto
+                          </span>
+                        )}
+                        {cpfAuditPlan.totalCadastrosReligados > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalCadastrosReligados}</strong> cadastro(s) a religar
+                          </span>
+                        )}
+                        {cpfAuditPlan.totalServicosReligados > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalServicosReligados}</strong> serviço(s) a religar ao selo
+                          </span>
+                        )}
+                        {cpfAuditPlan.totalDuplicadosCpfRemover > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalDuplicadosCpfRemover}</strong> CPF(s) duplicado(s) a mesclar
+                          </span>
+                        )}
+                        {cpfAuditPlan.totalSelosPdfLimpos > 0 && (
+                          <span>
+                            <strong>{cpfAuditPlan.totalSelosPdfLimpos}</strong> link(s) errado(s) de selo a limpar
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={applyingCpfAudit}
+                        onClick={() => void handleApplyUnifiedCpfAudit()}
+                        className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#5b21b6] hover:bg-[#4c1d95] disabled:opacity-60 text-white text-xs font-bold shrink-0"
+                      >
+                        {applyingCpfAudit
+                          ? "Aplicando..."
+                          : `Aplicar correções (${cpfAuditPlan.totalAcoes})`}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-emerald-800 font-semibold text-[11px]">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>Nenhum vínculo divergente ou pendente encontrado entre Excel, PDF e CPF.</span>
+                    </div>
+                  )}
+
+                  {cpfAuditPlan.issues.length > 0 && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-[11px] text-amber-950 space-y-1">
+                      <p className="font-bold">
+                        {cpfAuditPlan.issues.length} ponto(s) para conferência manual:
+                      </p>
+                      <ul className="list-disc pl-4 space-y-0.5 max-h-28 overflow-y-auto">
+                        {cpfAuditPlan.issues.slice(0, 15).map((issue, idx) => (
+                          <li key={`${issue.code}-${issue.seloLabel}-${idx}`}>{issue.message}</li>
+                        ))}
+                        {cpfAuditPlan.issues.length > 15 && (
+                          <li className="font-semibold">
+                            ... e mais {cpfAuditPlan.issues.length - 15} ponto(s).
+                          </li>
+                        )}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selosOrcamentoFiltrados.length === 0 ? (
                 <p className="text-xs text-slate-500 py-4 text-center">
@@ -3377,14 +3557,6 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 {item.origensMixtas && item.origensResumo && (
                                   <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
                                     {item.origensResumo}
-                                  </div>
-                                )}
-                                {(item.duplicatasIgnoradas ?? 0) > 0 && (
-                                  <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
-                                    {item.duplicatasIgnoradas} linha(s) duplicada(s) ignorada(s)
-                                    <br />
-                                    Evitado:{" "}
-                                    {formatCurrencyBRL(item.valorDuplicadoIgnorado ?? 0)}
                                   </div>
                                 )}
                                 {(() => {

@@ -5,7 +5,22 @@ import {
   parseMoneyValue,
 } from "../services/checklistClient";
 import { extractPolyCore } from "./acompanhamentoSelosBatch";
-import { parseDocumentFilenameMetadata } from "./documentFilenameParser";
+import {
+  compareExcelFileVariants,
+  extractExcelFileNamesFromLog,
+  parseDocumentFilenameMetadata,
+  parseExcelFileVariant,
+} from "./documentFilenameParser";
+
+export interface ExcelVersionConflict {
+  scope: "lote" | "banco";
+  keptFile: string;
+  blockedFiles: string[];
+  blockedRowCount: number;
+  cpfDigits?: string;
+  selo?: string;
+  reason: string;
+}
 
 export type DuplicateStatus = "novo" | "duplicado_banco" | "duplicado_lote";
 
@@ -956,11 +971,122 @@ export function classifyBatchDuplicates(
   novos: ExcelParsedServicoRow[];
   duplicadosBanco: ExcelParsedServicoRow[];
   duplicadosLote: ExcelParsedServicoRow[];
+  versionConflicts: ExcelVersionConflict[];
 } {
   const ignoreLegacy = Boolean(options?.ignoreLegacySheetRows);
   const replacePrevExcelOnSameSeals = Boolean(options?.replaceExistingExcelOnUploadedSeals);
   const knownAreaNames = options?.knownAreaNames;
   const uploadedSeloIds = options?.uploadedSeloIds;
+
+  // Helpers locais para identificar a planilha-base e o CPF+selo de forma única
+  const extractValidCpf11 = (rawCpf: string | null | undefined, fileName: string): string => {
+    const fromCell = String(rawCpf || "").replace(/\D/g, "");
+    if (fromCell.length === 11) return fromCell;
+    const fromFile = parseDocumentFilenameMetadata(fileName)?.cpfDigits || "";
+    return fromFile.length === 11 ? fromFile : "";
+  };
+
+  // TRAVA DE VERSÃO NO LOTE (sempre ativa, mesmo com "Substituir Excel anterior" ligado):
+  // se o usuário selecionar duas ou mais cópias/versões da mesma planilha ou do mesmo CPF+selo,
+  // mantém apenas 1 variante vencedora (maior versão explícita ou arquivo original sem "(1)")
+  // e bloqueia automaticamente todas as linhas das outras versões.
+  const versionConflicts: ExcelVersionConflict[] = [];
+  const blockedInBatchByFile = new Map<string, { keptFile: string; conflictKey: string }>();
+  const batchFileInfoMap = new Map<
+    string,
+    {
+      fileName: string;
+      variant: ReturnType<typeof parseExcelFileVariant>;
+      keys: Set<string>;
+      cpfDigits: string;
+      selo: string;
+      rowCount: number;
+    }
+  >();
+
+  for (const row of parsedRows) {
+    const fileName = String(row.sourceFile || "").trim();
+    if (!fileName) continue;
+    let info = batchFileInfoMap.get(fileName);
+    if (!info) {
+      info = {
+        fileName,
+        variant: parseExcelFileVariant(fileName),
+        keys: new Set<string>(),
+        cpfDigits: "",
+        selo: "",
+        rowCount: 0,
+      };
+      if (info.variant.canonicalBaseKey) {
+        info.keys.add(`base:${info.variant.canonicalBaseKey}`);
+      }
+      batchFileInfoMap.set(fileName, info);
+    }
+    info.rowCount += 1;
+    const cpfDigits = extractValidCpf11(row.cpf, fileName);
+    const sealKey = normalizeSeal(row.seloConcatenado);
+    if (cpfDigits && !info.cpfDigits) info.cpfDigits = cpfDigits;
+    if (sealKey && !info.selo) info.selo = String(row.seloConcatenado || "").trim();
+    if (cpfDigits && sealKey) {
+      info.keys.add(`cpf:${cpfDigits}::selo:${sealKey}`);
+    }
+  }
+
+  const keyToBatchFiles = new Map<string, string[]>();
+  for (const info of batchFileInfoMap.values()) {
+    for (const k of info.keys) {
+      const list = keyToBatchFiles.get(k) || [];
+      list.push(info.fileName);
+      keyToBatchFiles.set(k, list);
+    }
+  }
+
+  // Agrupa arquivos conectados por chave compartilhada (base ou CPF+selo)
+  const visitedFiles = new Set<string>();
+  for (const fileName of batchFileInfoMap.keys()) {
+    if (visitedFiles.has(fileName)) continue;
+    const component: string[] = [];
+    const queue = [fileName];
+    visitedFiles.add(fileName);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      component.push(current);
+      const info = batchFileInfoMap.get(current);
+      if (!info) continue;
+      for (const k of info.keys) {
+        const neighbors = keyToBatchFiles.get(k) || [];
+        for (const n of neighbors) {
+          if (!visitedFiles.has(n)) {
+            visitedFiles.add(n);
+            queue.push(n);
+          }
+        }
+      }
+    }
+    if (component.length <= 1) continue;
+
+    const sorted = component
+      .map((name) => batchFileInfoMap.get(name)!)
+      .sort((a, b) => compareExcelFileVariants(a.variant, b.variant));
+    const winner = sorted[0];
+    const losers = sorted.slice(1);
+    const conflictKey = `lote:${winner.fileName}`;
+    for (const loser of losers) {
+      blockedInBatchByFile.set(loser.fileName, {
+        keptFile: winner.fileName,
+        conflictKey,
+      });
+    }
+    versionConflicts.push({
+      scope: "lote",
+      keptFile: winner.fileName,
+      blockedFiles: losers.map((l) => l.fileName),
+      blockedRowCount: losers.reduce((acc, l) => acc + l.rowCount, 0),
+      ...(winner.cpfDigits ? { cpfDigits: winner.cpfDigits } : {}),
+      ...(winner.selo ? { selo: winner.selo } : {}),
+      reason: `Apenas 1 versão é permitida por planilha/CPF. Mantida "${winner.fileName}".`,
+    });
+  }
 
   const uploadedSealKeys = new Set<string>();
   const uploadedSealSpecs: Array<{ seloNorm: string; polyCore: string; loc: string }> = [];
@@ -990,6 +1116,9 @@ export function classifyBatchDuplicates(
   const existingQtyByKey = new Map<string, number[]>();
   const existingHashes = new Set<string>();
   const existingTricotomiaKeys = new Set<string>();
+  // Índice para trava de versão contra o banco (quando substituição está desligada)
+  const existingFilesByBaseKey = new Map<string, Set<string>>();
+  const existingFilesByCpfSeal = new Map<string, Set<string>>();
 
   const pushQty = (key: string, qty: number | null) => {
     if (qty === null || !Number.isFinite(qty)) return;
@@ -1040,6 +1169,30 @@ export function classifyBatchDuplicates(
     }
     if (row.import_hash) {
       existingHashes.add(String(row.import_hash));
+    }
+    if (!isLegacySheetSource(row) && !isAppAddedSource(row)) {
+      const logFileNames = extractExcelFileNamesFromLog(String(row.log_registro || ""));
+      const seloMergedForVersion =
+        String(row.selo_concatenado || "").trim() ||
+        `${String(row.coluna_i || "").trim()}${String(row.coluna_j || "").trim()}`;
+      const existingSealKey = normalizeSeal(seloMergedForVersion);
+      for (const existingFileName of logFileNames) {
+        const cleanExistingName = existingFileName.replace(/^.*[\\/]/, "").trim();
+        if (!cleanExistingName) continue;
+        const exVariant = parseExcelFileVariant(cleanExistingName);
+        if (exVariant.canonicalBaseKey) {
+          const set = existingFilesByBaseKey.get(exVariant.canonicalBaseKey) || new Set<string>();
+          set.add(cleanExistingName);
+          existingFilesByBaseKey.set(exVariant.canonicalBaseKey, set);
+        }
+        const exCpf = extractValidCpf11(undefined, cleanExistingName);
+        if (exCpf && existingSealKey) {
+          const csKey = `${exCpf}::${existingSealKey}`;
+          const set = existingFilesByCpfSeal.get(csKey) || new Set<string>();
+          set.add(cleanExistingName);
+          existingFilesByCpfSeal.set(csKey, set);
+        }
+      }
     }
     const baseKey = extractBaseKeyFromExistingRow(row, knownAreaNames);
     const hasLaudo = normalizeText(String(row.laudo || "")) !== "";
@@ -1097,7 +1250,76 @@ export function classifyBatchDuplicates(
   const duplicadosBanco: ExcelParsedServicoRow[] = [];
   const duplicadosLote: ExcelParsedServicoRow[] = [];
 
+  const dbConflictAggregator = new Map<string, ExcelVersionConflict>();
+
   for (const row of parsedRows) {
+    // 1) Trava de versão dentro do próprio lote (bloqueia cópia/versão duplicada antes da deduplicação por linha)
+    const batchBlock = blockedInBatchByFile.get(String(row.sourceFile || "").trim());
+    if (batchBlock) {
+      const updated: ExcelParsedServicoRow = {
+        ...row,
+        duplicateStatus: "duplicado_lote",
+        duplicateReason: `Trava de versão (mesmo lote): outra versão desta planilha foi mantida (${batchBlock.keptFile}). Apenas 1 versão é permitida por planilha/CPF.`,
+      };
+      classified.push(updated);
+      duplicadosLote.push(updated);
+      continue;
+    }
+
+    // 2) Trava de versão contra o banco (ativa quando "Substituir Excel anterior" não está marcado)
+    if (!replacePrevExcelOnSameSeals) {
+      const incomingFile = String(row.sourceFile || "").replace(/^.*[\\/]/, "").trim();
+      const incomingFileLower = incomingFile.toLowerCase();
+      const incomingVariant = parseExcelFileVariant(incomingFile);
+      const incomingCpf = extractValidCpf11(row.cpf, incomingFile);
+      const incomingSealKey = normalizeSeal(row.seloConcatenado);
+      const matchedActiveFiles = new Set<string>();
+
+      if (incomingVariant.canonicalBaseKey) {
+        const byBase = existingFilesByBaseKey.get(incomingVariant.canonicalBaseKey);
+        if (byBase) {
+          for (const f of byBase) {
+            if (f.toLowerCase() !== incomingFileLower) matchedActiveFiles.add(f);
+          }
+        }
+      }
+      if (incomingCpf && incomingSealKey) {
+        const byCpfSeal = existingFilesByCpfSeal.get(`${incomingCpf}::${incomingSealKey}`);
+        if (byCpfSeal) {
+          for (const f of byCpfSeal) {
+            if (f.toLowerCase() !== incomingFileLower) matchedActiveFiles.add(f);
+          }
+        }
+      }
+
+      if (matchedActiveFiles.size > 0) {
+        const existingActiveFile = Array.from(matchedActiveFiles)[0];
+        const aggKey = `${existingActiveFile}::${incomingFile}`;
+        let agg = dbConflictAggregator.get(aggKey);
+        if (!agg) {
+          agg = {
+            scope: "banco",
+            keptFile: existingActiveFile,
+            blockedFiles: [incomingFile],
+            blockedRowCount: 0,
+            ...(incomingCpf ? { cpfDigits: incomingCpf } : {}),
+            ...(row.seloConcatenado ? { selo: row.seloConcatenado } : {}),
+            reason: `Já existe outra versão ativa no banco ("${existingActiveFile}"). Ative "Substituir Excel anterior" para trocar sem acumular.`,
+          };
+          dbConflictAggregator.set(aggKey, agg);
+        }
+        agg.blockedRowCount += 1;
+        const updated: ExcelParsedServicoRow = {
+          ...row,
+          duplicateStatus: "duplicado_banco",
+          duplicateReason: `Trava de versão: já existe outra versão desta planilha ativa no banco (${existingActiveFile}). Ative "Substituir Excel anterior" para trocar sem acumular.`,
+        };
+        classified.push(updated);
+        duplicadosBanco.push(updated);
+        continue;
+      }
+    }
+
     const effectiveBaseKey = buildServicoBaseKey(
       {
         localizacao: row.localizacaoTratada,
@@ -1246,11 +1468,16 @@ export function classifyBatchDuplicates(
     novos.push(updated);
   }
 
+  for (const agg of dbConflictAggregator.values()) {
+    versionConflicts.push(agg);
+  }
+
   return {
     rows: classified,
     novos,
     duplicadosBanco,
     duplicadosLote,
+    versionConflicts,
   };
 }
 

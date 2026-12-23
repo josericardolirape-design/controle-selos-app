@@ -148,6 +148,169 @@ export function parseDocumentFilenameMetadata(
   };
 }
 
+export type ExcelFileVariantKind = "original" | "copia" | "versao";
+
+export interface ExcelFileVariantInfo {
+  /** Nome original do arquivo (sem caminho de pasta). */
+  originalFileName: string;
+  /** Nome-base sem sufixos de cópia/versão (preserva extensão). */
+  baseFileName: string;
+  /** Chave normalizada do nome-base (sem extensão nem sufixos de cópia/versão). */
+  canonicalBaseKey: string;
+  kind: ExcelFileVariantKind;
+  /** Versão explícita, ex.: `(02)` -> 2, `_v3` -> 3, `-rev2` -> 2. */
+  versionNumber: number | null;
+  /** Índice de cópia automática, ex.: `(1)` -> 1, `Cópia de` -> 1. */
+  copyIndex: number | null;
+  label: string;
+}
+
+const EXCEL_VERSION_TOKEN_SUFFIX =
+  /^(.*?)[\s_-]+(?:v|ver|vers[aã]o|rev|revis[aã]o)[\s._-]*0*(\d{1,3})$/i;
+const EXCEL_COPY_WORD_SUFFIX =
+  /^(.*?)[\s_-]+(?:c[oó]pia|copy)(?:[\s_-]*0*(\d{1,3}))?$/i;
+
+function normalizeBaseKeyPart(value: string): string {
+  return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Identifica cópias e versões de uma mesma planilha Excel pelo nome do arquivo:
+ * - Cópias: `(1)`, `(2)`, `Cópia de ...`, `Copy of ...`, `- copia`, `_copy2`
+ * - Versões: `(01)`, `(02)`, `_v2`, `-v03`, ` rev2`, `versao 2`
+ */
+export function parseExcelFileVariant(rawFileName: string): ExcelFileVariantInfo {
+  const originalFileName = String(rawFileName || "")
+    .replace(/^.*[\\/]/, "")
+    .trim();
+  const extMatch = originalFileName.match(DOC_EXTENSIONS);
+  const ext = extMatch ? extMatch[0] : "";
+  let stem = ext ? originalFileName.slice(0, -ext.length).trim() : originalFileName;
+
+  let versionNumber: number | null = null;
+  let versionLabel: string | null = null;
+  let copyIndex: number | null = null;
+
+  for (let guard = 0; guard < 5; guard += 1) {
+    const parenMatch = stem.match(TRAILING_PAREN_NUMBER);
+    if (parenMatch && parenMatch[1].trim()) {
+      const digits = parenMatch[2];
+      if (/^0\d+$/.test(digits)) {
+        if (versionNumber === null) {
+          versionNumber = Number(digits);
+          versionLabel = digits;
+        }
+      } else if (copyIndex === null) {
+        copyIndex = Number(digits);
+      }
+      stem = parenMatch[1].trim();
+      continue;
+    }
+
+    const versionMatch = stem.match(EXCEL_VERSION_TOKEN_SUFFIX);
+    if (versionMatch && versionMatch[1].trim()) {
+      const digits = versionMatch[2];
+      if (versionNumber === null) {
+        versionNumber = Number(digits);
+        versionLabel = digits;
+      }
+      stem = versionMatch[1].trim();
+      continue;
+    }
+
+    const copyWordMatch = stem.match(EXCEL_COPY_WORD_SUFFIX);
+    if (copyWordMatch && copyWordMatch[1].trim()) {
+      if (copyIndex === null) {
+        copyIndex = copyWordMatch[2] ? Math.max(1, Number(copyWordMatch[2])) : 1;
+      }
+      stem = copyWordMatch[1].trim();
+      continue;
+    }
+
+    break;
+  }
+
+  if (COPY_PREFIX.test(stem)) {
+    const withoutPrefix = stem.replace(COPY_PREFIX, "").trim();
+    if (withoutPrefix) {
+      stem = withoutPrefix;
+      if (copyIndex === null) copyIndex = 1;
+    }
+  }
+
+  const kind: ExcelFileVariantKind =
+    copyIndex !== null ? "copia" : versionNumber !== null ? "versao" : "original";
+  const parts: string[] = [];
+  if (versionLabel !== null) parts.push(`Versão ${versionLabel}`);
+  if (copyIndex !== null) {
+    parts.push(versionLabel !== null ? `cópia (${copyIndex})` : `Cópia (${copyIndex})`);
+  }
+
+  return {
+    originalFileName,
+    baseFileName: `${stem}${ext}`,
+    canonicalBaseKey: normalizeBaseKeyPart(stem),
+    kind,
+    versionNumber,
+    copyIndex,
+    label: parts.length > 0 ? parts.join(" · ") : "Original",
+  };
+}
+
+/**
+ * Ordena duas variantes da mesma planilha Excel colocando primeiro a versão que deve ser mantida:
+ * maior versão explícita primeiro; em empate, o arquivo original sem sufixo de cópia;
+ * depois a cópia de menor índice; por fim ordem estável pelo nome.
+ */
+export function compareExcelFileVariants(
+  a: ExcelFileVariantInfo,
+  b: ExcelFileVariantInfo,
+): number {
+  const va = a.versionNumber ?? 0;
+  const vb = b.versionNumber ?? 0;
+  if (va !== vb) return vb - va;
+
+  const aIsCopy = a.copyIndex !== null;
+  const bIsCopy = b.copyIndex !== null;
+  if (aIsCopy !== bIsCopy) return aIsCopy ? 1 : -1;
+
+  if (aIsCopy && bIsCopy && a.copyIndex !== b.copyIndex) {
+    return (a.copyIndex ?? 0) - (b.copyIndex ?? 0);
+  }
+
+  return a.originalFileName.localeCompare(b.originalFileName, "pt-BR", {
+    numeric: true,
+    sensitivity: "base",
+  });
+}
+
+/**
+ * Extrai todos os nomes de arquivo Excel citados em `Importado via Excel (...)`
+ * preservando parênteses internos como `(1).xlsx` ou `(02).xlsx`.
+ */
+export function extractExcelFileNamesFromLog(logRegistro: string): string[] {
+  const raw = String(logRegistro || "");
+  if (!raw) return [];
+
+  const results: string[] = [];
+  const markerRegex = /Importado\s+via\s+Excel\s*\(/gi;
+  let hit: RegExpExecArray | null;
+  while ((hit = markerRegex.exec(raw)) !== null) {
+    const rest = raw.slice(hit.index + hit[0].length);
+    const segment = rest.split(/\s*\|\s*|\r?\n/)[0] || "";
+    const closeIdx = segment.lastIndexOf(")");
+    const candidate = (closeIdx >= 0 ? segment.slice(0, closeIdx) : segment).trim();
+    if (candidate) results.push(candidate);
+  }
+  return results;
+}
+
 /**
  * Recupera metadados (selo, CPF e titular) de registros antigos cujo `logRegistro`
  * gravou o nome do arquivo Excel, ex.:
@@ -159,12 +322,7 @@ export function extractDocumentFilenameMetadataFromLog(
   const raw = String(logRegistro || "").trim();
   if (!raw) return null;
 
-  const candidates: string[] = [];
-  const excelLogRegex = /Importado\s+via\s+Excel\s*\(([^)\n]+)\)/gi;
-  for (const match of raw.matchAll(excelLogRegex)) {
-    const name = String(match[1] || "").trim();
-    if (name) candidates.push(name);
-  }
+  const candidates = extractExcelFileNamesFromLog(raw);
 
   // Prefere a ocorrência mais recente (final do log)
   for (let i = candidates.length - 1; i >= 0; i -= 1) {
@@ -176,10 +334,11 @@ export function extractDocumentFilenameMetadataFromLog(
 
   // Fallback: busca direta do padrão Q<x>_U<y>_<tipo>_<cpf>_<nome> dentro do log
   const directPattern =
-    /\b(q[a-z]{1,2}[_-][a-z]\d{1,4}[a-z]{0,2}[_-][a-z0-9]+[_-]\d{11}[_-][^\n|);,]+)/gi;
+    /\b(q[a-z]{1,2}[_-][a-z]\d{1,4}[a-z]{0,2}[_-][a-z0-9]+[_-]\d{11}[_-][^\n|;,]+)/gi;
   const directMatches = Array.from(raw.matchAll(directPattern));
   for (let i = directMatches.length - 1; i >= 0; i -= 1) {
-    const parsed = parseDocumentFilenameMetadata(directMatches[i][1]);
+    const cleaned = directMatches[i][1].replace(/\)\s*$/, "").trim();
+    const parsed = parseDocumentFilenameMetadata(cleaned);
     if (parsed && (parsed.cpfDigits || parsed.proprietario)) {
       return parsed;
     }

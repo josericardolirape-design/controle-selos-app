@@ -3,6 +3,7 @@ import {
   parseMoneyValue,
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
+import { extractExcelFileNamesFromLog } from "./documentFilenameParser";
 import {
   buildServicoIdentitySuffix,
   parseFlexibleExcelNumber,
@@ -173,8 +174,8 @@ export function getServicoOrigemInfo(item: ServicoSeloItem): ServicoOrigemInfo {
     };
   }
   const log = String(item.logRegistro || "");
-  const importMatch = log.match(/Importado via Excel(?:\s*\(([^)]+)\))?/i);
-  const fileTag = importMatch?.[1]?.trim();
+  const fileNames = extractExcelFileNamesFromLog(log);
+  const fileTag = fileNames.length > 0 ? fileNames[fileNames.length - 1].trim() : "";
   return {
     kind: "excel",
     label: fileTag ? `Excel · ${fileTag}` : "Importado via Excel",

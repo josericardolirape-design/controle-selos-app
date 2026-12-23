@@ -43,6 +43,7 @@ import {
 import type { AreaItem, SeloItem } from "../../types/checklist";
 import {
   type ExcelParsedServicoRow,
+  type ExcelVersionConflict,
   type ExistingServicoFingerprintSource,
   type ParsedExcelFileError,
   buildExcelSealMatchKey,
@@ -142,6 +143,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
   const [novosRows, setNovosRows] = useState<ExcelParsedServicoRow[]>([]);
   const [dupBancoRows, setDupBancoRows] = useState<ExcelParsedServicoRow[]>([]);
   const [dupLoteRows, setDupLoteRows] = useState<ExcelParsedServicoRow[]>([]);
+  const [versionConflicts, setVersionConflicts] = useState<ExcelVersionConflict[]>([]);
 
   const [previewFilter, setPreviewFilter] = useState<"novos" | "duplicados" | "todos">("novos");
   const [previewPage, setPreviewPage] = useState(1);
@@ -186,6 +188,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setNovosRows([]);
       setDupBancoRows([]);
       setDupLoteRows([]);
+      setVersionConflicts([]);
       return;
     }
     const uploadedSeloIds =
@@ -202,6 +205,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setNovosRows(classified.novos);
     setDupBancoRows(classified.duplicadosBanco);
     setDupLoteRows(classified.duplicadosLote);
+    setVersionConflicts(classified.versionConflicts);
     setPreviewFilter(classified.novos.length > 0 ? "novos" : "duplicados");
     setPreviewPage(1);
   }, [areas, existingSources, isAdmin, priorizarExcel, rawParsedRows, selosReferencia, substituirExcelAnterior]);
@@ -375,10 +379,14 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       if (autoSyncOnDropRef.current) {
         const usePriorizarExcel = isAdmin && priorizarExcelRef.current;
         const useSubstituirExcel = isAdmin && substituirExcelAnteriorRef.current;
+        const autoUploadedSeloIds = useSubstituirExcel
+          ? resolveUploadedSeloIds(parsed.rows, effectiveSelosRef)
+          : undefined;
         const classified = classifyBatchDuplicates(parsed.rows, existing.sources, {
           ignoreLegacySheetRows: usePriorizarExcel,
           replaceExistingExcelOnUploadedSeals: useSubstituirExcel,
           knownAreaNames: areas.map((a) => a.nome),
+          uploadedSeloIds: autoUploadedSeloIds,
         });
 
         if (isOnline && supabase && classified.novos.length > 0) {
@@ -463,6 +471,7 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
     setNovosRows([]);
     setDupBancoRows([]);
     setDupLoteRows([]);
+    setVersionConflicts([]);
     setParseErrors([]);
     setFilesProcessed(0);
     setFilesWithRows(0);
@@ -1245,6 +1254,42 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
                   : "Enviar somente serviços novos (sem substituir anteriores)"}
             </span>
           </div>
+
+          {versionConflicts.length > 0 && (
+            <div className="rounded-xl border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-950 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-rose-900">
+                    Trava de versão ativada: {versionConflicts.length}{" "}
+                    {versionConflicts.length === 1
+                      ? "planilha com versão/cópia duplicada foi bloqueada"
+                      : "planilhas com versão/cópia duplicada foram bloqueadas"}
+                  </p>
+                  <p className="text-[11px] text-rose-800 mt-0.5">
+                    Apenas uma versão por arquivo/CPF pode entrar no sistema para evitar soma dobrada.
+                  </p>
+                </div>
+              </div>
+              <ul className="space-y-1 pl-6 list-disc text-[11px] text-rose-900">
+                {versionConflicts.slice(0, 12).map((conflict, idx) => (
+                  <li key={`${conflict.scope}-${conflict.keptFile}-${idx}`}>
+                    <span className="font-semibold">
+                      {conflict.scope === "lote" ? "Mesmo lote" : "Já ativa no banco"}:
+                    </span>{" "}
+                    mantida <span className="font-mono">{conflict.keptFile}</span> · bloqueada(s){" "}
+                    <span className="font-mono">{conflict.blockedFiles.join(", ")}</span> (
+                    {conflict.blockedRowCount.toLocaleString("pt-BR")} linha(s)).
+                  </li>
+                ))}
+                {versionConflicts.length > 12 && (
+                  <li className="font-semibold">
+                    ... e mais {versionConflicts.length - 12} conflito(s) de versão bloqueado(s).
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
 
           {totalDuplicados > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">

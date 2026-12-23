@@ -1716,11 +1716,13 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       ],
     );
 
-    // Item 1 (arquivo 1 e cópia) -> duplicado no banco; Item 2 (arquivo 1) -> novo; Item 2 (cópia) -> duplicado no lote
+    // Com a trava de versão ativa no lote, toda a cópia `laudo_6027_copia.xlsx` é bloqueada como duplicado no lote:
+    // Item 1 (arquivo 1) -> duplicado no banco; Item 2 (arquivo 1) -> novo; Itens 1 e 2 (cópia) -> duplicados no lote
     expect(classified.novos).toHaveLength(1);
     expect(classified.novos[0].servico).toBe("PINTURA LÁTEX ACRÍLICA PREMIUM");
-    expect(classified.duplicadosBanco).toHaveLength(2);
-    expect(classified.duplicadosLote).toHaveLength(1);
+    expect(classified.duplicadosBanco).toHaveLength(1);
+    expect(classified.duplicadosLote).toHaveLength(2);
+    expect(classified.versionConflicts).toHaveLength(1);
 
     // Verifica que a exportação .xlsx gera aba 'serviços selos' com colunas T-X e fórmulas reais nas colunas V e W
     const bytes = await buildServicosSelosWorkbookBytes(classified.novos);
