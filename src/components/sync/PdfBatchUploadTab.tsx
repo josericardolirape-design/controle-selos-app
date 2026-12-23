@@ -71,7 +71,8 @@ import {
   exportUploadedPdfAuditExcel,
   summarizePdfBatchDivergences,
 } from "../../utils/pdfDivergenceReport";
-import { formatCpfDigits } from "../../utils/pdfFirstPageReader";
+import { extractDocumentFilenameMetadataFromLog } from "../../utils/documentFilenameParser";
+import { formatCpfDigits, readPdfFirstPageCpf } from "../../utils/pdfFirstPageReader";
 import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../../utils/pdfLinks";
 
 const PAGE_SIZE = 25;
@@ -191,6 +192,10 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [matchingBusy, setMatchingBusy] = useState(false);
+  const [firstPageScanProgress, setFirstPageScanProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [ignoredNonPdfCount, setIgnoredNonPdfCount] = useState(0);
 
   const [servicosSnapshot, setServicosSnapshot] = useState<ServicoTitularSource[]>([]);
@@ -330,17 +335,34 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           const deduped = new Map<string, ServicoTitularSource>();
 
           const addEntry = (entry: ServicoTitularSource) => {
-            const owner = String(entry.proprietario || "").trim();
-            if (!owner) return;
+            const logMeta = entry.logRegistro
+              ? extractDocumentFilenameMetadataFromLog(entry.logRegistro)
+              : null;
+            const owner = String(entry.proprietario || logMeta?.proprietario || "").trim();
+            const cpfDigits = String(entry.cpf || logMeta?.cpfDigits || "")
+              .replace(/\D/g, "")
+              .trim();
+            if (!owner && cpfDigits.length < 11) return;
             const dedupeKey = [
               entry.selo_id || "",
               entry.localizacao_normalizada || entry.localizacaoTratada || "",
               entry.poligonal_normalizada || entry.poligonalTratada || "",
               entry.selo_normalizado || entry.seloConcatenado || "",
-              owner.toLowerCase(),
+              cpfDigits || owner.toLowerCase(),
             ].join("::");
-            if (!deduped.has(dedupeKey)) {
-              deduped.set(dedupeKey, entry);
+            const existing = deduped.get(dedupeKey);
+            if (!existing) {
+              deduped.set(dedupeKey, {
+                ...entry,
+                ...(owner && !entry.proprietario ? { proprietario: owner } : {}),
+                ...(cpfDigits && !entry.cpf ? { cpf: cpfDigits } : {}),
+              });
+            } else {
+              if (!existing.proprietario && owner) existing.proprietario = owner;
+              if (!existing.cpf && cpfDigits) existing.cpf = cpfDigits;
+              if (!existing.logRegistro && entry.logRegistro) {
+                existing.logRegistro = entry.logRegistro;
+              }
             }
           };
 
@@ -350,18 +372,25 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
               if (supabase) {
                 const PAGE_LIMIT = 1000;
                 let includeNormCols = true;
+                let includeLogCol = true;
                 for (let pageIdx = 0; pageIdx < 120; pageIdx += 1) {
                   const from = pageIdx * PAGE_LIMIT;
                   const to = from + PAGE_LIMIT - 1;
                   const selectCols = includeNormCols
-                    ? "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j"
-                    : "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j";
-                  const { data, error } = await supabase
+                    ? includeLogCol
+                      ? "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j, log_registro"
+                      : "id, selo_id, localizacao_tratada, localizacao_normalizada, poligonal_tratada, poligonal_normalizada, coluna_g, selo_concatenado, selo_normalizado, chave_concatenada, proprietario, coluna_i, coluna_j"
+                    : includeLogCol
+                      ? "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j, log_registro"
+                      : "id, selo_id, localizacao_tratada, poligonal_tratada, coluna_g, selo_concatenado, chave_concatenada, proprietario, coluna_i, coluna_j";
+                  const query = supabase
                     .from("servicos_selos")
                     .select(selectCols)
-                    .neq("proprietario", "")
                     .order("id", { ascending: true })
                     .range(from, to);
+                  const { data, error } = includeLogCol
+                    ? await query
+                    : await query.neq("proprietario", "");
 
                   if (error) {
                     if (
@@ -371,6 +400,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                       )
                     ) {
                       includeNormCols = false;
+                      pageIdx -= 1;
+                      continue;
+                    }
+                    if (includeLogCol && /log_registro/i.test(error.message)) {
+                      includeLogCol = false;
                       pageIdx -= 1;
                       continue;
                     }
@@ -394,6 +428,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
                       proprietario: String(row.proprietario || ""),
                       colunaI: String(row.coluna_i || ""),
                       colunaJ: String(row.coluna_j || ""),
+                      logRegistro: String(row.log_registro || ""),
                     });
                   }
                   if (rows.length < PAGE_LIMIT) break;
@@ -620,12 +655,68 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           locationScope: locationScopeRef.current,
         });
 
+        // Se algum PDF não trouxe CPF no nome ou não fechou vínculo único (ex.: lote misto sem separar por núcleo),
+        // lê apenas o texto da 1ª página desses PDFs para extrair o CPF e cruzar automaticamente.
+        const filesToReadFirstPage = pdfInputs.filter((input, idx) => {
+          const res = initialResults[idx];
+          if (!input.file || (input.sizeBytes ?? 0) > MAX_PDF_BYTES) return false;
+          if (!res) return false;
+          return !res.effectiveCpfDigits || res.status !== "matched";
+        });
+
+        if (filesToReadFirstPage.length > 0) {
+          setFirstPageScanProgress({ done: 0, total: filesToReadFirstPage.length });
+          let nextIdx = 0;
+          let completed = 0;
+          let enrichedCount = 0;
+          const workerCount = Math.min(4, filesToReadFirstPage.length);
+
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (nextIdx < filesToReadFirstPage.length) {
+                const target = filesToReadFirstPage[nextIdx++];
+                try {
+                  if (target.file) {
+                    const extracted = await readPdfFirstPageCpf(target.file);
+                    if (extracted.cpfDigits) {
+                      target.pdfContentCpf = extracted.cpfDigits;
+                      enrichedCount += 1;
+                    }
+                    if (extracted.ownerName) {
+                      target.pdfContentOwner = extracted.ownerName;
+                      enrichedCount += 1;
+                    }
+                  }
+                } finally {
+                  completed += 1;
+                  setFirstPageScanProgress({
+                    done: completed,
+                    total: filesToReadFirstPage.length,
+                  });
+                }
+              }
+            }),
+          );
+
+          if (enrichedCount > 0) {
+            initialResults = matchPdfBatchToSelos({
+              files: pdfInputs,
+              selos: activeSelos,
+              areas,
+              servicos: currentServicos,
+              moradoresCpf: currentMoradores,
+              locationScope: locationScopeRef.current,
+            });
+          }
+        }
+
         setMatches(initialResults);
         setManualOverrides({});
         setRowStates({});
         setPage(1);
         setListFilter("todos");
       } finally {
+        setFirstPageScanProgress(null);
         setMatchingBusy(false);
       }
 
@@ -1743,9 +1834,9 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 space-y-2.5">
           <div className="space-y-0.5">
-            <p className="text-xs font-bold text-emerald-950">Localização deste lote</p>
+            <p className="text-xs font-bold text-emerald-950">Localização deste lote (opcional)</p>
             <p className="text-[11px] text-emerald-900">
-              Escolha o Núcleo e, se necessário, a Poligonal. Assim Quadra + Unidade identificam o selo sem exigir CPF ou leitura do PDF.
+              Pode enviar todos os PDFs juntos deixando em <strong>Todos os núcleos</strong>: o sistema cruza automaticamente pelo CPF do nome do arquivo e lê a 1ª página dos PDFs sem CPF/vínculo único. Selecione Núcleo/Poligonal apenas se quiser restringir um lote específico.
             </p>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_auto] gap-2 items-end">
@@ -1865,7 +1956,11 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
         {matchingBusy && (
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700 flex items-center gap-2">
             <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d]" />
-            <span>Cruzando PDFs pelo CPF e selo com {activeSelos.length} selos cadastrados...</span>
+            <span>
+              {firstPageScanProgress
+                ? `Lendo CPF da 1ª página (${firstPageScanProgress.done}/${firstPageScanProgress.total}) para cruzar PDFs sem separação por área...`
+                : `Cruzando PDFs pelo CPF e selo com ${activeSelos.length} selos cadastrados...`}
+            </span>
           </div>
         )}
       </section>
