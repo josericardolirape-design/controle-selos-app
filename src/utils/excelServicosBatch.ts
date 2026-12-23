@@ -154,9 +154,9 @@ export function locationsAliasMatch(locA: string, locB: string): boolean {
   if (!aliasA || !aliasB) return false;
   if (aliasA === aliasB) return true;
 
-  const numsA = aliasA.match(/\b\d+\b/g) || [];
-  const numsB = aliasB.match(/\b\d+\b/g) || [];
-  if (numsA.length > 0 && numsB.length > 0 && numsA[0] !== numsB[0]) {
+  const numsA = (aliasA.match(/\b\d+\b/g) || []).map((n) => n.replace(/^0+(?=\d)/, ""));
+  const numsB = (aliasB.match(/\b\d+\b/g) || []).map((n) => n.replace(/^0+(?=\d)/, ""));
+  if (numsA.join(",") !== numsB.join(",")) {
     return false;
   }
 

@@ -7,10 +7,13 @@ import {
 } from "../services/checklistClient";
 import type {
   AreaItem,
+  MoradorCpfItem,
   PoligonalItem,
   SeloItem,
   ServicoSeloItem,
 } from "../types/checklist";
+import { extractDocumentFilenameMetadataFromLog } from "./documentFilenameParser";
+import { formatCpfDigits } from "./pdfFirstPageReader";
 import { resolveAreaByLocationName } from "./areaResolution";
 import {
   type CatalogoUnitPriceMap,
@@ -75,6 +78,10 @@ export interface SeloOrcamentoAuditado {
   origensMixtas?: boolean;
   origensResumo?: string;
   servicoIds?: string[];
+  cpfDigits?: string;
+  cpfDigitsList?: string[];
+  cpfFormatted?: string;
+  cpfOrigem?: "cadastro" | "excel_log" | "nao_localizado";
 }
 
 export interface SelosOrcamentoResumo {
@@ -109,6 +116,7 @@ export function computeSelosOrcamentoResumo(params: {
   servicos: ServicoSeloItem[];
   selos: SeloItem[];
   areas: AreaItem[];
+  moradoresCpf?: MoradorCpfItem[];
   construtora?: string;
   localizacao?: string;
   teto?: number;
@@ -159,6 +167,33 @@ export function computeSelosOrcamentoResumo(params: {
     }
   }
 
+  // Cadastro único por CPF (11 dígitos) cruzando moradores_cpf (Excel + PDF).
+  // Só ancora automaticamente quando o CPF aponta para um único selo/localização.
+  const uniqueMoradorByCpf = new Map<string, MoradorCpfItem>();
+  const moradorGroupsByCpf = new Map<string, MoradorCpfItem[]>();
+  for (const m of params.moradoresCpf || []) {
+    const digits = String(m.cpf_digits || m.cpf || "").replace(/\D/g, "");
+    if (digits.length !== 11) continue;
+    const list = moradorGroupsByCpf.get(digits) || [];
+    list.push(m);
+    moradorGroupsByCpf.set(digits, list);
+  }
+  for (const [digits, list] of moradorGroupsByCpf.entries()) {
+    const targetKeys = new Set(
+      list.map(
+        (m) =>
+          `${normalizeArea(m.localizacao)}::${extractPolyCore(m.poligonal || "") || normalizeText(m.poligonal || "")}::${normalizeSeal(m.numero_selo)}`,
+      ),
+    );
+    if (targetKeys.size === 1) {
+      const preferred =
+        list.find((m) => Boolean(String(m.pdf_url || m.pdf_titulo || "").trim())) ||
+        list.find((m) => Boolean(m.selo_id)) ||
+        list[0];
+      uniqueMoradorByCpf.set(digits, preferred);
+    }
+  }
+
   const findAreaForLocOrSelo = (locRaw: string, selo: SeloItem | null): AreaItem | undefined => {
     if (selo?.area_id && areaById.has(selo.area_id)) {
       return areaById.get(selo.area_id);
@@ -196,6 +231,9 @@ export function computeSelosOrcamentoResumo(params: {
       excelCount: number;
       excelFileLabels: Set<string>;
       servicoIds: string[];
+      cpfDigits: string;
+      cpfDigitsSet: Set<string>;
+      cpfOrigem: "cadastro" | "excel_log" | "nao_localizado";
     }
   >();
 
@@ -217,6 +255,9 @@ export function computeSelosOrcamentoResumo(params: {
     seloRaw: string;
     comp: string;
     matchedSelo: SeloItem | null;
+    cpfDigits: string;
+    cpfOrigem: "cadastro" | "excel_log" | "nao_localizado";
+    cpfOwnerName: string;
   };
   const resolvedEntries: ResolvedConsolidatedEntry[] = [];
   const sameSealUnitMaps = new Map<string, CatalogoUnitPriceMap>();
@@ -259,15 +300,47 @@ export function computeSelosOrcamentoResumo(params: {
     const seloRaw = String(
       item.seloConcatenado || `${item.colunaI || ""}${item.colunaJ || ""}`,
     ).trim();
-    const sealKey = normalizeSeal(seloRaw);
+    let effectiveSeloRaw = seloRaw;
+    let sealKey = normalizeSeal(seloRaw);
+
+    const logMeta = extractDocumentFilenameMetadataFromLog(item.logRegistro || "");
+    const serviceCpfDigits =
+      logMeta?.cpfDigits && logMeta.cpfDigits.length === 11 ? logMeta.cpfDigits : "";
+    const moradorFromCpf = serviceCpfDigits
+      ? uniqueMoradorByCpf.get(serviceCpfDigits)
+      : undefined;
+    let cpfDigits = serviceCpfDigits;
+    let cpfOrigem: "cadastro" | "excel_log" | "nao_localizado" = moradorFromCpf
+      ? "cadastro"
+      : serviceCpfDigits
+        ? "excel_log"
+        : "nao_localizado";
+    let cpfOwnerName = moradorFromCpf?.proprietario || logMeta?.proprietario || "";
+
+    // Se o CPF do Excel bate com um registro único no cadastro (Excel + PDF),
+    // usa ele como âncora oficial de selo/localização/poligonal quando compatível.
+    if (moradorFromCpf) {
+      const mSealKey = normalizeSeal(moradorFromCpf.numero_selo);
+      if (!sealKey || !mSealKey || sealKey === mSealKey) {
+        if (moradorFromCpf.localizacao) locRaw = moradorFromCpf.localizacao;
+        if (moradorFromCpf.poligonal) polyRaw = moradorFromCpf.poligonal;
+        if (moradorFromCpf.numero_selo) {
+          effectiveSeloRaw = moradorFromCpf.numero_selo;
+          sealKey = mSealKey;
+        }
+      }
+    }
 
     const preArea = resolveAreaByLocationName(locRaw, params.areas, areaByKey);
     let locKey = normalizeArea(preArea?.nome || locRaw);
     let polyCore = extractPolyCore(polyRaw) || normalizeText(polyRaw);
 
-    // Resolve o selo correspondente na aba Selos usando múltiplos caminhos confiáveis
+    // Resolve o selo correspondente na aba Selos usando CPF único primeiro, depois chave composta
     let matchedSelo: SeloItem | null =
-      (item.selo_id ? seloById.get(item.selo_id) : null) || item.seloAbaSelos || null;
+      (moradorFromCpf?.selo_id ? seloById.get(moradorFromCpf.selo_id) : null) ||
+      (item.selo_id ? seloById.get(item.selo_id) : null) ||
+      item.seloAbaSelos ||
+      null;
 
     if (!matchedSelo && locKey && sealKey) {
       matchedSelo = seloByKey.get(`${locKey}::${polyCore}::${sealKey}`) || null;
@@ -301,7 +374,7 @@ export function computeSelosOrcamentoResumo(params: {
     const canonicalPolyCore =
       extractPolyCore(polyRaw || matchedSelo?.poligonal || "") ||
       normalizeText(polyRaw || matchedSelo?.poligonal || "");
-    const canonicalSealKey = normalizeSeal(matchedSelo?.numero_selo || seloRaw);
+    const canonicalSealKey = normalizeSeal(matchedSelo?.numero_selo || effectiveSeloRaw);
     const comp = area?.construtora || "Sem construtora";
 
     if (targetComp && normalizeText(comp) !== targetComp) continue;
@@ -313,9 +386,12 @@ export function computeSelosOrcamentoResumo(params: {
       key,
       resolvedLoc,
       polyRaw,
-      seloRaw,
+      seloRaw: effectiveSeloRaw,
       comp,
       matchedSelo,
+      cpfDigits,
+      cpfOrigem,
+      cpfOwnerName,
     });
 
     if (!isRowAppAdded(item)) {
@@ -341,7 +417,18 @@ export function computeSelosOrcamentoResumo(params: {
   }
 
   for (const resolvedEntry of resolvedEntries) {
-    const { consolidated, key, resolvedLoc, polyRaw, seloRaw, comp, matchedSelo } = resolvedEntry;
+    const {
+      consolidated,
+      key,
+      resolvedLoc,
+      polyRaw,
+      seloRaw,
+      comp,
+      matchedSelo,
+      cpfDigits,
+      cpfOrigem,
+      cpfOwnerName,
+    } = resolvedEntry;
     const { item } = consolidated;
 
     let entry = groups.get(key);
@@ -352,7 +439,7 @@ export function computeSelosOrcamentoResumo(params: {
         localizacao: resolvedLoc,
         poligonal: matchedSelo?.poligonal || polyRaw || "",
         construtora: comp,
-        proprietario: String(item.proprietario || "").trim(),
+        proprietario: String(item.proprietario || cpfOwnerName || "").trim(),
         status: matchedSelo?.status ?? null,
         valorFinalTotal: 0,
         valorCalculadoTotal: 0,
@@ -366,8 +453,19 @@ export function computeSelosOrcamentoResumo(params: {
         excelCount: 0,
         excelFileLabels: new Set<string>(),
         servicoIds: [],
+        cpfDigits,
+        cpfDigitsSet: new Set(cpfDigits ? [cpfDigits] : []),
+        cpfOrigem,
       };
       groups.set(key, entry);
+    } else {
+      if (cpfDigits) entry.cpfDigitsSet.add(cpfDigits);
+      if (!entry.cpfDigits && cpfDigits) {
+        entry.cpfDigits = cpfDigits;
+        entry.cpfOrigem = cpfOrigem;
+      } else if (entry.cpfOrigem === "excel_log" && cpfOrigem === "cadastro") {
+        entry.cpfOrigem = "cadastro";
+      }
     }
 
     if (item.id) {
@@ -465,6 +563,10 @@ export function computeSelosOrcamentoResumo(params: {
       poligonal: g.poligonal,
       construtora: g.construtora,
       proprietario: g.proprietario,
+      cpfDigits: g.cpfDigits || undefined,
+      ...(g.cpfDigitsSet.size > 0 ? { cpfDigitsList: Array.from(g.cpfDigitsSet) } : {}),
+      cpfFormatted: g.cpfDigits ? formatCpfDigits(g.cpfDigits) : undefined,
+      cpfOrigem: g.cpfOrigem,
       status: g.status,
       valorFinalTotal: g.valorFinalTotal,
       teto: tetoValor,

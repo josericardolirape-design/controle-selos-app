@@ -198,8 +198,8 @@ describe("budgetAuditOwners alias matching and log recovery", () => {
 
     const pdfUrls = findBudgetAuditPdfUrls(audit, services, seals, owners);
     expect(pdfUrls).toEqual([
-      "https://drive.google.com/file/d/pdf-h8/view",
       "https://drive.google.com/file/d/pdf-owner-h8/view",
+      "https://drive.google.com/file/d/pdf-h8/view",
     ]);
   });
 

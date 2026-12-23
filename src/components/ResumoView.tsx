@@ -65,6 +65,8 @@ import {
 import {
   createBudgetAuditLookupIndex,
   extractBudgetAuditLogOwners,
+  extractBudgetAuditServiceCpfDigits,
+  findLinkedPdfMetadata,
   getBudgetAuditOwnerMatchStatus,
   findBudgetAuditPdfUrls,
   matchBudgetAuditOwners,
@@ -554,11 +556,21 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       servicos: allServicosCache,
       selos: selosAtivos,
       areas,
+      moradoresCpf: allMoradoresCpfCache,
       construtora: construtora || undefined,
       localizacao: localizacao || undefined,
       teto: budgetCeiling,
     });
-  }, [isDesktop, allServicosCache, selosAtivos, areas, construtora, localizacao, budgetCeiling]);
+  }, [
+    isDesktop,
+    allServicosCache,
+    selosAtivos,
+    areas,
+    allMoradoresCpfCache,
+    construtora,
+    localizacao,
+    budgetCeiling,
+  ]);
 
   const budgetAuditIndex = useMemo(
     () =>
@@ -3105,13 +3117,37 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                   cpf_digits: lo.cpfDigits,
                                   chave_unica: `log-${lo.cpfDigits || lo.proprietario}`,
                                 }));
+                          const serviceCpfDigits = Array.from(
+                            new Set(
+                              [
+                                ...(item.cpfDigitsList || []),
+                                ...(item.cpfDigits ? [item.cpfDigits] : []),
+                                ...auditServices.map((s) =>
+                                  extractBudgetAuditServiceCpfDigits(s),
+                                ),
+                              ].filter(Boolean),
+                            ),
+                          );
+                          const linkedPdfMeta = findLinkedPdfMetadata(auditOwners);
                           const ownerMatchStatus = getBudgetAuditOwnerMatchStatus(
                             effectiveOwners,
                             serviceOwners,
+                            {
+                              source: auditOwners.length > 0 ? "cadastro" : "excel_log_only",
+                              linkedPdfCpfDigits: linkedPdfMeta?.cpfDigits,
+                              serviceCpfDigits,
+                            },
+                          );
+                          const pdfConfirmedForCpf = Boolean(
+                            linkedPdfMeta?.cpfDigits &&
+                              ownerMatchStatus === "Titular confere" &&
+                              (serviceCpfDigits.length === 0 ||
+                                serviceCpfDigits.includes(linkedPdfMeta.cpfDigits)),
                           );
                           const ownerStatusClass =
                             ownerMatchStatus === "CPF não localizado" ||
-                            ownerMatchStatus === "Titular não informado na OS"
+                            ownerMatchStatus === "Titular não informado na OS" ||
+                            ownerMatchStatus === "CPF só no nome do Excel (sem cadastro/PDF)"
                               ? "text-amber-700"
                               : ownerMatchStatus === "Titular confere"
                                 ? "text-emerald-700"
@@ -3196,6 +3232,17 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 <div className={`mt-1 text-[10px] font-semibold ${ownerStatusClass}`}>
                                   {ownerMatchStatus}
                                 </div>
+                                {ownerMatchStatus === "Divergência CPF: PDF ≠ Excel" && linkedPdfMeta && (
+                                  <div className="mt-0.5 text-[10px] text-rose-700">
+                                    PDF: {linkedPdfMeta.proprietario || "Arquivo divergente"} ·{" "}
+                                    {maskCpf(linkedPdfMeta.cpfDigits)}
+                                  </div>
+                                )}
+                                {pdfConfirmedForCpf && (
+                                  <div className="mt-0.5 text-[10px] text-emerald-700/90">
+                                    CPF único Excel + PDF confirmado
+                                  </div>
+                                )}
                                 {canManageDeletes && staleOwnerCleanupByKey.has(item.key) && (
                                   <button
                                     type="button"
