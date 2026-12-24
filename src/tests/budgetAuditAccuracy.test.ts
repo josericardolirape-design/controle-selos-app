@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MoradorCpfItem, SeloItem, ServicoSeloItem } from "../types/checklist";
 import { getBudgetAuditOwnerMatchStatus } from "../utils/budgetAuditOwners";
-import { computeSelosOrcamentoResumo } from "../utils/executiveAnalytics";
+import { computeSelosOrcamentoResumo, summarizeBudgetAuditQuality } from "../utils/executiveAnalytics";
 
 const area = {
   id: "area-alto",
@@ -80,6 +80,17 @@ describe("budget ceiling audit accuracy", () => {
       "service-floor-1",
       "service-paint",
     ]);
+    expect(summarizeBudgetAuditQuality(summary.todosAuditados)).toEqual({
+      totalSeals: 1,
+      sealsWithAlerts: 1,
+      sealsWithIgnoredDuplicates: 1,
+      ignoredDuplicateRows: 1,
+      ignoredDuplicateValue: 9798.04,
+      sealsWithColWDivergence: 0,
+      totalColWDifference: 0,
+      sealsWithMixedSources: 0,
+      sealsWithoutColW: 0,
+    });
   });
 
   it("reports multiple linked owners instead of a false matching-owner status", () => {
@@ -138,6 +149,9 @@ describe("budget ceiling audit accuracy", () => {
     expect(summary.todosAuditados[0].origensResumo).toBe(
       "Mistura: Planilha Google (1) + Excel (1)",
     );
+    const quality = summarizeBudgetAuditQuality(summary.todosAuditados);
+    expect(quality.sealsWithMixedSources).toBe(1);
+    expect(quality.sealsWithAlerts).toBe(1);
   });
 
   it("recalculates overflow, savings and net project balance for a custom universal budget ceiling", async () => {
@@ -239,5 +253,9 @@ describe("budget ceiling audit accuracy", () => {
     expect(tetoResumo.todosAuditados[0].valorFinalTotal).toBe(1900);
     expect(tetoResumo.todosAuditados[0].valorColWTotal).toBe(1500);
     expect(tetoResumo.todosAuditados[0].divergenciaColW).toBe(true);
+    const quality = summarizeBudgetAuditQuality(tetoResumo.todosAuditados);
+    expect(quality.sealsWithAlerts).toBe(1);
+    expect(quality.sealsWithColWDivergence).toBe(1);
+    expect(quality.totalColWDifference).toBe(400);
   });
 });

@@ -103,6 +103,72 @@ export interface SelosOrcamentoResumo {
   todosAuditados: SeloOrcamentoAuditado[];
 }
 
+export interface BudgetAuditQualitySummary {
+  totalSeals: number;
+  sealsWithAlerts: number;
+  sealsWithIgnoredDuplicates: number;
+  ignoredDuplicateRows: number;
+  ignoredDuplicateValue: number;
+  sealsWithColWDivergence: number;
+  totalColWDifference: number;
+  sealsWithMixedSources: number;
+  sealsWithoutColW: number;
+}
+
+export function summarizeBudgetAuditQuality(
+  items: readonly SeloOrcamentoAuditado[],
+): BudgetAuditQualitySummary {
+  let sealsWithAlerts = 0;
+  let sealsWithIgnoredDuplicates = 0;
+  let ignoredDuplicateRows = 0;
+  let ignoredDuplicateValue = 0;
+  let sealsWithColWDivergence = 0;
+  let totalColWDifference = 0;
+  let sealsWithMixedSources = 0;
+  let sealsWithoutColW = 0;
+
+  for (const item of items) {
+    const duplicates = Math.max(0, Math.trunc(item.duplicatasIgnoradas ?? 0));
+    const duplicateValue = Math.max(0, item.valorDuplicadoIgnorado ?? 0);
+    const hasDuplicates = duplicates > 0;
+    const hasColWDivergence = Boolean(item.divergenciaColW);
+    const hasMixedSources = Boolean(item.origensMixtas);
+    const hasColW = typeof item.valorColWTotal === "number" && Number.isFinite(item.valorColWTotal);
+
+    if (hasDuplicates) {
+      sealsWithIgnoredDuplicates += 1;
+      ignoredDuplicateRows += duplicates;
+      ignoredDuplicateValue = Math.round((ignoredDuplicateValue + duplicateValue) * 100) / 100;
+    }
+    if (hasColWDivergence) {
+      sealsWithColWDivergence += 1;
+      if (hasColW) {
+        const calculated = item.valorCalculadoTotal ?? item.valorFinalTotal;
+        totalColWDifference = Math.round(
+          (totalColWDifference + Math.abs(calculated - (item.valorColWTotal ?? 0))) * 100,
+        ) / 100;
+      }
+    }
+    if (hasMixedSources) sealsWithMixedSources += 1;
+    if (!hasColW) sealsWithoutColW += 1;
+    if (hasDuplicates || hasColWDivergence || hasMixedSources || !hasColW) {
+      sealsWithAlerts += 1;
+    }
+  }
+
+  return {
+    totalSeals: items.length,
+    sealsWithAlerts,
+    sealsWithIgnoredDuplicates,
+    ignoredDuplicateRows,
+    ignoredDuplicateValue,
+    sealsWithColWDivergence,
+    totalColWDifference,
+    sealsWithMixedSources,
+    sealsWithoutColW,
+  };
+}
+
 function extractPolyCore(value: string): string {
   const norm = normalizeArea(value)
     .replace(/^(?:poligonal|polig|pol|ponto|pt)\s*/i, "")

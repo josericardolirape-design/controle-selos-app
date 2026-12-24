@@ -72,7 +72,7 @@ import {
   summarizePdfBatchDivergences,
 } from "../../utils/pdfDivergenceReport";
 import { extractDocumentFilenameMetadataFromLog } from "../../utils/documentFilenameParser";
-import { formatCpfDigits, readPdfFirstPageCpf } from "../../utils/pdfFirstPageReader";
+import { formatCpfDigits } from "../../utils/pdfFirstPageReader";
 import { buildOptimizedPdfOpenUrl, extractGoogleDriveFileId } from "../../utils/pdfLinks";
 
 const PAGE_SIZE = 25;
@@ -192,10 +192,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [matchingBusy, setMatchingBusy] = useState(false);
-  const [firstPageScanProgress, setFirstPageScanProgress] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
   const [ignoredNonPdfCount, setIgnoredNonPdfCount] = useState(0);
 
   const [servicosSnapshot, setServicosSnapshot] = useState<ServicoTitularSource[]>([]);
@@ -655,68 +651,12 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           locationScope: locationScopeRef.current,
         });
 
-        // Se algum PDF não trouxe CPF no nome ou não fechou vínculo único (ex.: lote misto sem separar por núcleo),
-        // lê apenas o texto da 1ª página desses PDFs para extrair o CPF e cruzar automaticamente.
-        const filesToReadFirstPage = pdfInputs.filter((input, idx) => {
-          const res = initialResults[idx];
-          if (!input.file || (input.sizeBytes ?? 0) > MAX_PDF_BYTES) return false;
-          if (!res) return false;
-          return !res.effectiveCpfDigits || res.status !== "matched";
-        });
-
-        if (filesToReadFirstPage.length > 0) {
-          setFirstPageScanProgress({ done: 0, total: filesToReadFirstPage.length });
-          let nextIdx = 0;
-          let completed = 0;
-          let enrichedCount = 0;
-          const workerCount = Math.min(4, filesToReadFirstPage.length);
-
-          await Promise.all(
-            Array.from({ length: workerCount }, async () => {
-              while (nextIdx < filesToReadFirstPage.length) {
-                const target = filesToReadFirstPage[nextIdx++];
-                try {
-                  if (target.file) {
-                    const extracted = await readPdfFirstPageCpf(target.file);
-                    if (extracted.cpfDigits) {
-                      target.pdfContentCpf = extracted.cpfDigits;
-                      enrichedCount += 1;
-                    }
-                    if (extracted.ownerName) {
-                      target.pdfContentOwner = extracted.ownerName;
-                      enrichedCount += 1;
-                    }
-                  }
-                } finally {
-                  completed += 1;
-                  setFirstPageScanProgress({
-                    done: completed,
-                    total: filesToReadFirstPage.length,
-                  });
-                }
-              }
-            }),
-          );
-
-          if (enrichedCount > 0) {
-            initialResults = matchPdfBatchToSelos({
-              files: pdfInputs,
-              selos: activeSelos,
-              areas,
-              servicos: currentServicos,
-              moradoresCpf: currentMoradores,
-              locationScope: locationScopeRef.current,
-            });
-          }
-        }
-
         setMatches(initialResults);
         setManualOverrides({});
         setRowStates({});
         setPage(1);
         setListFilter("todos");
       } finally {
-        setFirstPageScanProgress(null);
         setMatchingBusy(false);
       }
 
@@ -1957,9 +1897,7 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
           <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold text-slate-700 flex items-center gap-2">
             <RefreshCw className="w-4 h-4 animate-spin text-[#176b4d]" />
             <span>
-              {firstPageScanProgress
-                ? `Lendo CPF da 1ª página (${firstPageScanProgress.done}/${firstPageScanProgress.total}) para cruzar PDFs sem separação por área...`
-                : `Cruzando PDFs pelo CPF e selo com ${activeSelos.length} selos cadastrados...`}
+              Cruzando PDFs pelo CPF e selo cadastrados...
             </span>
           </div>
         )}

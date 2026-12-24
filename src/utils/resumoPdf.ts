@@ -5,6 +5,7 @@ import {
   formatDateBR,
   todayIsoDate,
 } from "../services/checklistClient";
+import { summarizeBudgetAuditQuality } from "./executiveAnalytics";
 import type {
   ControlePrazosResumo,
   PrevisoesContratoResumo,
@@ -925,6 +926,7 @@ export function buildTetoOrcamentoPdf({
   construtoraFiltro,
   localizacaoFiltro = "",
 }: BuildTetoOrcamentoPdfParams): { blob: Blob; filename: string } {
+  const quality = summarizeBudgetAuditQuality(itens);
   const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();
@@ -939,7 +941,7 @@ export function buildTetoOrcamentoPdf({
   doc.setTextColor(255, 255, 255);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(15);
-  doc.text("Checklist de Obras - Teto Orcamentario (Coluna W)", margin, 12);
+  doc.text("Checklist de Obras - Auditoria Financeira por Selo", margin, 12);
 
   doc.setFont("helvetica", "normal");
   doc.setFontSize(9);
@@ -960,7 +962,7 @@ export function buildTetoOrcamentoPdf({
   y = 35;
 
   const kpis = [
-    { label: "Auditados (Col. W)", value: String(orcamentoResumo.totalAuditados), color: [15, 23, 42] as const },
+    { label: "Selos auditados", value: String(orcamentoResumo.totalAuditados), color: [15, 23, 42] as const },
     { label: "Conformes (<= teto)", value: String(orcamentoResumo.totalConformes), color: [23, 107, 77] as const },
     { label: "Acima do orcado", value: String(orcamentoResumo.totalAcimaTeto), color: [190, 18, 60] as const },
     {
@@ -987,6 +989,33 @@ export function buildTetoOrcamentoPdf({
   });
   y += 19;
 
+  if (quality.sealsWithAlerts > 0) {
+    doc.setFillColor(255, 251, 235);
+    doc.setDrawColor(245, 158, 11);
+    doc.roundedRect(margin, y, contentWidth, 15, 2, 2, "FD");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(7.5);
+    doc.setTextColor(120, 53, 15);
+    const warningLine =
+      "ATENCAO: " +
+      quality.sealsWithAlerts +
+      " selo(s) deste relatorio exigem conferencia da base.";
+    doc.text(truncateToWidth(doc, warningLine, contentWidth - 6), margin + 3, y + 5.5);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(6.8);
+    const qualityLine =
+      quality.ignoredDuplicateRows +
+      " linha(s) repetida(s) consolidadas; " +
+      quality.sealsWithColWDivergence +
+      " diferenca(s) com Col. W; " +
+      quality.sealsWithMixedSources +
+      " mistura(s) de fonte(s); " +
+      quality.sealsWithoutColW +
+      " sem valor original da Col. W.";
+    doc.text(truncateToWidth(doc, qualityLine, contentWidth - 6), margin + 3, y + 11);
+    y += 18;
+  }
+
   // Análise financeira do projeto (Orçado × Realizado · Economia − Estouro)
   const isOverBudget = orcamentoResumo.saldoLiquido < 0;
   doc.setFillColor(isOverBudget ? 255 : 236, isOverBudget ? 241 : 253, isOverBudget ? 242 : 245);
@@ -1003,7 +1032,7 @@ export function buildTetoOrcamentoPdf({
   doc.setFont("helvetica", "normal");
   doc.setFontSize(7.4);
   doc.setTextColor(51, 65, 85);
-  const eqLine = `Orcado total: ${formatCurrencyBRL(orcamentoResumo.totalOrcado)} | Realizado: ${formatCurrencyBRL(orcamentoResumo.totalRealizado)} | Estouro bruto: -${formatCurrencyBRL(orcamentoResumo.totalExcedente)} | Economia: +${formatCurrencyBRL(orcamentoResumo.totalEconomia)}`;
+  const eqLine = `Orcado total: ${formatCurrencyBRL(orcamentoResumo.totalOrcado)} | Calculado: ${formatCurrencyBRL(orcamentoResumo.totalRealizado)} | Estouro bruto: -${formatCurrencyBRL(orcamentoResumo.totalExcedente)} | Economia: +${formatCurrencyBRL(orcamentoResumo.totalEconomia)}`;
   doc.text(truncateToWidth(doc, eqLine, contentWidth - 6), margin + 3, y + 11.5);
   y += 21;
 
