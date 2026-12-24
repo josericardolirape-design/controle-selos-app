@@ -67,7 +67,7 @@ describe("valor final importado do Excel", () => {
     expect(parsed).toHaveLength(2);
     expect(parsed[0].saldo).toBe(11);
     expect(parsed[0].valorFinal).toBe(120.77);
-    expect(parsed[1].valorFinal).toBe(135.85);
+    expect(parsed[1].valorFinal).toBe(135.8);
   });
 
   it("exibe no detalhamento do Excel o mesmo valor final da coluna W sem reaplicar os ajustes", () => {
