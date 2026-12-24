@@ -608,7 +608,7 @@ export function computeRowFinancialBreakdown(
     adicao,
     supressao,
     qtdFinal,
-    unitPrice: unitPrice !== null && unitPrice > 0 ? round2(unitPrice) : null,
+    unitPrice: unitPrice !== null && unitPrice > 0 ? round4(unitPrice) : null,
     valorOriginal,
     valorAdicao,
     valorSupressao,

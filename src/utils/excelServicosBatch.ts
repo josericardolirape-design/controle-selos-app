@@ -577,7 +577,7 @@ function extractUnitPriceFromExistingSource(
     Number.isFinite(row.preco_unitario) &&
     row.preco_unitario > 0
   ) {
-    return round2(row.preco_unitario);
+    return round4(row.preco_unitario);
   }
   const qTitle = normalizeArea(row.col_q_titulo || "");
   const pTitle = normalizeArea(row.col_p_titulo || "");
@@ -589,7 +589,7 @@ function extractUnitPriceFromExistingSource(
     : (parseFlexibleExcelNumber(row.col_p_valor) ?? parseMoneyValue(row.col_p_valor));
 
   if (!qIsQuantity && pNum !== null && pNum > 0 && qNum !== null && qNum > 0) {
-    return round2(qNum / pNum);
+    return round4(qNum / pNum);
   }
 
   const qtd = extractQuantityFromExistingSource(row);
@@ -598,7 +598,7 @@ function extractUnitPriceFromExistingSource(
       ? row.valor_final
       : parseFlexibleExcelNumber(row.col_w_valor) ?? parseMoneyValue(row.col_w_valor);
   if (qtd !== null && qtd > 0 && vfRaw !== null && vfRaw > 0) {
-    return round2(vfRaw / qtd);
+    return round4(vfRaw / qtd);
   }
   return null;
 }
@@ -625,7 +625,7 @@ export function buildExcelTricotomiaKey(
     params.selo,
     knownAreaNames,
   );
-  return `${sealKey}|${descNorm}|${round3(params.quantidade).toFixed(3)}|${round2(params.precoUnitario).toFixed(2)}`;
+  return `${sealKey}|${descNorm}|${round3(params.quantidade).toFixed(3)}|${round4(params.precoUnitario).toFixed(4)}`;
 }
 
 export function extractBaseKeyFromExistingRow(
@@ -883,7 +883,7 @@ export function parseServicosRowsFromMatrix(
     if (!seloConcatenado && !parsedG.localizacaoTratada) continue;
 
     const quantidade = round3(parseFlexibleExcelNumber(getCell(cols.quantidade)) ?? 0);
-    const precoUnitario = round2(parseFlexibleExcelNumber(getCell(cols.precoUnitario)) ?? 0);
+    const precoUnitario = round4(parseFlexibleExcelNumber(getCell(cols.precoUnitario)) ?? 0);
     const rawTotal = parseFlexibleExcelNumber(getCell(cols.valorTotal));
     const valorTotal =
       rawTotal !== null ? round2(rawTotal) : round2(quantidade * precoUnitario);

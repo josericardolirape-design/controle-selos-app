@@ -50,6 +50,7 @@ import {
   computeControlePrazosSelos,
   computePrevisoesContrato,
   computeSelosOrcamentoResumo,
+  summarizeBudgetAuditQuality,
   type SeloOrcamentoAuditado,
 } from "../utils/executiveAnalytics";
 import {
@@ -120,7 +121,7 @@ interface ResumoViewProps {
 
 type ResumoSubTab = "geral" | "prazos" | "teto";
 type PrazoFilter = "todos" | "em_atraso" | "dentro_do_prazo";
-type TetoListFilter = "todos" | "conformes" | "acima";
+type TetoListFilter = "todos" | "conformes" | "acima" | "revisar";
 
 const LIST_PAGE_SIZE = 25;
 
@@ -579,6 +580,11 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     budgetCeiling,
   ]);
 
+  const budgetAuditQuality = useMemo(
+    () => summarizeBudgetAuditQuality(orcamentoResumo?.todosAuditados || []),
+    [orcamentoResumo],
+  );
+
   const budgetAuditIndex = useMemo(
     () =>
       isDesktop
@@ -828,7 +834,15 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           ? orcamentoResumo.selosAcimaTeto
           : mode === "conformes"
             ? orcamentoResumo.selosConformes
-            : orcamentoResumo.todosAuditados;
+            : mode === "revisar"
+              ? orcamentoResumo.todosAuditados.filter(
+                  (item) =>
+                    (item.duplicatasIgnoradas ?? 0) > 0 ||
+                    Boolean(item.divergenciaColW) ||
+                    Boolean(item.origensMixtas) ||
+                    typeof item.valorColWTotal !== "number",
+                )
+              : orcamentoResumo.todosAuditados;
       const term = normalizeText(searchTeto);
       if (!term) return baseList;
       return baseList.filter(
@@ -2591,13 +2605,13 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <p className="text-xs font-semibold tracking-wider text-rose-700 uppercase">
-                Auditoria financeira (PC · Coluna W)
+                Auditoria financeira (PC · cálculo por selo)
               </p>
               <h2 className="text-base font-bold text-slate-900">
                 Selos acima do teto orçamentário ({formatCurrencyBRL(budgetCeiling)})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Soma a fórmula da Coluna W (Valor final = Saldo × Preço unitário) de todos os serviços de cada selo na Google Planilha.
+                Consolida os serviços por selo e compara o valor final calculado (original + adições − supressões) com o teto. A Coluna W aparece como referência de conferência; a base pode incluir Google Sheets, Excel e linhas criadas no app.
               </p>
             </div>
 
@@ -2812,7 +2826,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 tetoListFilter === "todos" ? "ring-2 ring-slate-400/70" : ""
               }`}
             >
-              <div className="text-xs font-medium text-slate-500">Selos auditados (Col. W)</div>
+              <div className="text-xs font-medium text-slate-500">Selos auditados</div>
               <div className="text-2xl font-bold font-mono-tabular text-slate-900">
                 {orcamentoResumo.totalAuditados}
               </div>
@@ -2958,7 +2972,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
                   <div className="rounded-xl bg-white border border-slate-200 p-2.5">
                     <p className="text-[10px] font-semibold text-slate-500 uppercase">
-                      Realizado (Col. W)
+                      Realizado calculado
                     </p>
                     <p className="text-sm font-bold font-mono-tabular text-slate-900 mt-0.5">
                       {formatCurrencyBRL(orcamentoResumo.totalRealizado)}
@@ -3015,6 +3029,52 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             );
           })()}
 
+          {budgetAuditQuality.sealsWithAlerts > 0 && (
+            <section
+              role="status"
+              aria-label="Alertas de integridade financeira"
+              className="rounded-xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-950 space-y-2"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                  <p className="font-bold text-amber-950">
+                    A base tem {budgetAuditQuality.sealsWithAlerts} selo(s) que precisam de conferência
+                  </p>
+                  <p className="text-amber-900">
+                    O resultado abaixo é calculado com os registros disponíveis. Confira estes sinais antes de usar o total como fechamento financeiro.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTetoListFilter("revisar")}
+                  className="min-h-[36px] px-3 rounded-lg border border-amber-400 bg-white hover:bg-amber-100 text-amber-950 text-xs font-bold shrink-0"
+                >
+                  Ver selos para revisar
+                </button>
+              </div>
+              <ul className="flex flex-wrap gap-x-5 gap-y-1 text-[11px]">
+                {budgetAuditQuality.sealsWithIgnoredDuplicates > 0 && (
+                  <li>
+                    {budgetAuditQuality.ignoredDuplicateRows} linha(s) repetida(s) consolidadas ·{" "}
+                    {formatCurrencyBRL(budgetAuditQuality.ignoredDuplicateValue)} ignorados no total
+                  </li>
+                )}
+                {budgetAuditQuality.sealsWithColWDivergence > 0 && (
+                  <li>
+                    {budgetAuditQuality.sealsWithColWDivergence} selo(s) com diferença entre cálculo e Col. W ·{" "}
+                    diferença absoluta somada {formatCurrencyBRL(budgetAuditQuality.totalColWDifference)}
+                  </li>
+                )}
+                {budgetAuditQuality.sealsWithMixedSources > 0 && (
+                  <li>{budgetAuditQuality.sealsWithMixedSources} selo(s) misturam fontes ou arquivos Excel</li>
+                )}
+                {budgetAuditQuality.sealsWithoutColW > 0 && (
+                  <li>{budgetAuditQuality.sealsWithoutColW} selo(s) sem valor original da Col. W</li>
+                )}
+              </ul>
+            </section>
+          )}
+
           {loadingServicosTeto && !servicosTetoLoaded ? (
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-4 text-xs text-slate-600 flex items-center gap-2">
               <RefreshCw className="w-4 h-4 animate-spin text-rose-700 shrink-0" />
@@ -3028,7 +3088,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {orcamentoResumo.totalAcimaTeto === 0 && (
+              {orcamentoResumo.totalAcimaTeto === 0 && budgetAuditQuality.sealsWithAlerts === 0 && (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs font-semibold text-emerald-900 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                   <span>
@@ -3079,7 +3139,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 p-1">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-xl bg-slate-100 p-1">
                   <button
                     type="button"
                     onClick={() => setTetoListFilter("todos")}
@@ -3101,6 +3161,13 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     }`}
                   >
                     Conformes ({orcamentoResumo.totalConformes})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTetoListFilter("revisar")}
+                    className="min-h-[38px] px-3 rounded-lg text-xs font-bold transition-colors text-amber-800"
+                  >
+                    Revisar base ({budgetAuditQuality.sealsWithAlerts})
                   </button>
                   <button
                     type="button"
@@ -3598,8 +3665,20 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
                                 {item.divergenciaColW && item.valorColWTotal !== undefined && (
-                                  <div className="mt-1 text-[10px] font-medium leading-tight text-slate-500">
-                                    Planilha (Col. W): {formatCurrencyBRL(item.valorColWTotal)}
+                                  <div className="mt-1 text-[10px] font-medium leading-tight text-amber-800">
+                                    Col. W: {formatCurrencyBRL(item.valorColWTotal)} · diferença:{" "}
+                                    {formatCurrencyBRL(Math.abs((item.valorCalculadoTotal ?? item.valorFinalTotal) - item.valorColWTotal))}
+                                  </div>
+                                )}
+                                {(item.duplicatasIgnoradas ?? 0) > 0 && (
+                                  <div className="mt-1 text-[10px] font-bold leading-tight text-amber-800">
+                                    {item.duplicatasIgnoradas} linha(s) repetida(s) consolidadas ·{" "}
+                                    {formatCurrencyBRL(item.valorDuplicadoIgnorado ?? 0)} fora do total calculado
+                                  </div>
+                                )}
+                                {typeof item.valorColWTotal !== "number" && (
+                                  <div className="mt-1 text-[10px] font-semibold leading-tight text-amber-800">
+                                    Sem valor original da Col. W; total baseado em dados calculados
                                   </div>
                                 )}
                                 {item.origensMixtas && item.origensResumo && (
@@ -4367,7 +4446,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             <div className="border-b-2 border-rose-700 pb-3 flex items-end justify-between">
               <div>
                 <h1 className="text-xl font-bold text-rose-800">
-                  Checklist de Obras — Teto Orçamentário (Coluna W)
+                  Checklist de Obras — Auditoria Financeira por Selo
                 </h1>
                 <p className="text-xs text-slate-600">
                   Seleção:{" "}
@@ -4388,7 +4467,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
             <div className="grid grid-cols-4 gap-2 text-center">
               <div className="border border-slate-300 rounded-lg p-2">
-                <div className="text-[10px] text-slate-500">Auditados (Col. W)</div>
+                <div className="text-[10px] text-slate-500">Selos auditados</div>
                 <div className="text-base font-bold font-mono-tabular">{orcamentoResumo.totalAuditados}</div>
               </div>
               <div className="border border-emerald-300 rounded-lg p-2">
@@ -4425,7 +4504,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     : `Projeto dentro da meta: economia líquida de ${formatCurrencyBRL(orcamentoResumo.saldoLiquido)}`}
                 </strong>
                 <span className="ml-2 text-[10px] text-slate-700">
-                  Orçado: {formatCurrencyBRL(orcamentoResumo.totalOrcado)} · Realizado:{" "}
+                  Orçado: {formatCurrencyBRL(orcamentoResumo.totalOrcado)} · Calculado:{" "}
                   {formatCurrencyBRL(orcamentoResumo.totalRealizado)} · Estouro: -
                   {formatCurrencyBRL(orcamentoResumo.totalExcedente)} · Economia: +
                   {formatCurrencyBRL(orcamentoResumo.totalEconomia)}
