@@ -192,9 +192,6 @@ export const PdfBatchUploadTab: React.FC<PdfBatchUploadTabProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [matchingBusy, setMatchingBusy] = useState(false);
-    done: number;
-    total: number;
-  } | null>(null);
   const [ignoredNonPdfCount, setIgnoredNonPdfCount] = useState(0);
 
   const [servicosSnapshot, setServicosSnapshot] = useState<ServicoTitularSource[]>([]);
