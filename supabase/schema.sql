@@ -330,8 +330,11 @@ CREATE TABLE IF NOT EXISTS public.servicos_selos (
   col_p_valor text NOT NULL DEFAULT '',
   col_q_titulo text NOT NULL DEFAULT 'Total',
   col_q_valor text NOT NULL DEFAULT '',
+  col_s_titulo text NOT NULL DEFAULT 'Valor total',
+  col_s_valor text NOT NULL DEFAULT '',
   col_w_titulo text NOT NULL DEFAULT 'Valor final',
   col_w_valor text NOT NULL DEFAULT '',
+  valor_original numeric(14, 2),
   valor_final numeric(14, 2),
   adicao numeric(12, 2) NOT NULL DEFAULT 0,
   adicao_titulo text NOT NULL DEFAULT 'Adição',
@@ -345,6 +348,12 @@ CREATE TABLE IF NOT EXISTS public.servicos_selos (
   updated_by uuid REFERENCES auth.users(id) ON DELETE SET NULL
 );
 
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS col_s_titulo text NOT NULL DEFAULT 'Valor total';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS col_s_valor text NOT NULL DEFAULT '';
+ALTER TABLE public.servicos_selos
+  ADD COLUMN IF NOT EXISTS valor_original numeric(14, 2);
 ALTER TABLE public.servicos_selos
   ADD COLUMN IF NOT EXISTS col_w_titulo text NOT NULL DEFAULT 'Valor final';
 ALTER TABLE public.servicos_selos
@@ -1462,8 +1471,11 @@ BEGIN
         col_p_valor,
         col_q_titulo,
         col_q_valor,
+        col_s_titulo,
+        col_s_valor,
         col_w_titulo,
         col_w_valor,
+        valor_original,
         valor_final,
         adicao,
         adicao_titulo,
@@ -1498,8 +1510,11 @@ BEGIN
         coalesce(v_item ->> 'col_p_valor', ''),
         coalesce(nullif(v_item ->> 'col_q_titulo', ''), 'Quantidade'),
         coalesce(v_item ->> 'col_q_valor', ''),
+        coalesce(nullif(v_item ->> 'col_s_titulo', ''), 'Valor total'),
+        coalesce(v_item ->> 'col_s_valor', ''),
         coalesce(nullif(v_item ->> 'col_w_titulo', ''), 'Valor final'),
         coalesce(v_item ->> 'col_w_valor', ''),
+        nullif(trim(coalesce(v_item ->> 'valor_original', '')), '')::numeric(14, 2),
         nullif(trim(coalesce(v_item ->> 'valor_final', '')), '')::numeric(14, 2),
         coalesce(nullif(trim(coalesce(v_item ->> 'adicao', '')), '')::numeric(12, 2), 0),
         coalesce(nullif(v_item ->> 'adicao_titulo', ''), 'Adição'),
@@ -1532,8 +1547,11 @@ BEGIN
         col_p_valor = EXCLUDED.col_p_valor,
         col_q_titulo = EXCLUDED.col_q_titulo,
         col_q_valor = EXCLUDED.col_q_valor,
+        col_s_titulo = EXCLUDED.col_s_titulo,
+        col_s_valor = EXCLUDED.col_s_valor,
         col_w_titulo = EXCLUDED.col_w_titulo,
         col_w_valor = EXCLUDED.col_w_valor,
+        valor_original = EXCLUDED.valor_original,
         valor_final = EXCLUDED.valor_final,
         adicao = EXCLUDED.adicao,
         adicao_titulo = EXCLUDED.adicao_titulo,
@@ -1568,8 +1586,11 @@ BEGIN
         col_p_valor,
         col_q_titulo,
         col_q_valor,
+        col_s_titulo,
+        col_s_valor,
         col_w_titulo,
         col_w_valor,
+        valor_original,
         valor_final,
         adicao,
         adicao_titulo,
@@ -1604,8 +1625,11 @@ BEGIN
         coalesce(v_item ->> 'col_p_valor', ''),
         coalesce(nullif(v_item ->> 'col_q_titulo', ''), 'Quantidade'),
         coalesce(v_item ->> 'col_q_valor', ''),
+        coalesce(nullif(v_item ->> 'col_s_titulo', ''), 'Valor total'),
+        coalesce(v_item ->> 'col_s_valor', ''),
         coalesce(nullif(v_item ->> 'col_w_titulo', ''), 'Valor final'),
         coalesce(v_item ->> 'col_w_valor', ''),
+        nullif(trim(coalesce(v_item ->> 'valor_original', '')), '')::numeric(14, 2),
         nullif(trim(coalesce(v_item ->> 'valor_final', '')), '')::numeric(14, 2),
         coalesce(nullif(trim(coalesce(v_item ->> 'adicao', '')), '')::numeric(12, 2), 0),
         coalesce(nullif(v_item ->> 'adicao_titulo', ''), 'Adição'),

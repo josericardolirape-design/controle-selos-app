@@ -23,6 +23,8 @@ function service(overrides: Partial<ServicoSeloItem> = {}): ServicoSeloItem {
     colO: { coluna: "O", titulo: "Serviço", valor: "REVESTIMENTO", valorFormatado: "REVESTIMENTO" },
     colP: { coluna: "P", titulo: "Unidade medida", valor: "M2", valorFormatado: "M2" },
     colQ: { coluna: "Q", titulo: "Quantidade", valor: 5, valorFormatado: "5" },
+    colS: { coluna: "S", titulo: "Valor total", valor: 100, valorFormatado: "R$ 100,00" },
+    valorOriginal: 100,
     colW: { coluna: "W", titulo: "Valor final", valor: 100, valorFormatado: "R$ 100,00" },
     valorFinal: 100,
     adicao: 0,
@@ -60,7 +62,9 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
   it("keeps services when their description or original amount differs", () => {
     const summary = summarize([
       service(),
-      service({ id: "service-2", valorFinal: 120, colW: {
+      service({ id: "service-2", valorFinal: 120, valorOriginal: 120, colS: {
+        coluna: "S", titulo: "Valor total", valor: 120, valorFormatado: "R$ 120,00",
+      }, colW: {
         coluna: "W",
         titulo: "Valor final",
         valor: 120,
@@ -135,10 +139,11 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
       }),
     ]);
 
-    expect(summary.itens).toHaveLength(1);
-    expect(summary.duplicatasIgnoradas).toBe(1);
-    expect(summary.valorDuplicadoIgnorado).toBe(100);
-    expect(summary.valorOriginalTotal).toBe(100);
+    // Titulares diferentes ficam separados mesmo com tricotomia idêntica.
+    expect(summary.itens).toHaveLength(2);
+    expect(summary.duplicatasIgnoradas).toBe(0);
+    expect(summary.valorDuplicadoIgnorado).toBe(0);
+    expect(summary.valorOriginalTotal).toBe(200);
 
     const audit = auditSeloOrigemAndDuplicates(summary);
     expect(audit.duplicateExtraCount).toBe(0);
@@ -235,12 +240,14 @@ describe("buildSelosFinancialSummaries duplicate service lines", () => {
       }),
     ]);
 
-    expect(summary.itens).toHaveLength(2);
-    expect(summary.duplicatasIgnoradas).toBe(1);
-    expect(summary.valorDuplicadoIgnorado).toBe(100);
-    expect(summary.valorOriginalTotal).toBe(200);
-    expect(summary.valorFinalCalculadoTotal).toBe(200);
+    // A linha antiga não tem CPF; não deve ser fundida automaticamente com uma linha identificada por CPF no Excel.
+    expect(summary.itens).toHaveLength(3);
+    expect(summary.duplicatasIgnoradas).toBe(0);
+    expect(summary.valorDuplicadoIgnorado).toBe(0);
+    expect(summary.valorOriginalTotal).toBe(300);
+    expect(summary.valorFinalCalculadoTotal).toBe(300);
     expect(summary.itens.map((x) => x.item.id)).toEqual([
+      "legacy-sheet-row",
       "excel-populated-row",
       "excel-distinct-row",
     ]);

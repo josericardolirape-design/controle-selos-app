@@ -294,6 +294,16 @@ export const ExcelBatchImportTab: React.FC<ExcelBatchImportTabProps> = ({
       setFilesWithRows(parsed.filesWithRows);
       setParseErrors(parsed.errors);
 
+      if (parsed.errors.length > 0) {
+        setRawParsedRows([]);
+        setExistingSources([]);
+        setSyncError(`Importação cancelada: ${parsed.errors.length} arquivo(s) precisa(m) de correção. Verifique os detalhes antes de reenviar.`);
+        setPhase("ready");
+        setProgressPct(100);
+        setProgressText("");
+        return;
+      }
+
       if (parsed.rows.length === 0) {
         setRawParsedRows([]);
         setExistingSources([]);

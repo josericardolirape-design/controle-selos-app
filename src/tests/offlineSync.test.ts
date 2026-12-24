@@ -3421,6 +3421,8 @@ describe("Arquitetura Offline-First: Dexie.js + Fila UUID + Conflitos", () => {
       colO: { coluna: "O", titulo: "Serviço", valor: "TELHAMENTO CERÂMICO", valorFormatado: "TELHAMENTO CERÂMICO" },
       colP: { coluna: "P", titulo: "Unidade medida", valor: "M2", valorFormatado: "M2" },
       colQ: { coluna: "Q", titulo: "Quantidade", valor: 10, valorFormatado: "10" },
+      colS: { coluna: "S", titulo: "Valor total", valor: 1500, valorFormatado: "R$ 1.500,00" },
+      valorOriginal: 1500,
       colW: { coluna: "W", titulo: "Valor final", valor: 1500, valorFormatado: "R$ 1.500,00" },
       valorFinal: 1500,
       adicao: 0,

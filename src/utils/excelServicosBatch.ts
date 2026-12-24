@@ -53,6 +53,8 @@ export interface ExcelParsedServicoRow {
   supressao: number;
   saldo: number;
   valorFinal: number;
+  valorOriginal?: number;
+  valorFinalColunaW?: number | null;
   logAlteracao: string;
   baseKey: string;
   fileOccurrenceIndex: number;
@@ -91,6 +93,8 @@ export interface ExistingServicoFingerprintSource {
   col_q_valor?: string | null;
   col_w_valor?: string | null;
   valor_final?: number | null;
+  valor_original?: number | null;
+  col_s_valor?: string | null;
   preco_unitario?: number | null;
   adicao?: number | null;
   supressao?: number | null;
@@ -951,6 +955,8 @@ export function parseServicosRowsFromMatrix(
       supressao,
       saldo,
       valorFinal,
+      valorOriginal: valorTotal,
+      valorFinalColunaW: rawValorFinal === null ? null : round2(rawValorFinal),
       logAlteracao,
       baseKey,
       fileOccurrenceIndex: nextOcc,
@@ -1532,6 +1538,7 @@ export async function parseExcelFilesBatch(
         ...workbook.SheetNames.filter((s) => s !== firstSheet),
       ];
       let parsed: ExcelParsedServicoRow[] = [];
+      let missingW: { sheet: string; rows: number[] } | null = null;
       for (const candidateSheetName of candidateSheets) {
         const sheet = workbook.Sheets[candidateSheetName];
         if (!sheet) continue;
@@ -1540,8 +1547,27 @@ export async function parseExcelFilesBatch(
           defval: "",
           raw: true,
         });
-        parsed = parseServicosRowsFromMatrix(matrix, file.name, knownAreaNames);
-        if (parsed.length > 0) break;
+        const candidateRows = parseServicosRowsFromMatrix(matrix, file.name, knownAreaNames);
+        if (candidateRows.length === 0) continue;
+        const missingRows = candidateRows.filter((row) => row.valorFinalColunaW == null);
+        if (missingRows.length === 0) {
+          parsed = candidateRows;
+          missingW = null;
+          break;
+        }
+        if (missingW === null) {
+          missingW = { sheet: candidateSheetName, rows: missingRows.map((row) => row.sourceRow) };
+        }
+      }
+
+      if (missingW) {
+        const rowList = missingW.rows.slice(0, 20).join(", ");
+        const suffix = missingW.rows.length > 20 ? ` e mais ${missingW.rows.length - 20}` : "";
+        errors.push({
+          fileName: file.name,
+          message: `Coluna W vazia ou não reconhecida na aba "${missingW.sheet}", linha(s): ${rowList}${suffix}. Nenhuma linha deste arquivo foi importada.`,
+        });
+        continue;
       }
 
       if (parsed.length === 0) {
@@ -1551,7 +1577,6 @@ export async function parseExcelFilesBatch(
         });
         continue;
       }
-
       filesWithRows += 1;
       allRows.push(...parsed);
     } catch (err) {

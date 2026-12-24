@@ -58,7 +58,7 @@ const row = (finalValue: number | string) => [
 ];
 
 describe("valor final importado do Excel", () => {
-  it("preserva a coluna W mesmo quando há adição e supressão e só calcula se W estiver vazia", () => {
+  it("preserva a coluna W mesmo quando há adição e supressão e bloqueia o uso de fallback quando W está vazia", () => {
     const parsed = parseServicosRowsFromMatrix(
       [headers, row(120.77), row("")],
       "servicos_teste.xlsx",
@@ -68,6 +68,8 @@ describe("valor final importado do Excel", () => {
     expect(parsed[0].saldo).toBe(11);
     expect(parsed[0].valorFinal).toBe(120.77);
     expect(parsed[1].valorFinal).toBe(135.8);
+    expect(parsed[1].valorFinalColunaW).toBeNull();
+    expect(parsed[0].valorFinalColunaW).toBe(120.77);
   });
 
   it("exibe no detalhamento do Excel o mesmo valor final da coluna W sem reaplicar os ajustes", () => {
