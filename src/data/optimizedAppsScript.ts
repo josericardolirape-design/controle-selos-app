@@ -469,7 +469,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       supportsDriveUsage: true,
       supportsRnl2Drive: true,
       supportsReconcileSupabase: true,
-      servicosSelosParserVersion: 5,
+      servicosSelosParserVersion: 6,
     };
   }
 
@@ -529,7 +529,7 @@ function executeRoute_(route, method, params, payload, spreadsheet, data, opts) 
       supportsTestDrive: true,
       supportsRnl2Drive: true,
       supportsReconcileSupabase: true,
-      servicosSelosParserVersion: 5,
+      servicosSelosParserVersion: 6,
       versaoScript: "2.15-supabase-local-sync",
     };
   }
@@ -2356,6 +2356,10 @@ function resolveServicosSelosColumns_(headers) {
     (h) => h === "valor final" || h === "valor final r",
     (h) => h.includes("valor final"),
   ]);
+  const valorOriginalIdx = findCol([
+    (h) => h === "valor total" || h === "valor original",
+    (h) => h.includes("valor total") || h.includes("valor original"),
+  ]);
 
   return {
     adicaoIdx,
@@ -2366,6 +2370,7 @@ function resolveServicosSelosColumns_(headers) {
     locIdx,
     polyIdx,
     seloIdx,
+    valorOriginalIdx: valorOriginalIdx >= 0 ? valorOriginalIdx : 18,
     valorFinalIdx: valorFinalIdx >= 0 ? valorFinalIdx : 22,
   };
 }
@@ -2515,6 +2520,8 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
   const supressaoVal = cols.supressaoIdx >= 0 ? parseSheetNumber_(valuesRow[cols.supressaoIdx], displayRow[cols.supressaoIdx]) : null;
   const valorFinalColIdx = cols.valorFinalIdx >= 0 ? cols.valorFinalIdx : 22;
   const valorFinalNum = parseSheetNumber_(valuesRow[valorFinalColIdx], displayRow[valorFinalColIdx]);
+  const valorOriginalColIdx = cols.valorOriginalIdx >= 0 ? cols.valorOriginalIdx : 18;
+  const valorOriginalNum = parseSheetNumber_(valuesRow[valorOriginalColIdx], displayRow[valorOriginalColIdx]);
 
   return {
     rowNumber,
@@ -2533,6 +2540,8 @@ function buildServicoSeloRow_(rowNumber, valuesRow, displayRow, headers, cols, s
     colO: makeCampo(14),
     colP: makeCampo(15),
     colQ: makeCampo(16),
+    colS: makeCampo(valorOriginalColIdx),
+    valorOriginal: valorOriginalNum,
     colW: makeCampo(valorFinalColIdx),
     valorFinal: valorFinalNum,
     adicao: adicaoVal,
@@ -2576,7 +2585,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
       itens: [],
       totalEncontrados: 0,
       selosEncontradosNaAbaSelos,
-      servicosSelosParserVersion: 5,
+      servicosSelosParserVersion: 6,
       versaoScript: "2.15-supabase-local-sync",
       colunasDetectadas: {
         adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",
@@ -2630,7 +2639,7 @@ function searchServicosSelos_(spreadsheet, selosList, localizacaoParam, poligona
     itens: matches.slice(0, 200).map((m) => m.item),
     totalEncontrados: matches.length,
     selosEncontradosNaAbaSelos,
-    servicosSelosParserVersion: 5,
+    servicosSelosParserVersion: 6,
     versaoScript: "2.15-supabase-local-sync",
     colunasDetectadas: {
       adicaoCol: cols.adicaoIdx >= 0 ? columnLetter_(cols.adicaoIdx) : "S",

@@ -164,6 +164,16 @@ export function mapServerServicoSeloRow(raw: Record<string, unknown>): ServicoSe
       valor: String(raw.col_q_valor || ""),
       valorFormatado: String(raw.col_q_valor || ""),
     },
+    colS: {
+      coluna: "S",
+      titulo: String(raw.col_s_titulo || "Valor total"),
+      valor: String(raw.col_s_valor ?? raw.valor_original ?? ""),
+      valorFormatado: String(raw.col_s_valor ?? raw.valor_original ?? ""),
+    },
+    valorOriginal:
+      raw.valor_original !== null && raw.valor_original !== undefined && Number.isFinite(Number(raw.valor_original))
+        ? Math.round(Number(raw.valor_original) * 100) / 100
+        : parseMoneyValue(raw.col_s_valor),
     ...(raw.col_w_titulo !== undefined || raw.col_w_valor !== undefined || raw.valor_final !== undefined
       ? {
           colW: {
@@ -391,7 +401,7 @@ export function createSupabaseSyncTransport(client: SupabaseClient): SyncTranspo
           (async () => {
             try {
               return await fetchServicosIncremental(
-                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, preco_unitario, import_hash, version, updated_at",
+                "id, legacy_row_number, selo_id, chave_concatenada, coluna_g, poligonal_tratada, localizacao_tratada, proprietario, proprietario_coluna, coluna_i, coluna_j, selo_concatenado, col_m_titulo, col_m_valor, col_o_titulo, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, col_s_titulo, col_s_valor, valor_original, col_w_titulo, col_w_valor, valor_final, adicao, adicao_titulo, supressao, supressao_titulo, data_registro, log_registro, laudo, item_numero, codigo_sinapi, preco_unitario, import_hash, version, updated_at",
               );
             } catch {
               try {

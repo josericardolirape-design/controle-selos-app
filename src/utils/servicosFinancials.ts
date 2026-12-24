@@ -3,7 +3,7 @@ import {
   parseMoneyValue,
 } from "../services/checklistClient";
 import type { AreaItem, SeloItem, ServicoCatalogoItem, ServicoSeloItem } from "../types/checklist";
-import { extractExcelFileNamesFromLog } from "./documentFilenameParser";
+import { extractDocumentFilenameMetadataFromLog, extractExcelFileNamesFromLog } from "./documentFilenameParser";
 import {
   buildServicoIdentitySuffix,
   parseFlexibleExcelNumber,
@@ -415,6 +415,7 @@ export function buildCatalogoUnitPriceMap(
     const { qIsQuantity, pVal, qVal } = detectColLayout(row);
     const adicao = Number(row.adicao ?? 0);
     const supressao = Number(row.supressao ?? 0);
+    const originalS = typeof row.valorOriginal === "number" && Number.isFinite(row.valorOriginal) ? Math.max(0, round2(row.valorOriginal)) : null;
     let unit: number | null = null;
     if (
       typeof row.precoUnitario === "number" &&
@@ -422,16 +423,16 @@ export function buildCatalogoUnitPriceMap(
       row.precoUnitario > 0
     ) {
       unit = round4(row.precoUnitario);
+    } else if (originalS !== null && getItemQtdPrevista(row) > 0) {
+      unit = round4(originalS / getItemQtdPrevista(row));
     } else if (!qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
       unit = round4(qVal / pVal);
-    } else if (adicao === 0 && supressao === 0) {
+    } else {
       const vf = getItemValorFinal(row);
-      const qty = getItemQtdPrevista(row);
-      if (vf !== null && vf > 0 && qty > 0) {
-        unit = round4(vf / qty);
+      const qtyFinal = Math.max(0, round3(getItemQtdPrevista(row) + adicao - supressao));
+      if (vf !== null && vf > 0 && qtyFinal > 0) {
+        unit = round4(vf / qtyFinal);
       }
-    } else if (row.rowNumber > 0 || !hasAppEditLog(row)) {
-      unit = deriveUnitPriceFromRow(row);
     }
     if (unit === null || unit <= 0) continue;
     if (tipoNorm && !byPair.has(`${tipoNorm}::${descNorm}`)) {
@@ -465,36 +466,20 @@ export function resolveSafeUnitPrice(
   const supressao = Math.max(0, round2(Number(row.supressao ?? 0)));
   const vf = getItemValorFinal(row);
   const qtdOriginal = isAppAdded ? 0 : Math.max(0, round3(getItemQtdPrevista(row)));
+  const originalS = typeof row.valorOriginal === "number" && Number.isFinite(row.valorOriginal) ? Math.max(0, round2(row.valorOriginal)) : null;
+  if (!isAppAdded && originalS !== null && originalS > 0 && qtdOriginal > 0) {
+    return round4(originalS / qtdOriginal);
+  }
 
   // 1. Para linhas originais no layout [Col P = Qtd, Col Q = Total Inicial], Q / P é exato da composição original
   if (!isAppAdded && !qIsQuantity && pVal !== null && pVal > 0 && qVal !== null && qVal > 0) {
     return round4(qVal / pVal);
   }
 
-  // 2. Para linhas originais sem edição no layout [Col P = Unid, Col Q = Qtd, Col W = Valor Total], W / Qtd é exato da própria linha (Excel ou Sheets)
-  if (
-    !isAppAdded &&
-    qIsQuantity &&
-    adicao === 0 &&
-    supressao === 0 &&
-    qtdOriginal > 0 &&
-    vf !== null &&
-    vf > 0
-  ) {
-    return round4(vf / qtdOriginal);
-  }
-
-  // 3. Para linhas importadas via Excel que receberam adição/supressão no app, o valor_final salvo na importação era o total original (antes do aditivo no app)
-  if (
-    !isAppAdded &&
-    qIsQuantity &&
-    (row.rowNumber ?? 0) <= 0 &&
-    hasAppEditLog(row) &&
-    qtdOriginal > 0 &&
-    vf !== null &&
-    vf > 0
-  ) {
-    return round4(vf / qtdOriginal);
+  // 2. W ja inclui adicoes e supressoes; dividir pela quantidade final recupera o unitario da linha.
+  const qtdFinal = Math.max(0, round3(qtdOriginal + adicao - supressao));
+  if (!isAppAdded && qIsQuantity && qtdFinal > 0 && vf !== null && vf > 0) {
+    return round4(vf / qtdFinal);
   }
 
   // 3.5. Preço unitário vindo de outra linha original do MESMO selo / mesmo proprietário (antes do catálogo global!)
@@ -532,22 +517,6 @@ export function resolveSafeUnitPrice(
     return round4(qVal / pVal);
   }
 
-  // 6. Fallback pela Coluna W quando a linha do Google Sheets não está pendente ou quando a alteração já veio no Excel
-  if (!isAppAdded && (!row._pending || (row.rowNumber ?? 0) <= 0)) {
-    const derived = deriveUnitPriceFromRow(row);
-    if (derived !== null && derived > 0) {
-      return derived;
-    }
-  }
-
-  // 7. Se a linha está pendente sem catálogo, mas adicao == 0 e supressao == 0, Col W / qtdOriginal continua válida
-  if (!isAppAdded && adicao === 0 && supressao === 0) {
-    const derived = deriveUnitPriceFromRow(row);
-    if (derived !== null && derived > 0) {
-      return derived;
-    }
-  }
-
   return null;
 }
 
@@ -569,15 +538,13 @@ export function computeRowFinancialBreakdown(
   let valorOriginal = 0;
   if (isAppAdded) {
     valorOriginal = 0;
+  } else if (typeof row.valorOriginal === "number" && Number.isFinite(row.valorOriginal)) {
+    valorOriginal = round2(Math.max(0, row.valorOriginal));
   } else if (!qIsQuantity && qVal !== null) {
     valorOriginal = round2(qVal);
-  } else if (adicao === 0 && supressao === 0 && vf !== null) {
-    valorOriginal = vf;
-  } else if ((row.rowNumber ?? 0) <= 0 && hasAppEditLog(row) && vf !== null) {
-    valorOriginal = vf;
   } else if (unitPrice !== null && unitPrice > 0) {
     valorOriginal = round2(qtdOriginal * unitPrice);
-  } else if (vf !== null) {
+  } else if (adicao === 0 && supressao === 0 && vf !== null) {
     valorOriginal = vf;
   }
 
@@ -686,8 +653,10 @@ function findDuplicateServiceRows(
 
     const fin = computeRowFinancialBreakdown(row, catalogoUnitPriceMap);
     const sealKey = resolveCanonicalServicoSeal(row, sealIndex).key;
+    const cpfDigits = extractDocumentFilenameMetadataFromLog(row.logRegistro || "")?.cpfDigits || "";
+    const ownerIdentity = cpfDigits || normalizeArea(row.proprietario || "");
     const tricotomiaKey = buildServicoTricotomiaKey({
-      sealKey,
+      sealKey: `${sealKey}::${ownerIdentity}`, 
       descricao: row.colO?.valorFormatado || "",
       quantidade: fin.qtdOriginal,
       unitPrice: fin.unitPrice,

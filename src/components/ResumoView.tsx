@@ -840,7 +840,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     (item.duplicatasIgnoradas ?? 0) > 0 ||
                     Boolean(item.divergenciaColW) ||
                     Boolean(item.origensMixtas) ||
-                    typeof item.valorColWTotal !== "number",
+                    typeof item.valorColWTotal !== "number" ||
+                    (item.linhasImportadasSemW ?? 0) > 0,
                 )
               : orcamentoResumo.todosAuditados;
       const term = normalizeText(searchTeto);
@@ -906,7 +907,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
       setColWMessage(null);
       setColWProgress(
         onlyMissing
-          ? "Verificando selos pendentes da Coluna W na Google Planilha..."
+          ? "Conferindo e atualizando a Coluna W linha por linha na Google Planilha..."
           : "Iniciando leitura completa da Coluna W na Google Planilha...",
       );
       try {
@@ -927,10 +928,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
             type: "warning",
             text: `O Apps Script conectado (${summary.scriptVersion || "versão antiga"}) ainda não envia a Coluna W. Verifique na aba Sync > Google Sheets & Apps Script (versão mínima v2.11+) e clique aqui novamente.`,
           });
-        } else if (summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
+        } else if (summary.sealsQueried > 0 && summary.rowsUpdated === 0 && summary.rowsInserted === 0) {
           setColWMessage({
-            type: "warning",
-            text: `Consultados ${summary.sealsQueried} selos na planilha, mas nenhuma linha retornou valor numérico na Coluna W. Verifique se a fórmula da Coluna W está preenchida na aba 'serviços selos'.`,
+            type: "success",
+            text: `Coluna W conferida em ${summary.sealsQueried} selos; nenhum valor precisou ser alterado.`,
           });
         } else {
           const skippedInfo =
@@ -2611,7 +2612,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                 Selos acima do teto orçamentário ({formatCurrencyBRL(budgetCeiling)})
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Consolida os serviços por selo e compara o valor final calculado (original + adições − supressões) com o teto. A Coluna W aparece como referência de conferência; a base pode incluir Google Sheets, Excel e linhas criadas no app.
+                Soma a Col. W por linha e selo. Exibe valor original, adicoes e supressoes; compara W ao teto. Servicos criados no app entram pelo valor registrado no app.
               </p>
             </div>
 
@@ -2624,7 +2625,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${syncingColW ? "animate-spin" : ""}`} />
                 <span>
-                  {syncingColW ? "Lendo Coluna W..." : "Buscar pendentes (Col. W)"}
+                  {syncingColW ? "Lendo Coluna W..." : "Conferir e atualizar (Col. W)"}
                 </span>
               </button>
               <button
@@ -2972,7 +2973,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
                   <div className="rounded-xl bg-white border border-slate-200 p-2.5">
                     <p className="text-[10px] font-semibold text-slate-500 uppercase">
-                      Realizado calculado
+                      Realizado (Col. W + itens do app)
                     </p>
                     <p className="text-sm font-bold font-mono-tabular text-slate-900 mt-0.5">
                       {formatCurrencyBRL(orcamentoResumo.totalRealizado)}
@@ -3083,8 +3084,8 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
           ) : orcamentoResumo.totalAuditados === 0 ? (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
               {orcamentoResumo.semValorFinalCount > 0
-                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Buscar pendentes (Col. W)" acima (com o Apps Script v2.11+ implantado na planilha) para carregar os valores.`
-                : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Buscar pendentes (Col. W)' para carregar da Google Planilha."}
+                ? `Existem ${orcamentoResumo.semValorFinalCount} selos aguardando leitura da Coluna W. Clique em "Conferir e atualizar (Col. W)" acima (com o Apps Script v2.11+ implantado na planilha) para carregar os valores.`
+                : "Nenhum registro de serviços selos sincronizado no cache local ainda. Clique em 'Conferir e atualizar (Col. W)' para carregar da Google Planilha."}
             </div>
           ) : (
             <div className="space-y-3">
@@ -3362,7 +3363,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                           <th className="py-2.5 px-3">Selo</th>
                           <th className="py-2.5 px-3">Localização / Poligonal</th>
                           <th className="py-2.5 px-3">Titular / CPF</th>
-                          <th className="py-2.5 px-3 text-right">Valor final (composição)</th>
+                          <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
                           <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
                           <th className="py-2.5 px-3 text-right">% do teto</th>
                           {onInspectSeloServicos && (
@@ -3664,10 +3665,20 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                               </td>
                               <td className="py-3 px-3 text-right font-bold font-mono-tabular text-slate-900">
                                 {formatCurrencyBRL(item.valorFinalTotal)}
+                                <div className="mt-1 text-[10px] font-medium leading-tight text-slate-600">
+                                  Original: {formatCurrencyBRL(item.valorOriginalTotal ?? 0)}
+                                  · Adições: +{formatCurrencyBRL(item.valorAdicoesTotal ?? 0)}
+                                  · Supressões: −{formatCurrencyBRL(item.valorSupressoesTotal ?? 0)}
+                                </div>
                                 {item.divergenciaColW && item.valorColWTotal !== undefined && (
                                   <div className="mt-1 text-[10px] font-medium leading-tight text-amber-800">
-                                    Col. W: {formatCurrencyBRL(item.valorColWTotal)} · diferença:{" "}
-                                    {formatCurrencyBRL(Math.abs((item.valorCalculadoTotal ?? item.valorFinalTotal) - item.valorColWTotal))}
+                                    Conferência do cálculo · diferença:{" "}
+                                    {formatCurrencyBRL(Math.abs((item.valorCalculadoComWTotal ?? item.valorCalculadoTotal ?? item.valorFinalTotal) - item.valorColWTotal))}
+                                  </div>
+                                )}
+                                {(item.linhasImportadasSemW ?? 0) > 0 && (
+                                  <div className="mt-1 text-[10px] font-bold leading-tight text-rose-700">
+                                    {item.linhasImportadasSemW} linha(s) importada(s) sem Col. W; total do selo incompleto.
                                   </div>
                                 )}
                                 {(item.duplicatasIgnoradas ?? 0) > 0 && (
@@ -3808,7 +3819,9 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                 })()}
                               </td>
                               <td className="py-3 px-3 text-right font-mono-tabular">
-                                {item.isAcima ? (
+                                {(item.linhasImportadasSemW ?? 0) > 0 ? (
+                                  <span className="font-semibold text-rose-700">W pendente</span>
+                                ) : item.isAcima ? (
                                   <span className="font-bold text-rose-700">
                                     Acima +{formatCurrencyBRL(item.excedente)}
                                   </span>
@@ -3826,7 +3839,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                                       : "bg-emerald-50 border-emerald-200 text-emerald-800"
                                   }`}
                                 >
-                                  {formatDecimal(item.percentualTeto, 1)}%
+                                  {(item.linhasImportadasSemW ?? 0) > 0 ? "—" : `${formatDecimal(item.percentualTeto, 1)}%`}
                                 </span>
                               </td>
                               {(onInspectSeloServicos || !item.localizacao) && (
@@ -4564,7 +4577,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                           )}
                         </td>
                         <td className="py-1 px-2 text-right font-bold font-mono-tabular">
-                          {formatDecimal(item.percentualTeto, 1)}%
+                          {(item.linhasImportadasSemW ?? 0) > 0 ? "—" : `${formatDecimal(item.percentualTeto, 1)}%`}
                         </td>
                       </tr>
                     ))}

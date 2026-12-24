@@ -150,6 +150,8 @@ export interface ServicoSeloItem {
   colO: ServicoSeloCampo;
   colP: ServicoSeloCampo;
   colQ: ServicoSeloCampo;
+  colS?: ServicoSeloCampo;
+  valorOriginal?: number | null;
   colW?: ServicoSeloCampo;
   valorFinal?: number | null;
   adicao: number | null;

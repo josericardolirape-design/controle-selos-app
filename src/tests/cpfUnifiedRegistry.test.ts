@@ -149,7 +149,7 @@ describe("Travas Primavera vs Primavera 2 e poligonal divergente no vínculo de 
 });
 
 describe("buildCpfUnifiedRegistry — cadastro único por CPF (Excel + PDF + adição/supressão)", () => {
-  it("cruza CPF do Excel e PDF, agrega adições/supressões manuais e bate com computeSelosOrcamentoResumo", () => {
+  it("cruza CPF e mantém composição do cadastro separada do total W do orçamento", () => {
     const servicos: ServicoSeloItem[] = [
       makeServico({
         id: "srv-g1",
@@ -229,7 +229,7 @@ describe("buildCpfUnifiedRegistry — cadastro único por CPF (Excel + PDF + adi
     expect(registry.unlinkedServicesCount).toBe(0);
 
     const resumo = computeSelosOrcamentoResumo({ servicos, selos, areas, moradoresCpf });
-    expect(resumo.todosAuditados[0].valorFinalTotal).toBe(rec?.valorFinalTotal);
+    expect(resumo.todosAuditados[0].valorFinalTotal).toBe(1200);
   });
 
   it("não vincula serviço manual APP quando dois CPFs estão misturados no mesmo selo", () => {

@@ -939,32 +939,17 @@ export async function syncColunaWFromGoogleSheets(params: {
   }
 
   const byRowNumber = new Map<number, (typeof allServicos)[number]>();
-  const syncedBySeloId = new Set<string>();
-  const syncedByCompositeKey = new Set<string>();
   for (const row of allServicos) {
     if (row.rowNumber > 0) {
       byRowNumber.set(row.rowNumber, row);
     }
-    const hasValorFinal =
-      typeof row.valorFinal === "number" &&
-      Number.isFinite(row.valorFinal);
-    const hasLoc = Boolean((row.localizacaoTratada || row.colunaG || "").trim());
-    if (hasValorFinal && hasLoc) {
-      if (row.selo_id) syncedBySeloId.add(row.selo_id);
-      const rKey = `${row.localizacao_normalizada}::${row.poligonal_normalizada}::${row.selo_normalizado}`;
-      syncedByCompositeKey.add(rKey);
-    }
+
   }
 
   const allTargets = Array.from(targetMap.values());
-  const targets = params.onlyMissing
-    ? allTargets.filter((target) => {
-        if (target.seloId && syncedBySeloId.has(target.seloId)) return false;
-        const tKey = `${normalizeArea(target.localizacao)}::${normalizeText(target.poligonal)}::${normalizeSeal(target.selo)}`;
-        return !syncedByCompositeKey.has(tKey);
-      })
-    : allTargets;
-  const skippedAlreadySyncedCount = allTargets.length - targets.length;
+  // A verificação é por linha; um selo com uma W preenchida ainda pode ter valores antigos ou linhas pendentes.
+  const targets = allTargets;
+  const skippedAlreadySyncedCount = 0;
 
   let sealsQueried = 0;
   let rowsUpdated = 0;
@@ -1005,7 +990,7 @@ export async function syncColunaWFromGoogleSheets(params: {
       if (res.versaoScript && !scriptVersion) {
         scriptVersion = res.versaoScript;
       }
-      if ((res.servicosSelosParserVersion ?? 0) < 5) {
+      if ((res.servicosSelosParserVersion ?? 0) < 6) {
         needsScriptUpdate = true;
       }
 
@@ -1021,6 +1006,12 @@ export async function syncColunaWFromGoogleSheets(params: {
         if (!hasColW) continue;
 
         const existing = gi.rowNumber > 0 ? byRowNumber.get(gi.rowNumber) : undefined;
+        const existingValorFinal = existing
+          ? typeof existing.valorFinal === "number" && Number.isFinite(existing.valorFinal)
+            ? Math.round(existing.valorFinal * 100) / 100
+            : parseMoneyValue(existing.colW?.valor ?? existing.colW?.valorFormatado)
+          : null;
+        if (params.onlyMissing && existingValorFinal !== null && existingValorFinal === parsedValorFinal) continue;
         const resolvedLoc =
           existing?.localizacaoTratada ||
           gi.localizacaoTratada ||
@@ -1059,6 +1050,8 @@ export async function syncColunaWFromGoogleSheets(params: {
               valor: parsedValorFinal ?? "",
               valorFormatado: parsedValorFinal !== null ? String(parsedValorFinal) : "",
             },
+            colS: gi.colS || existing.colS,
+            valorOriginal: gi.valorOriginal ?? existing.valorOriginal ?? null,
             valorFinal: parsedValorFinal,
           });
           recordsToPut.set(updated.id, updated);
@@ -1074,6 +1067,8 @@ export async function syncColunaWFromGoogleSheets(params: {
             proprietario: resolvedProprietario,
             proprietarioColuna: resolvedProprietarioColuna,
             seloConcatenado: resolvedSeloConcatenado,
+            colS: gi.colS,
+            valorOriginal: gi.valorOriginal ?? null,
             valorFinal: parsedValorFinal,
           });
           recordsToPut.set(inserted.id, inserted);
@@ -1096,10 +1091,13 @@ export async function syncColunaWFromGoogleSheets(params: {
           .update({
             col_w_titulo: rec.colW?.titulo || "Valor final",
             col_w_valor: rec.colW?.valorFormatado || "",
+            col_s_titulo: rec.colS?.titulo || "Valor total",
+            col_s_valor: rec.colS?.valorFormatado || "",
+            valor_original: rec.valorOriginal ?? null,
             valor_final: rec.valorFinal ?? null,
           })
           .eq("legacy_row_number", rec.rowNumber);
-        if (error && /col_w_|valor_final/i.test(error.message)) {
+        if (error && /col_[sw]_|valor_(original|final)/i.test(error.message)) {
           supabaseSupportsColW = false;
         }
       }

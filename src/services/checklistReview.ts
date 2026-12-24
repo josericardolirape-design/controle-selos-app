@@ -51,10 +51,11 @@ export function buildChecklistReview(params: {
   for (const selo of selos) ensure(selo.localizacao, selo.poligonal, selo.numero_selo).selos.push(selo);
   const raw = computeSelosOrcamentoResumo({ ...params, selos }).todosAuditados;
   const calculated = buildSelosFinancialSummaries({ servicos: params.servicos, areas: params.areas, selosReferencia: selos });
+  const officialTotalsBySeal = new Map(raw.map((item) => [key(item.localizacao, item.poligonal, item.numeroSelo), item.valorFinalTotal]));
   for (const item of raw) ensure(item.localizacao, item.poligonal, item.numeroSelo).checklistValor = item.valorFinalTotal;
   for (const item of calculated) {
     const row = ensure(item.localizacao, item.poligonal, item.numeroSelo);
-    row.servicosValor = item.valorFinalCalculadoTotal;
+    row.servicosValor = officialTotalsBySeal.get(row.key) ?? item.valorColWTotal;
     // A partial sum is not an authoritative total. Pending/app-added rows need review.
     const complete = item.itens.length > 0 && item.itens.every(({ item: service }) =>
       !service._pending && !service._conflict && service.proprietarioColuna !== "APP" &&

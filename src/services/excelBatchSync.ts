@@ -111,7 +111,7 @@ export async function loadExistingActiveFingerprints(
         const selectParts = [
           "id, selo_id, legacy_row_number, localizacao_tratada, poligonal_tratada, selo_concatenado, coluna_i, coluna_j, proprietario_coluna, col_m_valor, col_o_valor, col_p_titulo, col_p_valor, col_q_titulo, col_q_valor, adicao, supressao, data_registro, log_registro",
         ];
-        if (includeUnitPriceCols) selectParts.push("col_w_valor, valor_final, preco_unitario");
+        if (includeUnitPriceCols) selectParts.push("col_s_valor, valor_original, col_w_valor, valor_final, preco_unitario");
         if (includeExtendedMeta) selectParts.push("laudo, item_numero");
         if (includeCodigoSinapi) selectParts.push("codigo_sinapi");
         if (includeImportHash) selectParts.push("import_hash");
@@ -123,7 +123,7 @@ export async function loadExistingActiveFingerprints(
           .range(from, from + pageSize - 1);
 
         if (error) {
-          if (includeUnitPriceCols && /preco_unitario|valor_final|col_w_valor/i.test(error.message)) {
+          if (includeUnitPriceCols && /preco_unitario|valor_final|col_w_valor|valor_original|col_s_valor/i.test(error.message)) {
             includeUnitPriceCols = false;
             continue;
           }
@@ -199,6 +199,8 @@ export async function loadExistingActiveFingerprints(
         col_p_valor: local.colP?.valorFormatado || "",
         col_q_titulo: local.colQ?.titulo || "",
         col_q_valor: local.colQ?.valorFormatado || "",
+        col_s_valor: local.colS?.valorFormatado || "",
+        valor_original: local.valorOriginal ?? null,
         col_w_valor: local.colW?.valorFormatado || "",
         valor_final: local.valorFinal ?? null,
         preco_unitario: local.precoUnitario ?? null,
@@ -511,6 +513,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         col_p_valor: row.unidadeMedida,
         col_q_titulo: "Quantidade",
         col_q_valor: qtdDisplay,
+        col_s_titulo: "Valor total",
+        col_s_valor: formatNumberBR(row.valorTotal, 2),
+        valor_original: row.valorTotal,
         col_w_titulo: "Valor final",
         col_w_valor: valorFinalDisplay,
         valor_final: row.valorFinal,
@@ -642,6 +647,13 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
             valor: p.row.quantidade,
             valorFormatado: p.qtdDisplay,
           },
+          colS: {
+            coluna: "S",
+            titulo: "Valor total",
+            valor: p.row.valorTotal,
+            valorFormatado: formatNumberBR(p.row.valorTotal, 2),
+          },
+          valorOriginal: p.row.valorTotal,
           colW: {
             coluna: "W",
             titulo: "Valor final",
@@ -757,6 +769,9 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
         col_p_valor: row.unidadeMedida,
         col_q_titulo: "Quantidade",
         col_q_valor: qtdDisplay,
+        col_s_titulo: "Valor total",
+        col_s_valor: formatNumberBR(row.valorTotal, 2),
+        valor_original: row.valorTotal,
         adicao: row.adicao,
         adicao_titulo: "Adição",
         supressao: row.supressao,
@@ -889,6 +904,13 @@ export async function syncVerifiedExcelRowsToSupabase(params: {
             valor: p.row.quantidade,
             valorFormatado: p.qtdDisplay,
           },
+          colS: {
+            coluna: "S",
+            titulo: "Valor total",
+            valor: p.row.valorTotal,
+            valorFormatado: formatNumberBR(p.row.valorTotal, 2),
+          },
+          valorOriginal: p.row.valorTotal,
           colW: {
             coluna: "W",
             titulo: "Valor final",

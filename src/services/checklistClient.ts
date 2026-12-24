@@ -605,6 +605,10 @@ export async function searchServicosSelos(
             typeof item.valorFinal === "number" && Number.isFinite(item.valorFinal)
               ? Math.round(item.valorFinal * 100) / 100
               : parseMoneyValue(item.colW?.valor ?? item.colW?.valorFormatado);
+          const parsedValorOriginal =
+            typeof item.valorOriginal === "number" && Number.isFinite(item.valorOriginal)
+              ? Math.round(item.valorOriginal * 100) / 100
+              : parseMoneyValue(item.colS?.valor ?? item.colS?.valorFormatado);
           return {
             ...item,
             poligonalTratada: toCleanString(item.poligonalTratada),
@@ -613,6 +617,7 @@ export async function searchServicosSelos(
             proprietario: toCleanString(item.proprietario),
             proprietarioColuna: toCleanString(item.proprietarioColuna),
             valorFinal: parsedValorFinal,
+            valorOriginal: parsedValorOriginal,
             seloAbaSelos: item.seloAbaSelos ? normalizeSeloItem(item.seloAbaSelos) : null,
           };
         })

@@ -70,6 +70,11 @@ export interface SeloOrcamentoAuditado {
   duplicatasIgnoradas?: number;
   valorDuplicadoIgnorado?: number;
   valorCalculadoTotal?: number;
+  valorCalculadoComWTotal?: number;
+  linhasImportadasSemW?: number;
+  valorOriginalTotal?: number;
+  valorAdicoesTotal?: number;
+  valorSupressoesTotal?: number;
   valorColWTotal?: number;
   divergenciaColW?: boolean;
   planilhaCount?: number;
@@ -143,15 +148,16 @@ export function summarizeBudgetAuditQuality(
     if (hasColWDivergence) {
       sealsWithColWDivergence += 1;
       if (hasColW) {
-        const calculated = item.valorCalculadoTotal ?? item.valorFinalTotal;
+        const calculated = item.valorCalculadoComWTotal ?? item.valorCalculadoTotal ?? item.valorFinalTotal;
         totalColWDifference = Math.round(
           (totalColWDifference + Math.abs(calculated - (item.valorColWTotal ?? 0))) * 100,
         ) / 100;
       }
     }
     if (hasMixedSources) sealsWithMixedSources += 1;
-    if (!hasColW) sealsWithoutColW += 1;
-    if (hasDuplicates || hasColWDivergence || hasMixedSources || !hasColW) {
+    const hasMissingImportedW = (item.linhasImportadasSemW ?? 0) > 0;
+    if (!hasColW || hasMissingImportedW) sealsWithoutColW += 1;
+    if (hasDuplicates || hasColWDivergence || hasMixedSources || !hasColW || hasMissingImportedW) {
       sealsWithAlerts += 1;
     }
   }
@@ -287,6 +293,11 @@ export function computeSelosOrcamentoResumo(params: {
       status: "em_andamento" | "finalizado" | null;
       valorFinalTotal: number;
       valorCalculadoTotal: number;
+      valorCalculadoComWTotal: number;
+      linhasImportadasSemW: number;
+      valorOriginalTotal: number;
+      valorAdicoesTotal: number;
+      valorSupressoesTotal: number;
       valorColWTotal: number;
       hasValorColW: boolean;
       hasValorFinal: boolean;
@@ -509,6 +520,11 @@ export function computeSelosOrcamentoResumo(params: {
         status: matchedSelo?.status ?? null,
         valorFinalTotal: 0,
         valorCalculadoTotal: 0,
+        valorCalculadoComWTotal: 0,
+        linhasImportadasSemW: 0,
+        valorOriginalTotal: 0,
+        valorAdicoesTotal: 0,
+        valorSupressoesTotal: 0,
         valorColWTotal: 0,
         hasValorColW: false,
         hasValorFinal: false,
@@ -573,14 +589,19 @@ export function computeSelosOrcamentoResumo(params: {
     );
     entry.valorCalculadoTotal =
       Math.round((entry.valorCalculadoTotal + fin.valorFinalCalculado) * 100) / 100;
+    entry.valorOriginalTotal = Math.round((entry.valorOriginalTotal + fin.valorOriginal) * 100) / 100;
+    entry.valorAdicoesTotal = Math.round((entry.valorAdicoesTotal + fin.valorAdicao) * 100) / 100;
+    entry.valorSupressoesTotal = Math.round((entry.valorSupressoesTotal + fin.valorSupressao) * 100) / 100;
     if (val !== null) {
       entry.valorColWTotal = Math.round((entry.valorColWTotal + val) * 100) / 100;
+      entry.valorCalculadoComWTotal = Math.round((entry.valorCalculadoComWTotal + fin.valorFinalCalculado) * 100) / 100;
+      entry.valorFinalTotal = Math.round((entry.valorFinalTotal + val) * 100) / 100;
       entry.hasValorColW = true;
       entry.hasValorFinal = true;
-    } else if (fin.valorOriginal > 0 || fin.valorFinalCalculado > 0) {
+    } else {
+      entry.linhasImportadasSemW += 1;
       entry.hasValorFinal = true;
     }
-    entry.valorFinalTotal = entry.valorCalculadoTotal;
   }
 
   let totalAuditados = 0;
@@ -600,15 +621,20 @@ export function computeSelosOrcamentoResumo(params: {
       semValorFinalCount += 1;
       continue;
     }
-    totalAuditados += 1;
-    totalRealizado = Math.round((totalRealizado + g.valorFinalTotal) * 100) / 100;
-    if (maiorValor === null || g.valorFinalTotal > maiorValor) {
-      maiorValor = g.valorFinalTotal;
+    const isIncomplete = g.linhasImportadasSemW > 0;
+    if (isIncomplete) {
+      semValorFinalCount += 1;
+    } else {
+      totalAuditados += 1;
+      totalRealizado = Math.round((totalRealizado + g.valorFinalTotal) * 100) / 100;
+      if (maiorValor === null || g.valorFinalTotal > maiorValor) {
+        maiorValor = g.valorFinalTotal;
+      }
     }
 
-    const excedente = Math.round((g.valorFinalTotal - tetoValor) * 100) / 100;
-    const percentualTeto = Math.round((g.valorFinalTotal / tetoValor) * 1000) / 10;
-    const isAcima = g.valorFinalTotal > tetoValor;
+    const excedente = isIncomplete ? 0 : Math.round((g.valorFinalTotal - tetoValor) * 100) / 100;
+    const percentualTeto = isIncomplete ? 0 : Math.round((g.valorFinalTotal / tetoValor) * 1000) / 10;
+    const isAcima = !isIncomplete && g.valorFinalTotal > tetoValor;
 
     const qtdArquivosExcel = g.excelFileLabels.size;
     const mixedSheetAndExcel = g.planilhaCount > 0 && g.excelCount > 0;
@@ -620,7 +646,7 @@ export function computeSelosOrcamentoResumo(params: {
         ? `Mistura: ${qtdArquivosExcel} arquivos Excel no mesmo selo`
         : undefined;
     const divergenciaColW =
-      g.hasValorColW && Math.abs(g.valorColWTotal - g.valorFinalTotal) >= 0.05;
+      g.hasValorColW && Math.abs(g.valorColWTotal - g.valorCalculadoComWTotal) >= 0.05;
 
     const auditItem: SeloOrcamentoAuditado = {
       key: g.key,
@@ -636,6 +662,9 @@ export function computeSelosOrcamentoResumo(params: {
       status: g.status,
       valorFinalTotal: g.valorFinalTotal,
       teto: tetoValor,
+      valorOriginalTotal: g.valorOriginalTotal,
+      valorAdicoesTotal: g.valorAdicoesTotal,
+      valorSupressoesTotal: g.valorSupressoesTotal,
       excedente,
       percentualTeto,
       isAcima,
@@ -643,6 +672,8 @@ export function computeSelosOrcamentoResumo(params: {
       duplicatasIgnoradas: g.duplicatasIgnoradas,
       valorDuplicadoIgnorado: g.valorDuplicadoIgnorado,
       valorCalculadoTotal: g.valorCalculadoTotal,
+      valorCalculadoComWTotal: g.valorCalculadoComWTotal,
+      linhasImportadasSemW: g.linhasImportadasSemW,
       ...(g.hasValorColW ? { valorColWTotal: g.valorColWTotal } : {}),
       divergenciaColW,
       planilhaCount: g.planilhaCount,
@@ -654,6 +685,8 @@ export function computeSelosOrcamentoResumo(params: {
     };
 
     todosAuditados.push(auditItem);
+
+    if (isIncomplete) continue;
 
     if (isAcima) {
       totalAcimaTeto += 1;
