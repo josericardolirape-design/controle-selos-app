@@ -11,6 +11,7 @@ import {
   Clock,
   Download,
   ExternalLink,
+  Filter,
   FileText,
   Link2,
   MapPin,
@@ -122,6 +123,9 @@ interface ResumoViewProps {
 type ResumoSubTab = "geral" | "prazos" | "teto";
 type PrazoFilter = "todos" | "em_atraso" | "dentro_do_prazo";
 type TetoListFilter = "todos" | "conformes" | "acima" | "revisar";
+type TetoColumnKey = "selo" | "localizacao" | "titular" | "valor" | "situacao" | "percentual" | "pdf";
+type TetoColumnFilters = Partial<Record<TetoColumnKey, string[]>>;
+type TetoColumnSort = { key: TetoColumnKey; direction: "asc" | "desc" } | null;
 
 const LIST_PAGE_SIZE = 25;
 
@@ -198,6 +202,10 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
   const [tetoListFilter, setTetoListFilter] = useState<TetoListFilter>("acima");
   const [printTetoOption, setPrintTetoOption] = useState<TetoPrintOption>("todos");
   const [searchTeto, setSearchTeto] = useState("");
+  const [tetoColumnFilters, setTetoColumnFilters] = useState<TetoColumnFilters>({});
+  const [tetoColumnSort, setTetoColumnSort] = useState<TetoColumnSort>(null);
+  const [openTetoColumnFilter, setOpenTetoColumnFilter] = useState<TetoColumnKey | null>(null);
+  const [tetoColumnFilterSearch, setTetoColumnFilterSearch] = useState("");
   const [priceStudyPrintPayload, setPriceStudyPrintPayload] = useState<{
     study: ServiceUnitPriceStudyResult;
     grupos: ServiceUnitPriceGroup[];
@@ -328,7 +336,7 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
 
   useEffect(() => {
     setVisibleTetoCount(LIST_PAGE_SIZE);
-  }, [tetoListFilter, searchTeto, construtora, localizacao, syncVersion]);
+  }, [tetoListFilter, searchTeto, tetoColumnFilters, tetoColumnSort, construtora, localizacao, syncVersion]);
 
   const loadResumo = useCallback(async () => {
     setLoading(true);
@@ -858,10 +866,189 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
     [orcamentoResumo, searchTeto],
   );
 
-  const selosOrcamentoFiltrados = useMemo(
+  const selosOrcamentoBase = useMemo(
     () => filterOrcamentoList(tetoListFilter),
     [filterOrcamentoList, tetoListFilter],
   );
+
+  const getTetoColumnValue = useCallback(
+    (item: SeloOrcamentoAuditado, key: TetoColumnKey): string => {
+      switch (key) {
+        case "selo":
+          return item.numeroSelo || "—";
+        case "localizacao":
+          return `${item.localizacao || "Localização não informada"} · Poligonal ${item.poligonal || "—"}`;
+        case "titular":
+          return item.proprietario || "Titular não informado";
+        case "valor":
+          return formatCurrencyBRL(item.valorFinalTotal);
+        case "situacao":
+          return (item.linhasImportadasSemW ?? 0) > 0
+            ? "W pendente"
+            : item.isAcima
+              ? "Acima do teto"
+              : "Conforme";
+        case "percentual":
+          return (item.linhasImportadasSemW ?? 0) > 0
+            ? "W pendente"
+            : `${formatDecimal(item.percentualTeto, 1)}%`;
+        case "pdf":
+          return auditPdfUrlByKey.get(item.key) ? "PDF vinculado" : "PDF não vinculado";
+      }
+    },
+    [auditPdfUrlByKey],
+  );
+
+  const selosOrcamentoFiltrados = useMemo(() => {
+    let result = selosOrcamentoBase.filter((item) =>
+      (Object.entries(tetoColumnFilters) as Array<[TetoColumnKey, string[] | undefined]>).every(
+        ([key, selected]) => !selected || selected.includes(getTetoColumnValue(item, key)),
+      ),
+    );
+    if (tetoColumnSort) {
+      const { key, direction } = tetoColumnSort;
+      result = [...result].sort((a, b) => {
+        const aValue = getTetoColumnValue(a, key);
+        const bValue = getTetoColumnValue(b, key);
+        let compared = 0;
+        if (key === "valor") compared = a.valorFinalTotal - b.valorFinalTotal;
+        else if (key === "percentual") compared = a.percentualTeto - b.percentualTeto;
+        else {
+          compared = aValue.localeCompare(bValue, "pt-BR", {
+            numeric: true,
+            sensitivity: "base",
+          });
+        }
+        return direction === "asc" ? compared : -compared;
+      });
+    }
+    return result;
+  }, [selosOrcamentoBase, tetoColumnFilters, tetoColumnSort, getTetoColumnValue]);
+
+  const toggleTetoColumnFilterValue = useCallback(
+    (key: TetoColumnKey, value: string, allValues: string[]) => {
+      setTetoColumnFilters((current) => {
+        const currentSelected = current[key];
+        const nextSelected = new Set(currentSelected ?? allValues);
+        if (nextSelected.has(value)) nextSelected.delete(value);
+        else nextSelected.add(value);
+        const next = { ...current };
+        if (nextSelected.size === 0 || nextSelected.size === allValues.length) delete next[key];
+        else next[key] = Array.from(nextSelected);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const renderTetoColumnHeader = (
+    key: TetoColumnKey,
+    label: string,
+    alignRight = false,
+  ) => {
+    const allValues = Array.from(new Set(selosOrcamentoBase.map((item) => getTetoColumnValue(item, key))))
+      .sort((a, b) => a.localeCompare(b, "pt-BR", { numeric: true, sensitivity: "base" }));
+    const selected = tetoColumnFilters[key];
+    const checkedCount = selected?.length ?? allValues.length;
+    const visibleValues = allValues.filter((value) =>
+      normalizeText(value).includes(normalizeText(tetoColumnFilterSearch)),
+    );
+    const isOpen = openTetoColumnFilter === key;
+    return (
+      <th
+        key={key}
+        className={`relative py-2.5 px-3 ${alignRight ? "text-right" : "text-left"}`}
+      >
+        <div className={`flex items-center gap-1.5 ${alignRight ? "justify-end" : "justify-start"}`}>
+          <span>{label}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setTetoColumnFilterSearch("");
+              setOpenTetoColumnFilter((current) => (current === key ? null : key));
+            }}
+            className={`inline-flex h-6 w-6 items-center justify-center rounded hover:bg-slate-100 ${selected ? "text-rose-700" : "text-slate-400"}`}
+            aria-label={`Filtrar coluna ${label}`}
+            aria-expanded={isOpen}
+            title={selected ? `${checkedCount} valor(es) selecionado(s)` : `Filtrar ${label}`}
+          >
+            <Filter className="h-3.5 w-3.5" />
+          </button>
+        </div>
+        {isOpen && (
+          <div className="absolute left-1 top-full z-30 mt-1 w-64 rounded-xl border border-slate-200 bg-white p-2.5 text-left text-xs font-normal text-slate-700 shadow-xl">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-900">Filtrar {label}</span>
+              <button
+                type="button"
+                onClick={() => setOpenTetoColumnFilter(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Fechar filtro"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mb-2 grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                onClick={() => setTetoColumnSort({ key, direction: "asc" })}
+                className={`rounded-md border px-2 py-1.5 text-left hover:bg-slate-50 ${tetoColumnSort?.key === key && tetoColumnSort.direction === "asc" ? "border-rose-300 bg-rose-50 text-rose-800" : "border-slate-200"}`}
+              >
+                A → Z / Menor
+              </button>
+              <button
+                type="button"
+                onClick={() => setTetoColumnSort({ key, direction: "desc" })}
+                className={`rounded-md border px-2 py-1.5 text-left hover:bg-slate-50 ${tetoColumnSort?.key === key && tetoColumnSort.direction === "desc" ? "border-rose-300 bg-rose-50 text-rose-800" : "border-slate-200"}`}
+              >
+                Z → A / Maior
+              </button>
+            </div>
+            <input
+              type="search"
+              value={tetoColumnFilterSearch}
+              onChange={(event) => setTetoColumnFilterSearch(event.target.value)}
+              placeholder="Pesquisar valores..."
+              className="mb-2 min-h-8 w-full rounded-md border border-slate-200 px-2.5 text-xs outline-none focus:border-rose-400"
+            />
+            <div className="mb-1 flex items-center justify-between border-b border-slate-100 pb-1.5">
+              <span className="text-[10px] text-slate-500">{checkedCount} de {allValues.length} marcados</span>
+              <button
+                type="button"
+                onClick={() => setTetoColumnFilters((current) => {
+                  const next = { ...current };
+                  delete next[key];
+                  return next;
+                })}
+                className="text-[10px] font-semibold text-rose-700 hover:underline"
+              >
+                Selecionar todos
+              </button>
+            </div>
+            <div className="max-h-52 overflow-y-auto py-1">
+              {visibleValues.map((value) => {
+                const checked = !selected || selected.includes(value);
+                return (
+                  <label key={value} className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleTetoColumnFilterValue(key, value, allValues)}
+                      className="h-3.5 w-3.5 accent-rose-600"
+                    />
+                    <span className="truncate" title={value}>{value}</span>
+                  </label>
+                );
+              })}
+              {visibleValues.length === 0 && <p className="px-1.5 py-2 text-slate-500">Nenhum valor encontrado.</p>}
+            </div>
+          </div>
+        )}
+      </th>
+    );
+  };
+
+  const activeTetoColumnFilterCount = Object.keys(tetoColumnFilters).length;
 
   const selosOrcamentoParaImpressao = useMemo(
     () => filterOrcamentoList(printTetoOption),
@@ -3194,6 +3381,20 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                   />
                 </div>
 
+                {(activeTetoColumnFilterCount > 0 || tetoColumnSort) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTetoColumnFilters({});
+                      setTetoColumnSort(null);
+                      setOpenTetoColumnFilter(null);
+                    }}
+                    className="min-h-[40px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold shrink-0"
+                  >
+                    Limpar filtros da tabela ({activeTetoColumnFilterCount}{tetoColumnSort ? " + ordem" : ""})
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleRunUnifiedCpfAudit}
@@ -3360,14 +3561,14 @@ export const ResumoView: React.FC<ResumoViewProps> = ({
                     <table className="w-full text-left border-collapse min-w-[820px]">
                       <thead className="sticky top-0 z-10 bg-white shadow-[0_1px_0_rgba(226,232,240,1)]">
                         <tr className="border-b border-slate-200 text-xs font-semibold text-slate-500">
-                          <th className="py-2.5 px-3">Selo</th>
-                          <th className="py-2.5 px-3">Localização / Poligonal</th>
-                          <th className="py-2.5 px-3">Titular / CPF</th>
-                          <th className="py-2.5 px-3 text-right">Valor final (Col. W)</th>
-                          <th className="py-2.5 px-3 text-right">Situação vs Teto</th>
-                          <th className="py-2.5 px-3 text-right">% do teto</th>
+                          {renderTetoColumnHeader("selo", "Selo")}
+                          {renderTetoColumnHeader("localizacao", "Localização / Poligonal")}
+                          {renderTetoColumnHeader("titular", "Titular / CPF")}
+                          {renderTetoColumnHeader("valor", "Valor final (Col. W)", true)}
+                          {renderTetoColumnHeader("situacao", "Situação vs Teto", true)}
+                          {renderTetoColumnHeader("percentual", "% do teto", true)}
                           {onInspectSeloServicos && (
-                            <th className="py-2.5 px-3 text-right">OS / Serviços</th>
+                            renderTetoColumnHeader("pdf", "OS / Serviços", true)
                           )}
                         </tr>
                       </thead>
