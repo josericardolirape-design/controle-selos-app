@@ -1,0 +1,2 @@
+# Prevent personal attachments (PDFs, screenshots, WhatsApp images) from being deployed publicly on Vercel.
+public/assets/aistudio/

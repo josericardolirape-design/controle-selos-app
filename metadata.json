@@ -1,0 +1,6 @@
+{
+  "name": "Checklist de Obras",
+  "description": "Registro rápido de vistorias, selos em andamento e desempenho por localização e construtora com sincronização em Google Planilhas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
