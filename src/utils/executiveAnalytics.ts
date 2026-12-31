@@ -17,6 +17,7 @@ import {
   consolidateSeloServiceRows,
   getServicoOrigemInfo,
 } from "./servicosFinancials";
+import { extractDocumentFilenameMetadataFromLog } from "./documentFilenameParser";
 
 export { resolveAreaByLocationName } from "./areaResolution";
 
@@ -282,7 +283,13 @@ export function computeSelosOrcamentoResumo(params: {
     if (targetComp && normalizeText(comp) !== targetComp) continue;
     if (targetLoc && resolvedLocKey !== targetLoc) continue;
 
-    const key = `${resolvedLocKey}::${canonicalPolyCore}::${canonicalSealKey}`;
+    const ownerMeta = extractDocumentFilenameMetadataFromLog(item.logRegistro);
+    const ownerCpf = ownerMeta?.cpfDigits || "";
+    const ownerName = normalizeArea(ownerMeta?.proprietario || item.proprietario || "");
+    const ownerKey = ownerCpf ? `cpf:${ownerCpf}` : ownerName ? `nome:${ownerName}` : "";
+    const key = ownerKey
+      ? `${resolvedLocKey}::${canonicalPolyCore}::${canonicalSealKey}::${ownerKey}`
+      : `${resolvedLocKey}::${canonicalPolyCore}::${canonicalSealKey}`;
     let entry = groups.get(key);
     if (!entry) {
       entry = {
