@@ -1090,15 +1090,23 @@ export async function syncColunaWFromGoogleSheets(params: {
     if (params.supabase) {
       let supabaseSupportsColW = true;
       for (const rec of putList) {
-        if (!supabaseSupportsColW || rec.rowNumber <= 0) break;
-        const { error } = await params.supabase
-          .from("servicos_selos")
-          .update({
-            col_w_titulo: rec.colW?.titulo || "Valor final",
-            col_w_valor: rec.colW?.valorFormatado || "",
-            valor_final: rec.valorFinal ?? null,
-          })
-          .eq("legacy_row_number", rec.rowNumber);
+        if (!supabaseSupportsColW) break;
+
+        const payload = {
+          col_w_titulo: rec.colW?.titulo || "Valor final",
+          col_w_valor: rec.colW?.valorFormatado || "",
+          valor_final: rec.valorFinal ?? null,
+        };
+
+        // Linhas da planilha: atualiza por legacy_row_number. Linhas de Excel/app: atualiza por id.
+        const query = rec.rowNumber > 0
+          ? params.supabase.from("servicos_selos").update(payload).eq("legacy_row_number", rec.rowNumber)
+          : rec.id
+            ? params.supabase.from("servicos_selos").update(payload).eq("id", rec.id)
+            : null;
+
+        if (!query) continue;
+        const { error } = await query;
         if (error && /col_w_|valor_final/i.test(error.message)) {
           supabaseSupportsColW = false;
         }
