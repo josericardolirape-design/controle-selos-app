@@ -2075,12 +2075,38 @@ export async function updateLocalServicoSeloAndEnqueue(
   )}`;
   const logLine = `${dateBr} ${timeBr} | ${payload.responsavel} | Adição: ${nextAdicao} | Supressão: ${nextSupressao}`;
 
+  const qtdBase = parseMoneyValue(current.colP?.valor ?? current.colP?.valorFormatado) ?? 0;
+  const precoUnit =
+    typeof current.precoUnitario === "number" && Number.isFinite(current.precoUnitario) && current.precoUnitario > 0
+      ? current.precoUnitario
+      : parseMoneyValue((current as any).colU?.valor ?? (current as any).colU?.valorFormatado);
+  const saldo = Math.round((qtdBase + nextAdicao - nextSupressao) * 1000) / 1000;
+  const valorFinalCalculado =
+    typeof precoUnit === "number" && Number.isFinite(precoUnit) && precoUnit > 0
+      ? Math.max(0, Math.round(saldo * precoUnit * 100) / 100)
+      : current.valorFinal;
+
   const updated = toServicoSeloRecord({
     ...current,
     adicao: nextAdicao,
     supressao: nextSupressao,
     dataRegistro: dateBr,
     logRegistro: current.logRegistro ? `${logLine}\n${current.logRegistro}` : logLine,
+    ...(valorFinalCalculado !== undefined
+      ? {
+          valorFinal: valorFinalCalculado,
+          colW: {
+            coluna: "W",
+            titulo: current.colW?.titulo || "Valor final",
+            valor:
+              typeof valorFinalCalculado === "number" ? String(valorFinalCalculado) : (current.colW?.valor ?? ""),
+            valorFormatado:
+              typeof valorFinalCalculado === "number"
+                ? String(valorFinalCalculado)
+                : (current.colW?.valorFormatado || ""),
+          },
+        }
+      : {}),
     _pending: true,
   });
 
