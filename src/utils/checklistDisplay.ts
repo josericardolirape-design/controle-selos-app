@@ -24,11 +24,28 @@ export interface ChecklistBudgetLookup {
   byLocAndSeal: Map<string, ChecklistBudgetAudit[]>;
 }
 
+function mergeBudgetAudit(
+  current: ChecklistBudgetAudit | undefined,
+  incoming: ChecklistBudgetAudit,
+): ChecklistBudgetAudit {
+  if (!current) return incoming;
+  const valorFinalTotal = Math.round((current.valorFinalTotal + incoming.valorFinalTotal) * 100) / 100;
+  const teto = incoming.teto || current.teto;
+  const excedente = Math.round((valorFinalTotal - teto) * 100) / 100;
+  return {
+    isAcima: valorFinalTotal > teto,
+    valorFinalTotal,
+    teto,
+    excedente,
+    percentualTeto: teto > 0 ? Math.round((valorFinalTotal / teto) * 1000) / 10 : 0,
+  };
+}
+
 export function buildChecklistBudgetLookup(
   audits: SeloOrcamentoAuditado[],
 ): ChecklistBudgetLookup {
   const exact = new Map<string, ChecklistBudgetAudit>();
-  const byLocAndSeal = new Map<string, ChecklistBudgetAudit[]>();
+  const byLocAndSealAgg = new Map<string, ChecklistBudgetAudit>();
 
   for (const item of audits) {
     const locKey = normalizeArea(item.localizacao);
@@ -43,12 +60,17 @@ export function buildChecklistBudgetLookup(
       excedente: item.excedente,
       percentualTeto: item.percentualTeto,
     };
-    exact.set(`${locKey}::${polyCore}::${sealKey}`, audit);
+
+    const exactKey = `${locKey}::${polyCore}::${sealKey}`;
+    exact.set(exactKey, mergeBudgetAudit(exact.get(exactKey), audit));
 
     const locSealKey = `${locKey}::${sealKey}`;
-    const candidates = byLocAndSeal.get(locSealKey) || [];
-    candidates.push(audit);
-    byLocAndSeal.set(locSealKey, candidates);
+    byLocAndSealAgg.set(locSealKey, mergeBudgetAudit(byLocAndSealAgg.get(locSealKey), audit));
+  }
+
+  const byLocAndSeal = new Map<string, ChecklistBudgetAudit[]>();
+  for (const [key, value] of byLocAndSealAgg.entries()) {
+    byLocAndSeal.set(key, [value]);
   }
 
   return { exact, byLocAndSeal };
